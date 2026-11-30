@@ -100,15 +100,20 @@ index b64b96bb50..985ef393c6 100644
  pub mod shader_source {
      include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 diff --git a/gfx/wr/webrender/src/render_api.rs b/gfx/wr/webrender/src/render_api.rs
-index c55fec97ee..6df62e1ad4 100644
+index c55fec97ee..b2aadce2dc 100644
 --- a/gfx/wr/webrender/src/render_api.rs
 +++ b/gfx/wr/webrender/src/render_api.rs
-@@ -1528,6 +1528,9 @@ impl RenderApi {
+@@ -1526,8 +1526,14 @@ impl RenderApi {
+     pub fn send_transaction(&mut self, document_id: DocumentId, transaction: Transaction) {
+         let mut transaction = transaction.finalize(document_id);
  
++        #[cfg(feature = "serde")]
++        let nvr_fonts = crate::nvr::font_instance_extras(&transaction);
++
          self.resources.update(&mut transaction);
  
 +        #[cfg(feature = "serde")]
-+        crate::nvr::record(&mut transaction);
++        crate::nvr::record(&mut transaction, nvr_fonts);
 +
          if transaction.generate_frame.as_bool() {
              transaction.profile.start_time(profiler::API_SEND_TIME);
@@ -130,10 +135,10 @@ index ebf1681395..089fad9fb3 100644
      }
 diff --git a/gfx/wr/webrender/src/nvr.rs b/gfx/wr/webrender/src/nvr.rs
 new file mode 100644
-index 0000000000..2a7ba49d28
+index 0000000000..5601e54651
 --- /dev/null
 +++ b/gfx/wr/webrender/src/nvr.rs
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,395 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -170,7 +175,8 @@ index 0000000000..2a7ba49d28
 +
 +use crate::api::{BlobImageRequest, BlobTilePool, BuiltDisplayList, BuiltDisplayListDescriptor};
 +use crate::api::{DisplayListPayload, DocumentId, DynamicProperties, Epoch, ExternalImageId};
-+use crate::api::{ExternalScrollId, FontKey, IdNamespace, ImageData, ImageDescriptor, PipelineId};
++use crate::api::{ExternalScrollId, FontInstanceKey, FontInstanceOptions, FontKey, FontVariation};
++use crate::api::{IdNamespace, ImageData, ImageDescriptor, PipelineId};
 +use crate::api::{PropertyBindingId, PropertyValue, QualitySettings, SampledScrollOffset};
 +use crate::api::units::{DeviceIntRect, LayoutTransform};
 +use crate::render_api::{AddFont, FrameMsg, ResourceUpdate, SceneMsg, TransactionMsg};
@@ -402,7 +408,7 @@ index 0000000000..2a7ba49d28
 +        ResourceUpdate::AddFont(AddFont::Raw(key, Arc::new(Vec::new()), index))
 +    }
 +
-+    fn resource(&mut self, update: &ResourceUpdate, record: &mut Record) -> ResourceUpdate {
++    fn resource(&mut self, update: &ResourceUpdate, record: &mut Record, fonts: &FontInstanceExtras) -> ResourceUpdate {
 +        match update {
 +            ResourceUpdate::AddFont(AddFont::Raw(key, bytes, index)) => {
 +                let addr = Arc::as_ptr(bytes) as usize;
@@ -420,7 +426,12 @@ index 0000000000..2a7ba49d28
 +            }
 +            ResourceUpdate::AddFontInstance(instance) => {
 +                let mut instance = instance.clone();
++                // Platform options are for the browser's platform, not the client's.
 +                instance.platform_options = None;
++                if let Some((_, options, variations)) = fonts.iter().find(|(k, ..)| *k == instance.key) {
++                    instance.options = options.clone();
++                    instance.variations = variations.clone();
++                }
 +                ResourceUpdate::AddFontInstance(instance)
 +            }
 +            ResourceUpdate::AddImage(img) => {
@@ -448,8 +459,27 @@ index 0000000000..2a7ba49d28
 +    }
 +}
 +
++/// Font instance options and variations. `ApiResources::update` moves them
++/// out of the transaction (into the shared font instance map), so they are
++/// copied before it runs and put back into the recorded updates.
++pub(crate) type FontInstanceExtras = Vec<(FontInstanceKey, Option<FontInstanceOptions>, Vec<FontVariation>)>;
++
++/// Call before `ApiResources::update`.
++pub(crate) fn font_instance_extras(txn: &TransactionMsg) -> FontInstanceExtras {
++    if recorder().is_none() {
++        return Vec::new();
++    }
++    txn.resource_updates
++        .iter()
++        .filter_map(|u| match u {
++            ResourceUpdate::AddFontInstance(i) => Some((i.key, i.options.clone(), i.variations.clone())),
++            _ => None,
++        })
++        .collect()
++}
++
 +/// Records `txn` after `ApiResources::update` has prepared its blob requests.
-+pub(crate) fn record(txn: &mut TransactionMsg) {
++pub(crate) fn record(txn: &mut TransactionMsg, fonts: FontInstanceExtras) {
 +    let Some(rec) = recorder() else { return };
 +
 +    // Rasterize the blob tiles now (instead of on the scene builder thread)
@@ -488,7 +518,7 @@ index 0000000000..2a7ba49d28
 +    if rec.out.is_none() {
 +        return;
 +    }
-+    let updates = txn.resource_updates.iter().map(|u| rec.resource(u, &mut record)).collect();
++    let updates = txn.resource_updates.iter().map(|u| rec.resource(u, &mut record, &fonts)).collect();
 +    record.resource_updates = updates;
 +    record.seq = rec.seq;
 +    rec.seq += 1;

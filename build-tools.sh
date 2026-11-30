@@ -23,7 +23,7 @@ CXXSTDLIB_x86_64_pc_windows_gnu=static=stdc++ \
 CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
 CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++ \
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static -L $GCC_LIB -C link-arg=-static" \
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static -L $GCC_LIB -C link-arg=-static -C link-arg=-Wl,--stack,16777216" \
 CARGO_TARGET_DIR=$TARGET_DIR cargo build "${REL[@]}" --target x86_64-pc-windows-gnu -p nvr-client
 
 mkdir -p "$OUT/linux" "$OUT/windows"

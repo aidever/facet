@@ -1,6 +1,6 @@
 [package]
 name = "nvr-client"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MPL-2.0"
 description = "Remote browser client: renders the WebRender stream from nvr-server with SWGL and sends input back."
@@ -27,3 +27,7 @@ serde_json = "1"
 zstd = "0.13"
 winit = "0.30"
 softbuffer = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+dwrote = "0.11"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

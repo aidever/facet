@@ -2,6 +2,12 @@
 //!
 //! nvr-client <host:port> [--token T | $NVR_TOKEN] [--width 1280 --height 800]
 //!
+//! Without <host:port> the server and token are read from `nvr-client.ini`
+//! next to the executable (`server = host:port`, `token = ...`), so the client
+//! can be started by double-clicking it. Progress and errors go to
+//! `nvr-client.log` next to the executable; on Windows fatal errors are also
+//! shown in a message box (the GUI build has no console).
+//!
 //! The window starts at --width x --height and then takes the browser's size
 //! (limited to the monitor); smaller windows show the browser scaled down.
 //!
@@ -27,7 +33,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 enum UserEvent {
     Frame,
@@ -37,16 +43,137 @@ enum UserEvent {
     Closed(String),
 }
 
-fn fail(msg: String) -> ! {
-    eprintln!("nvr-client: {msg}");
-    #[cfg(windows)]
-    {
-        // No console in the windows subsystem: leave a trace next to the exe.
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::fs::write(exe.with_extension("log"), &msg);
+/// Diagnostics: a log file next to the executable, a panic hook and (on
+/// Windows) a crash handler, so failures are never silent in the GUI build.
+mod diag {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    pub fn log_path() -> Option<std::path::PathBuf> {
+        std::env::current_exe().ok().map(|e| e.with_extension("log"))
+    }
+
+    pub fn init() {
+        START.get_or_init(Instant::now);
+        if let Some(f) = log_path().and_then(|p| std::fs::File::create(p).ok()) {
+            *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        }
+        std::panic::set_hook(Box::new(|info| {
+            let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
+            let msg = format!("crash: panic in thread '{name}': {info}");
+            log(&msg);
+            log(&std::backtrace::Backtrace::force_capture().to_string());
+            message_box(&msg);
+            std::process::exit(101);
+        }));
+        #[cfg(windows)]
+        win::install_crash_handler();
+        log(&format!(
+            "nvr-client {} ({} {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+
+    pub fn log(s: &str) {
+        let t = START.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
+        eprintln!("nvr-client: {s}");
+        let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = g.as_mut() {
+            let _ = writeln!(f, "[{t:8.2}] {s}");
+            let _ = f.flush();
         }
     }
+
+    pub fn message_box(msg: &str) {
+        #[cfg(windows)]
+        win::message_box(msg);
+        #[cfg(not(windows))]
+        let _ = msg;
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+        pub fn message_box(msg: &str) {
+            let mut text = msg.to_owned();
+            if let Some(p) = super::log_path() {
+                text += &format!("\n\nLog: {}", p.display());
+            }
+            let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            let (text, title) = (w(&text), w("NVR browser"));
+            unsafe {
+                MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+            }
+        }
+
+        unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
+            let rec = unsafe { &*(*info).ExceptionRecord };
+            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+            let addr = rec.ExceptionAddress as usize;
+            let what = match rec.ExceptionCode as u32 {
+                0xC0000005 => "access violation",
+                0xC00000FD => "stack overflow",
+                0xC000001D => "illegal instruction (CPU lacks a required instruction set?)",
+                0xC0000409 => "stack buffer overrun / fail-fast",
+                _ => "unhandled exception",
+            };
+            let msg = format!(
+                "crash: {what} (code 0x{:08X}) at 0x{addr:X} (exe+0x{:X})",
+                rec.ExceptionCode as u32,
+                addr.wrapping_sub(base)
+            );
+            super::log(&msg);
+            message_box(&msg);
+            0 // EXCEPTION_CONTINUE_SEARCH
+        }
+
+        pub fn install_crash_handler() {
+            unsafe {
+                SetUnhandledExceptionFilter(Some(on_crash));
+            }
+        }
+    }
+}
+use diag::log;
+
+fn fail(msg: String) -> ! {
+    log(&format!("error: {msg}"));
+    diag::message_box(&msg);
     std::process::exit(1);
+}
+
+/// `server = host:port` and `token = ...` from nvr-client.ini next to the exe.
+fn read_ini() -> (Option<String>, Option<String>) {
+    let Some(path) = std::env::current_exe().ok().map(|e| e.with_file_name("nvr-client.ini")) else {
+        return (None, None);
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else { return (None, None) };
+    log(&format!("reading {}", path.display()));
+    let (mut server, mut token) = (None, None);
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().to_owned();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "server" => server = Some(v),
+                "token" => token = Some(v),
+                _ => {}
+            }
+        }
+    }
+    (server, token)
 }
 
 /// Network reader + WebRender engine. Returns when the stream ends.
@@ -54,13 +181,14 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     {
         let tx = tx.clone();
-        thread::spawn(move || {
+        let reader = thread::Builder::new().name("net".into()).spawn(move || {
             let result = (|| -> std::io::Result<()> {
                 let mut z = zstd::stream::read::Decoder::new(BufReader::with_capacity(1 << 16, stream))?;
                 nvr::read_magic(&mut z).map_err(|e| match e.kind() {
                     std::io::ErrorKind::InvalidData => e,
                     _ => std::io::Error::new(e.kind(), format!("the server closed the connection (wrong token?): {e}")),
                 })?;
+                log("stream accepted by the server");
                 loop {
                     let mut kind = [0u8; 1];
                     if z.read_exact(&mut kind).is_err() {
@@ -79,7 +207,12 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
             })();
             let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));
         });
+        if let Err(e) = reader {
+            fail(format!("network thread: {e}"));
+        }
     }
+    let mut records = 0usize;
+    let mut first_frame = true;
 
     let mut session = Session::new(tx);
     let mut last_view = None;
@@ -97,7 +230,13 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
         let deadline = Instant::now() + Duration::from_millis(30);
         while let Some(m) = msg.take() {
             match m {
-                EngineMsg::Record(rec) => session.apply(rec),
+                EngineMsg::Record(rec) => {
+                    records += 1;
+                    if records == 1 {
+                        log("first record received");
+                    }
+                    session.apply(rec)
+                }
                 EngineMsg::FrameReady(doc) => {
                     if !dirty.contains(&doc) {
                         dirty.push(doc);
@@ -136,6 +275,7 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
             if view != last_view {
                 last_view = view;
                 if let Some(v) = view {
+                    log(&format!("browser view {}x{}", v.width, v.height));
                     let _ = proxy.send_event(UserEvent::ViewSize(v.width as u32, v.height as u32));
                 }
             }
@@ -177,6 +317,10 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
             if let Some(f) = doc.and_then(|d| frames.get(&d)) {
                 overlay(&mut out, f, x, y);
             }
+        }
+        if first_frame {
+            first_frame = false;
+            log(&format!("first frame rendered: {}x{} after {records} records", out.width, out.height));
         }
         *latest.lock().unwrap() = Some(out);
         let _ = proxy.send_event(UserEvent::Frame);
@@ -277,12 +421,23 @@ impl ApplicationHandler<UserEvent> for App {
             .with_inner_size(PhysicalSize::new(self.initial.0, self.initial.1));
         let window = Arc::new(el.create_window(attrs).unwrap_or_else(|e| fail(format!("window: {e}"))));
         window.set_ime_allowed(true);
+        log(&format!(
+            "window created: inner {:?}, scale factor {}, monitor {:?}",
+            window.inner_size(),
+            window.scale_factor(),
+            window.current_monitor().map(|m| m.size())
+        ));
         let ctx = softbuffer::Context::new(window.clone()).unwrap_or_else(|e| fail(format!("softbuffer: {e}")));
         self.surface = Some(softbuffer::Surface::new(&ctx, window.clone()).unwrap_or_else(|e| fail(format!("surface: {e}"))));
         self.window = Some(window);
         let stream = self.stream.take().unwrap();
         let (proxy, latest) = (self.proxy.clone(), self.latest.clone());
-        thread::spawn(move || engine(stream, proxy, latest));
+        // WebRender/SWGL use deep stacks; Windows threads default to 1-2 MB.
+        thread::Builder::new()
+            .name("engine".into())
+            .stack_size(64 << 20)
+            .spawn(move || engine(stream, proxy, latest))
+            .unwrap_or_else(|e| fail(format!("engine thread: {e}")));
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
@@ -302,6 +457,7 @@ impl ApplicationHandler<UserEvent> for App {
                         cw = (w as f64 * s) as u32;
                         ch = (h as f64 * s) as u32;
                     }
+                    log(&format!("resizing window to {cw}x{ch}"));
                     let _ = window.request_inner_size(PhysicalSize::new(cw, ch));
                 }
                 window.request_redraw();
@@ -364,6 +520,20 @@ impl ApplicationHandler<UserEvent> for App {
                 let ((x, y), m) = (self.input.remote_pos(), self.input.mods());
                 self.input.send(json!({"t": "wh", "x": x, "y": y, "dx": dx, "dy": dy, "mode": mode, "m": m}));
             }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.logical_key == Key::Named(NamedKey::F11) =>
+            {
+                // F11 is the client's own fullscreen toggle: borderless
+                // fullscreen shows the browser 1:1 (sharp) when the monitor is
+                // at least as large as the fingerprint's window.
+                if event.state == ElementState::Pressed && !event.repeat {
+                    if let Some(w) = &self.window {
+                        let full = w.fullscreen().is_some();
+                        w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+                        log(&format!("fullscreen {}", if full { "off" } else { "on" }));
+                    }
+                }
+            }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 let down = event.state == ElementState::Pressed;
                 if down {
@@ -411,7 +581,7 @@ impl Placement {
 
 const BACKGROUND: u32 = 0x0020_2124;
 
-/// Copies `f` into `buf` (window-sized) at `p`, bilinear when scaled down.
+/// Copies `f` into `buf` (window-sized) at `p`, area-averaged when scaled down.
 fn blit(buf: &mut [u32], w: usize, h: usize, f: &Frame, p: Placement) {
     buf.fill(BACKGROUND);
     let (fw, fh) = (f.width as usize, f.height as usize);
@@ -425,30 +595,59 @@ fn blit(buf: &mut [u32], w: usize, h: usize, f: &Frame, p: Placement) {
         }
         return;
     }
-    // Per-column source positions and weights.
-    let cols: Vec<(usize, usize, u32)> = (0..dw)
-        .map(|x| {
-            let sx = ((x as f64 + 0.5) / p.scale - 0.5).clamp(0.0, (fw - 1) as f64);
-            let x0 = sx.floor() as usize;
-            (x0, (x0 + 1).min(fw - 1), ((sx - x0 as f64) * 256.0) as u32)
-        })
-        .collect();
-    let lerp = |a: u32, b: u32, t: u32| -> u32 {
-        let rb = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8 & 0xff00ff;
-        let g = ((a & 0x00ff00) * (256 - t) + (b & 0x00ff00) * t) >> 8 & 0x00ff00;
-        rb | g
-    };
-    for y in 0..dh.min(h - oy) {
-        let sy = ((y as f64 + 0.5) / p.scale - 0.5).clamp(0.0, (fh - 1) as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(fh - 1);
-        let ty = ((sy - y0 as f64) * 256.0) as u32;
-        let (r0, r1) = (&f.pixels[y0 * fw..(y0 + 1) * fw], &f.pixels[y1 * fw..(y1 + 1) * fw]);
-        let row = &mut buf[(oy + y) * w + ox..(oy + y) * w + ox + dw.min(w - ox)];
-        for (d, &(x0, x1, tx)) in row.iter_mut().zip(&cols) {
-            *d = lerp(lerp(r0[x0], r0[x1], tx), lerp(r1[x0], r1[x1], tx), ty);
+    // Area-averaging downscale: every destination pixel is the weighted mean
+    // of the source pixels it covers. Bilinear sampling skips source pixels
+    // when shrinking, which makes text jagged and blurry.
+    let cols = spans(fw, dw, p.scale);
+    let rows = spans(fh, dh, p.scale);
+    let n = dw.min(w - ox);
+    let mut acc = vec![[0f32; 3]; n];
+    for (y, row_spans) in rows.iter().enumerate().take(h - oy) {
+        acc.iter_mut().for_each(|a| *a = [0.0; 3]);
+        for &(sy, wy) in row_spans {
+            let src = &f.pixels[sy * fw..(sy + 1) * fw];
+            for (a, col_spans) in acc.iter_mut().zip(&cols) {
+                let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
+                for &(sx, wx) in col_spans {
+                    let px = src[sx];
+                    r += ((px >> 16) & 0xff) as f32 * wx;
+                    g += ((px >> 8) & 0xff) as f32 * wx;
+                    b += (px & 0xff) as f32 * wx;
+                }
+                a[0] += r * wy;
+                a[1] += g * wy;
+                a[2] += b * wy;
+            }
+        }
+        let out = &mut buf[(oy + y) * w + ox..(oy + y) * w + ox + n];
+        for (d, a) in out.iter_mut().zip(&acc) {
+            let c = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
+            *d = c(a[0]) << 16 | c(a[1]) << 8 | c(a[2]);
         }
     }
+}
+
+/// For each of `dst` output pixels, the source pixels it covers and their
+/// weights (summing to 1) when `src` pixels are shrunk by `scale` (< 1).
+fn spans(src: usize, dst: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
+    (0..dst)
+        .map(|i| {
+            let (a, b) = ((i as f64 / scale).min(src as f64), ((i + 1) as f64 / scale).min(src as f64));
+            let mut v = Vec::new();
+            let mut j = a.floor() as usize;
+            while (j as f64) < b && j < src {
+                let cover = b.min(j as f64 + 1.0) - a.max(j as f64);
+                if cover > 0.0 {
+                    v.push((j, (cover / (b - a)) as f32));
+                }
+                j += 1;
+            }
+            if v.is_empty() {
+                v.push((src.saturating_sub(1).min(a as usize), 1.0));
+            }
+            v
+        })
+        .collect()
 }
 
 impl App {
@@ -476,6 +675,8 @@ impl App {
 }
 
 fn main() {
+    diag::init();
+    nvr::set_logger(|s| log(s));
     let mut args = std::env::args().skip(1);
     let mut addr = None;
     let mut token = std::env::var("NVR_TOKEN").ok();
@@ -494,10 +695,24 @@ fn main() {
             _ => fail(format!("unknown argument {a}")),
         }
     }
-    let addr = addr.unwrap_or_else(|| fail("usage: nvr-client <host:port> [--token T] [--width W --height H]".into()));
-    let token = token.unwrap_or_else(|| fail("a token is required (--token or NVR_TOKEN)".into()));
+    if addr.is_none() {
+        let (server, ini_token) = read_ini();
+        addr = server;
+        token = token.or(ini_token);
+    }
+    let addr = addr.unwrap_or_else(|| {
+        fail(
+            "No server given.\n\nCreate nvr-client.ini next to nvr-client.exe with:\n\n\
+             server = HOST:PORT\ntoken = YOUR_TOKEN\n\n\
+             or run: nvr-client.exe HOST:PORT --token YOUR_TOKEN"
+                .into(),
+        )
+    });
+    let token = token.unwrap_or_else(|| fail("A token is required (token = ... in nvr-client.ini, --token, or NVR_TOKEN).".into()));
+    log(&format!("connecting to {addr}"));
 
-    let stream = TcpStream::connect(&addr).unwrap_or_else(|e| fail(format!("connect {addr}: {e}")));
+    let stream = TcpStream::connect(&addr).unwrap_or_else(|e| fail(format!("Cannot connect to {addr}: {e}")));
+    log("connected");
     let _ = stream.set_nodelay(true);
     let mut out = stream.try_clone().unwrap();
     // The browser's window size is part of its fingerprint, so the client

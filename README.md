@@ -81,6 +81,10 @@ nvr-server --browser /path/dist/bin/camoufox-bin \
 - `--env-json` takes a JSON object of env vars, or `{ "env": {…} }` as written by
   a fingerprint generator. The headless screen size comes from the
   fingerprint's `screen.width/height`; override it with `--width/--height`.
+- The fingerprint's font pack must sit in **the same browser's** `dist/bin/fonts`
+  and `FONTCONFIG_FILE` must point there. Web content processes are sandboxed
+  and can only read fonts there; otherwise every page renders as hex boxes
+  while the browser UI looks fine.
 - Without `--token` (or `$NVR_TOKEN`), a random token is generated and printed.
 - `NVR_SERVER_DUMP=file.bin` also writes the stream to a file. Render it with
   `nvr-replay file.bin outdir [--every N] [--list]`.
@@ -92,17 +96,32 @@ Client:
 nvr-client server:7878 --token SECRET        # or NVR_TOKEN=SECRET nvr-client server:7878
 ```
 
+Or, for double-click use (Windows), put `nvr-client.ini` next to the exe:
+
+```ini
+server = server:7878
+token = SECRET
+```
+
 - The window opens at the browser's size, capped at 90 %×85 % of the monitor.
-  Resizing scales the picture, because the fingerprint pins the browser
-  window size on purpose.
+  Resizing scales the picture (area-averaged), because the fingerprint pins
+  the browser window size on purpose. **F11** toggles borderless fullscreen,
+  which shows the browser 1:1 (sharpest) when the monitor is at least as large
+  as the fingerprint's window.
 - Mouse (click, double-click, right-click → context menu), wheel, keyboard and
   IME text (Chinese etc.) are forwarded. Menus, `<select>` dropdowns and panels
   are separate WebRender documents and are drawn over the page at the
   position the browser reports.
 - Several clients can connect at the same time. A late joiner replays the log
   and gets the same picture.
-- `NVR_DEBUG=1` logs popups and documents. On Windows, a fatal error is also
-  written to `nvr-client.log` next to the exe.
+- Progress, font checks and errors are written to `nvr-client.log` next to the
+  executable. On Windows, fatal errors and crashes also pop up a message box.
+  `NVR_DEBUG=1` adds popup/document tracing on stderr.
+- Font instances come from a Linux browser. On other platforms the client
+  drops the FreeType-only flags (they share bits with the Windows/macOS
+  flags), and on Windows it logs fonts that DirectWrite rejects (WebRender
+  would silently fall back to Arial, which shows the server's glyph ids as
+  boxes).
 
 ## Security
 

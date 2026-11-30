@@ -115,11 +115,73 @@ impl AsyncBlobImageRasterizer for BlobReplay {
     }
 }
 
+static LOGGER: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Where diagnostics from the library go (the client's log file).
+pub fn set_logger(f: fn(&str)) {
+    let _ = LOGGER.set(f);
+}
+
+fn note(s: &str) {
+    match LOGGER.get() {
+        Some(f) => f(s),
+        None => eprintln!("nvr: {s}"),
+    }
+}
+
 /// Stateful record -> transaction conversion (font table, blob tile queue).
 #[derive(Default)]
 pub struct Decoder {
     fonts: HashMap<u64, Arc<Vec<u8>>>,
     pub tiles: BlobTiles,
+    /// (font id, face index) pairs already checked against the local font
+    /// rasterizer, and how many loaded / failed.
+    checked_fonts: std::collections::HashSet<(u64, u32)>,
+    fonts_ok: usize,
+    fonts_failed: usize,
+    logged_flags: bool,
+}
+
+/// Font instance flags as the local glyph rasterizer should see them. The
+/// server is Linux, so instances carry FreeType flags; WebRender gives the
+/// platform flags the same bits (FreeType FORCE_AUTOHINT == Windows FORCE_GDI,
+/// NO_AUTOHINT == FORCE_SYMMETRIC, ...), so they are dropped elsewhere. Linux
+/// Gecko also sets EMBEDDED_BITMAPS on every font, which on Windows means
+/// "colour bitmap font" and forces GDI-classic rendering for all text.
+fn local_font_flags(flags: FontInstanceFlags) -> FontInstanceFlags {
+    #[cfg(target_os = "linux")]
+    {
+        flags
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut flags = flags;
+        flags.remove(
+            FontInstanceFlags::FORCE_AUTOHINT
+                | FontInstanceFlags::NO_AUTOHINT
+                | FontInstanceFlags::VERTICAL_LAYOUT
+                | FontInstanceFlags::LCD_VERTICAL,
+        );
+        #[cfg(windows)]
+        flags.remove(FontInstanceFlags::EMBEDDED_BITMAPS);
+        flags
+    }
+}
+
+/// Whether the local rasterizer can load this font. WebRender silently falls
+/// back to Arial when DirectWrite rejects a font, and the server's glyph ids
+/// then show up as boxes, so failures are logged.
+#[cfg(windows)]
+fn font_loads(bytes: &Arc<Vec<u8>>, index: u32) -> bool {
+    let data: Arc<dyn AsRef<[u8]> + Sync + Send> = bytes.clone();
+    match dwrote::FontFile::new_from_buffer(data) {
+        Some(file) => file.create_face(index, dwrote::DWRITE_FONT_SIMULATIONS_NONE).is_ok(),
+        None => false,
+    }
+}
+#[cfg(not(windows))]
+fn font_loads(_bytes: &Arc<Vec<u8>>, _index: u32) -> bool {
+    true
 }
 
 impl Decoder {
@@ -147,16 +209,52 @@ impl Decoder {
                 .into_iter()
                 .map(|u| match u {
                     ResourceUpdate::AddFont(AddFont::Raw(key, bytes, index)) => {
-                        let bytes = font_refs.get(&key).and_then(|id| self.fonts.get(id)).cloned().unwrap_or(bytes);
+                        let id = font_refs.get(&key).copied();
+                        let bytes = id.and_then(|id| self.fonts.get(&id)).cloned().unwrap_or(bytes);
+                        if bytes.is_empty() {
+                            note(&format!("font {key:?}: no data from the server (font id {id:?})"));
+                        } else if self.checked_fonts.insert((id.unwrap_or(u64::MAX), index)) {
+                            if font_loads(&bytes, index) {
+                                self.fonts_ok += 1;
+                                if self.fonts_ok == 1 {
+                                    note("font check: first font loaded by the local rasterizer");
+                                }
+                            } else {
+                                self.fonts_failed += 1;
+                                if self.fonts_failed <= 20 {
+                                    note(&format!(
+                                        "font check: local rasterizer REJECTED font id {id:?} face {index} \
+                                         ({} bytes, header {:02x?}); its text will use a fallback font ({} ok, {} failed so far)",
+                                        bytes.len(),
+                                        &bytes[..bytes.len().min(4)],
+                                        self.fonts_ok,
+                                        self.fonts_failed
+                                    ));
+                                }
+                            }
+                        }
                         ResourceUpdate::AddFont(AddFont::Raw(key, bytes, index))
+                    }
+                    ResourceUpdate::AddFontInstance(mut inst) => {
+                        if let Some(o) = inst.options.as_mut() {
+                            let local = local_font_flags(o.flags);
+                            if !self.logged_flags {
+                                self.logged_flags = true;
+                                note(&format!("font instance flags: server {:?} -> local {:?}, mode {:?}", o.flags, local, o.render_mode));
+                            }
+                            o.flags = local;
+                        }
+                        ResourceUpdate::AddFontInstance(inst)
                     }
                     // The browser could not read these (video, canvas, ...):
                     // a flat stand-in keeps key lifetimes consistent.
-                    ResourceUpdate::AddImage(a) if matches!(a.data, ImageData::External(..)) => {
-                        ResourceUpdate::AddImage(AddImage { data: grey(&a.descriptor), ..a })
+                    ResourceUpdate::AddImage(mut a) => {
+                        a.data = image_data(&mut a.descriptor, a.data);
+                        ResourceUpdate::AddImage(a)
                     }
-                    ResourceUpdate::UpdateImage(a) if matches!(a.data, ImageData::External(..)) => {
-                        ResourceUpdate::UpdateImage(UpdateImage { data: grey(&a.descriptor), ..a })
+                    ResourceUpdate::UpdateImage(mut a) => {
+                        a.data = image_data(&mut a.descriptor, a.data);
+                        ResourceUpdate::UpdateImage(a)
                     }
                     u => u,
                 })
@@ -196,9 +294,48 @@ impl Decoder {
     }
 }
 
-fn grey(d: &ImageDescriptor) -> ImageData {
-    let bpp = d.format.bytes_per_pixel() as usize;
-    ImageData::new(vec![160u8; d.size.width as usize * d.size.height as usize * bpp])
+/// Image data WebRender can upload for `d`. External images the browser could
+/// not read become a flat grey stand-in (keeping key lifetimes consistent), and
+/// raw data shorter than its descriptor needs (stride/offset/size mismatch on
+/// the browser side) is repacked tightly instead of tripping WebRender's
+/// length assertion in the texture cache.
+fn image_data(d: &mut ImageDescriptor, data: ImageData) -> ImageData {
+    let (w, h) = (d.size.width.max(0) as usize, d.size.height.max(0) as usize);
+    let row = w * d.format.bytes_per_pixel() as usize;
+    match data {
+        ImageData::External(..) => {
+            d.stride = None;
+            d.offset = 0;
+            ImageData::new(vec![160u8; row * h])
+        }
+        ImageData::Raw(bytes) => {
+            if w == 0 || h == 0 {
+                return ImageData::Raw(bytes);
+            }
+            let (stride, offset) = (d.compute_stride().max(0) as usize, d.offset.max(0) as usize);
+            if bytes.len() >= offset + (h - 1) * stride + row {
+                return ImageData::Raw(bytes);
+            }
+            if std::env::var_os("NVR_DEBUG").is_some() {
+                eprintln!(
+                    "nvr: short image data: {} bytes for {w}x{h} stride {stride} offset {offset}; repacking",
+                    bytes.len()
+                );
+            }
+            let mut out = vec![160u8; row * h];
+            for y in 0..h {
+                let src = offset + y * stride;
+                if src >= bytes.len() {
+                    break;
+                }
+                let n = row.min(bytes.len() - src);
+                out[y * row..y * row + n].copy_from_slice(&bytes[src..src + n]);
+            }
+            d.stride = None;
+            d.offset = 0;
+            ImageData::new(out)
+        }
+    }
 }
 
 /// Messages to the thread that owns the renderers.
