@@ -1,0 +1,33 @@
+[workspace]
+members = ["nvr-proto", "nvr-client", "nvr-server"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/aidever/nvr-browser"
+
+[workspace.dependencies]
+gleam = "0.16"
+glean = "=70.2.1"
+
+[profile.release]
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+# optimizing glsl more makes a big difference in swgl build times
+[profile.dev.package.glsl]
+opt-level = 2
+
+[profile.release.package.glsl]
+opt-level = 2
+
+[patch.crates-io]
+firefox-on-glean = { path = "wr/fog" }
+# gl_generator 0.14.0 + https://github.com/rust-windowing/gl-rs/pull/566
+gl_generator = { git = "https://github.com/jamienicol/gl-rs", rev = "71c792dbfe0ec5caeb242fc90937e19098386342" }
+wr_malloc_size_of = { path = "wr/wr_malloc_size_of" }

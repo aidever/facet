@@ -131,10 +131,29 @@
           win.nvrSized = true;
           win.dispatchEvent(new win.CustomEvent("CamoufoxViewportSized"));
         }
+        // HiDPI clients: the browser renders at the client's scale factor
+        // (sizes and coordinates stay in CSS pixels), so text is sharp.
+        if (m.scale > 0 && m.scale <= 4) {
+          const want = String(Math.round(m.scale * 100) / 100);
+          if (Services.prefs.getCharPref("layout.css.devPixelsPerPx", "-1.0") !== want) {
+            Services.prefs.setCharPref("layout.css.devPixelsPerPx", want);
+          }
+        }
         if (m.w > 0 && m.h > 0 && (win.outerWidth !== m.w || win.outerHeight !== m.h)) {
           win.resizeTo(m.w, m.h);
         }
         break;
+      case "clip":
+        setClipboard(m.s);
+        break;
+      case "picked": {
+        const done = pendingPicks.get(m.id);
+        if (done) {
+          pendingPicks.delete(m.id);
+          done(m.paths || []);
+        }
+        break;
+      }
       case "nav":
         win.gBrowser.selectedBrowser.fixupAndLoadURIString(m.url, {
           triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
@@ -153,6 +172,320 @@
       } catch (e) {
         clients.delete(out);
       }
+    }
+  }
+
+  // ---- Clipboard -------------------------------------------------------
+  // The headless clipboard lives in this process. Text the client copies is
+  // put on it; text copied in the browser is sent to the clients (polled
+  // with the title, as headless has no clipboard-change notification).
+  const MAX_CLIP = 1 << 20;
+  let lastClip = null;
+  let clipErrorShown = false;
+  function readClipboard() {
+    const trans = C["@mozilla.org/widget/transferable;1"].createInstance(I.nsITransferable);
+    trans.init(null);
+    trans.addDataFlavor("text/plain");
+    Services.clipboard.getData(trans, Services.clipboard.kGlobalClipboard);
+    const data = {};
+    trans.getTransferData("text/plain", data);
+    return data.value ? data.value.QueryInterface(I.nsISupportsString).data : "";
+  }
+  function setClipboard(text) {
+    if (typeof text !== "string" || text.length > MAX_CLIP) {
+      return;
+    }
+    lastClip = text;
+    try {
+      C["@mozilla.org/widget/clipboardhelper;1"].getService(I.nsIClipboardHelper).copyString(text);
+    } catch (e) {
+      send({ t: "log", s: "clipboard write: " + e });
+    }
+  }
+  function pollClipboard() {
+    let text;
+    try {
+      text = readClipboard();
+    } catch (e) {
+      if (!clipErrorShown) {
+        clipErrorShown = true;
+        send({ t: "log", s: "clipboard read: " + e });
+      }
+      return;
+    }
+    if (lastClip === null) {
+      lastClip = text; // what was there at startup is not news
+    } else if (text !== lastClip && text.length <= MAX_CLIP) {
+      lastClip = text;
+      send({ t: "clip", s: text });
+    }
+  }
+
+  // ---- Cursor -----------------------------------------------------------
+  // The headless widget reports the cursor a page asks for (gecko patch) as
+  // an nsCursor number; the client shows the matching system cursor.
+  let cursor = 0;
+  Services.obs.addObserver({
+    observe(_subject, _topic, data) {
+      cursor = parseInt(data, 10) || 0;
+      send({ t: "cursor", c: cursor });
+    },
+  }, "nvr-cursor");
+
+  // ---- File picker ------------------------------------------------------
+  // <input type=file> and "Save as" ask the client: it shows its own file
+  // dialog, uploads the files to the server, and the server answers with
+  // their paths here. Saving goes to the download directory, from where
+  // finished downloads are sent to the client.
+  const pendingPicks = new Map();
+  let nextPick = 1;
+  const FILTERS = [
+    [0x002, "HTML", "*.html; *.htm; *.shtml; *.xhtml"],
+    [0x004, "Text", "*.txt; *.text"],
+    [0x008, "Images", "*.jpe; *.jpg; *.jpeg; *.gif; *.png; *.bmp; *.ico; *.svg; *.svgz; *.tif; *.tiff; *.ai; *.drw; *.pct; *.psp; *.xcf; *.psd; *.raw; *.webp; *.heic; *.avif; *.jxl"],
+    [0x010, "XML", "*.xml"],
+    [0x100, "Audio", "*.aac; *.aif; *.flac; *.iff; *.m4a; *.m4b; *.mid; *.midi; *.mp3; *.mpa; *.mpc; *.oga; *.ogg; *.opus; *.ra; *.ram; *.snd; *.wav; *.wma"],
+    [0x200, "Video", "*.avi; *.divx; *.flv; *.m4v; *.mkv; *.mov; *.mp4; *.mpeg; *.mpg; *.ogm; *.ogv; *.ogx; *.rm; *.rmvb; *.smil; *.webm; *.wmv; *.xvid"],
+    [0x400, "PDF", "*.pdf"],
+  ];
+  function downloadDir() {
+    try {
+      return Services.prefs.getStringPref("browser.download.dir");
+    } catch (e) {
+      return Services.dirsvc.get("TmpD", I.nsIFile).path;
+    }
+  }
+  function localFile(path) {
+    const f = C["@mozilla.org/file/local;1"].createInstance(I.nsILocalFile || I.nsIFile);
+    f.initWithPath(path);
+    return f;
+  }
+  function NvrFilePicker() {
+    this.filters = [];
+    this.results = [];
+    this.domResults = [];
+  }
+  NvrFilePicker.prototype = {
+    QueryInterface(iid) {
+      if (iid.equals(I.nsIFilePicker) || iid.equals(I.nsISupports)) {
+        return this;
+      }
+      throw Components.results.NS_ERROR_NO_INTERFACE;
+    },
+    init(bc, title, mode) {
+      this.title = title || "";
+      this.mode = mode;
+      this.window = (bc && bc.window) || null;
+    },
+    isModeSupported(mode) {
+      return Promise.resolve(mode !== I.nsIFilePicker.modeGetFolder);
+    },
+    appendFilters(mask) {
+      for (const [bit, name, patterns] of FILTERS) {
+        if (mask & bit) {
+          this.appendFilter(name, patterns);
+        }
+      }
+    },
+    appendFilter(title, filter) {
+      this.filters.push({ name: title || filter, patterns: String(filter).split(";").map(x => x.trim()).filter(Boolean) });
+    },
+    appendRawFilter(filter) {
+      this.appendFilter(filter, filter);
+    },
+    defaultString: "",
+    defaultExtension: "",
+    filterIndex: 0,
+    displayDirectory: null,
+    displaySpecialDirectory: "",
+    addToRecentDocs: false,
+    okButtonLabel: "",
+    capture: 0,
+    get file() {
+      return this.results[0] || null;
+    },
+    get fileURL() {
+      return this.results[0] ? Services.io.newFileURI(this.results[0]) : null;
+    },
+    *_iter(list) {
+      for (const x of list) {
+        yield x;
+      }
+    },
+    get files() {
+      return this._iter(this.results);
+    },
+    get domFileOrDirectory() {
+      return this.domResults[0] || null;
+    },
+    get domFileOrDirectoryEnumerator() {
+      return this._iter(this.domResults);
+    },
+    get domFilesInWebKitDirectory() {
+      throw Components.results.NS_ERROR_FAILURE;
+    },
+    open(callback) {
+      try {
+        this._open(callback);
+      } catch (e) {
+        send({ t: "log", s: "file picker: " + e });
+        if (callback) {
+          Services.tm.dispatchToMainThread(() => callback.done(I.nsIFilePicker.returnCancel));
+        }
+      }
+    },
+    _open(callback) {
+      send({ t: "log", s: `file picker: mode ${this.mode}, ${clients.size} client(s)` });
+      const finish = result => {
+        if (callback) {
+          try {
+            callback.done(result);
+          } catch (e) {}
+        }
+      };
+      const FP = I.nsIFilePicker;
+      if (this.mode === FP.modeSave) {
+        // Saved files land in the download directory and reach the client
+        // as a download.
+        let name = (this.defaultString || "download").replace(/[\/\\:*?"<>|\x00-\x1f]/g, "_");
+        if (this.defaultExtension && !/\.[^.]+$/.test(name)) {
+          name += "." + this.defaultExtension;
+        }
+        const f = localFile(downloadDir());
+        f.append(name);
+        try {
+          f.createUnique(I.nsIFile.NORMAL_FILE_TYPE, 0o644);
+          f.remove(false);
+        } catch (e) {}
+        this.results = [f];
+        Services.tm.dispatchToMainThread(() => finish(FP.returnOK));
+        return;
+      }
+      if (this.mode === FP.modeGetFolder || clients.size === 0) {
+        Services.tm.dispatchToMainThread(() => finish(FP.returnCancel));
+        return;
+      }
+      const id = nextPick++;
+      pendingPicks.set(id, async paths => {
+        this.results = [];
+        this.domResults = [];
+        for (const p of paths) {
+          try {
+            const f = localFile(p);
+            this.results.push(f);
+            if (this.window && this.window.File) {
+              this.domResults.push(await this.window.File.createFromNsIFile(f, { existenceCheck: false }));
+            }
+          } catch (e) {
+            send({ t: "log", s: "picked file " + p + ": " + e });
+          }
+        }
+        finish(this.results.length ? FP.returnOK : FP.returnCancel);
+      });
+      send({
+        t: "pick",
+        id,
+        title: this.title,
+        multiple: this.mode === FP.modeOpenMultiple,
+        filters: this.filters,
+      });
+    },
+  };
+  try {
+    const registrar = Components.manager.QueryInterface(I.nsIComponentRegistrar);
+    const cid = Components.ID("{6a3c5e5e-2b8e-4c7c-9f0e-9d1b2a7e4f10}");
+    registrar.registerFactory(cid, "NVR file picker", "@mozilla.org/filepicker;1", {
+      createInstance(iid) {
+        return new NvrFilePicker().QueryInterface(iid);
+      },
+      QueryInterface(iid) {
+        if (iid.equals(I.nsIFactory) || iid.equals(I.nsISupports)) {
+          return this;
+        }
+        throw Components.results.NS_ERROR_NO_INTERFACE;
+      },
+    });
+  } catch (e) {
+    Services.console.logStringMessage("NVR: file picker: " + e);
+  }
+
+  // ---- Downloads --------------------------------------------------------
+  // Every download that finishes is offered to the clients (the server
+  // streams the file; the client saves it to its own Downloads folder).
+  function watchDownloads() {
+    const { Downloads } = ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs");
+    Downloads.getList(Downloads.ALL).then(list => {
+      const done = new WeakSet();
+      list.addView({
+        onDownloadAdded(d) {
+          if (d.succeeded) {
+            done.add(d); // finished in an earlier session
+          }
+        },
+        onDownloadChanged(d) {
+          if (d.succeeded && !done.has(d)) {
+            done.add(d);
+            send({ t: "download", path: d.target.path });
+          }
+        },
+      });
+    });
+  }
+
+  // ---- One window -------------------------------------------------------
+  // The client shows one window. Anything that would open another browser
+  // window (Ctrl+N, a link's target, "open in new window") becomes a tab of
+  // the first one instead.
+  function mergeWindow(win) {
+    const main = Services.wm.getEnumerator("navigator:browser").getNext();
+    if (!main || main === win || !win.gBrowser || !main.gBrowser) {
+      return;
+    }
+    for (const tab of [...win.gBrowser.tabs]) {
+      main.gBrowser.adoptTab(tab, { selectTab: true });
+    }
+    win.close();
+    main.focus();
+  }
+  Services.wm.addListener({
+    onOpenWindow(xulWin) {
+      const win = xulWin.docShell.domWindow;
+      win.addEventListener("load", () => {
+        if (win.document.documentElement.getAttribute("windowtype") !== "navigator:browser") {
+          return;
+        }
+        // Tabs exist once the browser window finished its startup.
+        const merge = () => {
+          try {
+            mergeWindow(win);
+          } catch (e) {
+            send({ t: "log", s: "merge window: " + e });
+          }
+        };
+        if (win.gBrowserInit && win.gBrowserInit.delayedStartupFinished) {
+          merge();
+        } else {
+          const obs = (subject, topic) => {
+            if (subject === win) {
+              Services.obs.removeObserver(obs, "browser-delayed-startup-finished");
+              merge();
+            }
+          };
+          Services.obs.addObserver(obs, "browser-delayed-startup-finished");
+        }
+      }, { once: true });
+    },
+    onCloseWindow() {},
+  });
+
+  // ---- Fullscreen -------------------------------------------------------
+  // A page going fullscreen (video) asks the client to go fullscreen too.
+  let fullscreen = false;
+  function checkFullscreen(win) {
+    const on = !!(win && win.fullScreen);
+    if (on !== fullscreen) {
+      fullscreen = on;
+      send({ t: "fullscreen", on });
     }
   }
 
@@ -215,10 +548,17 @@
     for (const type of ["popupshown", "popuphidden", "popuppositioned"]) {
       win.addEventListener(type, track, true);
     }
+    win.addEventListener("sizemodechange", () => checkFullscreen(win));
+    win.addEventListener("fullscreen", () => win.setTimeout(() => checkFullscreen(win), 0));
   }
 
   let lastTitle = null;
   Services.tm.dispatchToMainThread(() => {
+    try {
+      watchDownloads();
+    } catch (e) {
+      Services.console.logStringMessage("NVR: downloads: " + e);
+    }
     const timer = C["@mozilla.org/timer;1"].createInstance(I.nsITimer);
     timer.initWithCallback({
       notify() {
@@ -229,6 +569,7 @@
         } catch (err) {
           send({ t: "log", s: "popups: " + err });
         }
+        pollClipboard();
         const title = win ? win.document.title : "";
         if (title !== lastTitle) {
           lastTitle = title;
@@ -271,6 +612,10 @@
               clients.add(out);
               lastTitle = null;
               lastPopups = "";
+              send({ t: "cursor", c: cursor });
+              if (fullscreen) {
+                send({ t: "fullscreen", on: true });
+              }
               continue;
             }
             try {

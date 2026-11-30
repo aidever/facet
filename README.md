@@ -1,172 +1,246 @@
-# NVR cloud fingerprint browser (PoC)
+# NVR Browser
 
-![Wikipedia rendered by nvr-replay from a recorded stream](replay-wikipedia.png)
+**把指纹浏览器放到云端，在本地像用本机浏览器一样使用它。**
 
-Runs Camoufox (with a Windows fingerprint) headless on a
-server and shows it in a native client. The browser does not stream video
-pixels. It streams WebRender transactions: display lists, fonts, images, and
-pre-rasterized blob tiles. The client renders them locally with WebRender +
-SWGL (CPU), so text stays sharp at any scale. Input goes back as JSON events
-that are injected as trusted widget events.
+NVR Browser 在一台 Linux 服务器上运行无界面（headless）的 [Camoufox](https://github.com/daijro/camoufox)
+指纹浏览器，并把它“画面”以 **WebRender 绘制指令**（而不是视频）的形式传到 Windows / macOS 客户端，
+由客户端在本地重新绘制。文字和界面在客户端是矢量级清晰的，带宽远低于远程桌面，
+而网页看到的始终是服务器上那个指纹一致、IP 一致的浏览器。
 
-```
- nvr-client (Win/Linux)          nvr-server (Linux)                 camoufox-bin --headless
- ┌────────────────────┐  TCP     ┌───────────────────────┐  FIFO    ┌──────────────────────┐
- │ WebRender + SWGL   │◀─zstd────│ record log (replayed  │◀─────────│ webrender::nvr       │
- │ winit + softbuffer │          │ to late joiners)      │          │ (RenderApi::send_txn)│
- │ popup overlay      │──input──▶│ token check           │──TCP────▶│ camoufox.cfg JS:     │
- └────────────────────┘  JSON    └───────────────────────┘ loopback │ input, title, popups │
-                                                                    └──────────────────────┘
-```
+![nvr-replay 从录制的数据流渲染出的维基百科页面](replay-wikipedia.png)
 
-## Status
+- 客户端：Windows 10/11 x64、macOS 11+（Apple 芯片与 Intel 通用）；Linux x64 也可用
+- 服务端：Linux x86-64（Debian 12+ / Ubuntu 22.04+）
+- 许可：MPL-2.0
 
-Proof of concept, tested on Ubuntu 24.04 against Camoufox 159.0-beta.35
-(Firefox 159). Tested: Linux client under Xvfb, Windows client under Wine.
-**Release binaries only work with a browser built from the same Camoufox
-tree with `gecko/nvr-gecko.patch` applied.** The patched browser is not
-distributed here.
+---
 
-## Layout
+## 项目背景
 
-| Path | What |
+做跨境电商、社媒矩阵、广告投放的人需要长期维护许多“身份”：每个账号要有固定的浏览器指纹
+（UA、屏幕、字体、WebGL、时区、语言……）和固定的出口 IP。常见做法有两种，各有硬伤：
+
+| 做法 | 问题 |
 |---|---|
-| `gecko/nvr-gecko.patch` | Gecko patch on top of Camoufox (`webrender/src/nvr.rs` recorder, hook in `render_api.rs`, external-image reader in `SharedSurfacesParent.cpp` + `bindings.rs`, workspace members). |
-| `gecko/nvr-input.cfg.js` | Autoconfig block for input injection, title and popup reporting. It is active only when `MOZ_NVR_INPUT_PORT` is set, so normal launches are unaffected. |
-| `gecko/install-cfg.sh` | Appends or replaces that block in `dist/bin/camoufox.cfg`. |
-| `nvr-server/` | Server. Copy it to `gfx/wr/nvr-server`. |
-| `nvr-client/` | Client library + `nvr-client` (GUI) + `nvr-replay` (dump → PNG). Copy it to `gfx/wr/nvr-client`. |
-| `build-tools.sh` | Builds the Linux server and client plus the static Windows client into `/build/nvr-dist`. |
+| 本地指纹浏览器 + 代理 | 指纹在本机生成，真实硬件、系统字体、时区、WebRTC 容易泄漏；换电脑或多人协作时，环境、Cookie 难以迁移；代理链路不稳定时直接掉线或暴露真实 IP。 |
+| 云电脑 / 远程桌面（RDP、VNC、云手机式串流） | 传的是视频画面：文字发糊、滚动卡顿、带宽高（每路几 Mbps）；一台云主机通常只能跑一个完整桌面，成本高。 |
 
-## Build
+NVR Browser 走第三条路：**浏览器在云端运行，绘制在本地完成。**
+浏览器、Cookie、IP、指纹全部固定在服务器上；本地只负责“显示”和“操作”，
+因此换电脑、多人轮流使用都不会改变网站看到的环境。
 
-On a Linux build host that has a prepared Camoufox tree (`make dir` done):
+## 作用
 
-```sh
-cd camoufox-159.0-beta.35
-git apply /path/to/nvr-poc/gecko/nvr-gecko.patch
-cp -r /path/to/nvr-poc/nvr-client /path/to/nvr-poc/nvr-server gfx/wr/
-./mach build                                  # browser with the recorder
-/path/to/nvr-poc/gecko/install-cfg.sh obj-*/dist/bin
+- **一个云端浏览器身份 = 一个服务器进程**：指纹由 Camoufox 的指纹库生成（Windows / macOS / Linux 身份可选），
+  时区、语言、地理位置可按服务器或代理的 IP 自动匹配，重启后会话（标签页、登录状态）自动恢复。
+- **本地使用体验接近本机浏览器**：
+  - 文字清晰（客户端本地光栅化，支持 Windows ClearType、HiDPI/Retina）；
+  - 窗口大小自适应：远端浏览器窗口跟随客户端窗口大小（限制在指纹的屏幕尺寸之内），1:1 显示不缩放；
+  - 键盘、鼠标、滚轮、中文输入法、右键菜单、下拉框、弹出面板；
+  - **剪贴板双向同步**（文本）；
+  - **文件上传**：网页的“选择文件”会弹出本机的文件对话框；
+  - **文件下载**：浏览器下载完成的文件自动保存到本机“下载”文件夹；
+  - **声音**：网页声音（Opus 编码）在本机播放；
+  - 鼠标指针形状同步（手形、文本、调整大小……）；
+  - 网页全屏（视频）时客户端自动全屏，F11 手动切换全屏；
+  - 断线自动重连，服务器或浏览器重启后自动恢复画面。
+- **安全**：客户端与服务端之间是 TLS 加密连接，客户端用“证书指纹钉扎”验证服务器（无需域名和 CA），
+  用随机令牌鉴权；一条 `nvr://` 链接包含全部连接信息。
+- **多客户端**：多个客户端可以同时连接同一个浏览器（例如一人操作、一人旁观），后加入者看到相同画面。
+
+## 原理
+
+### 整体结构
+
+```
+ 本机：nvr-client（Windows / macOS）           云端：nvr-server（Linux）                 云端：camoufox-bin --headless
+ ┌──────────────────────────────┐   TLS 1.3  ┌───────────────────────────────┐   FIFO   ┌──────────────────────────────┐
+ │ WebRender + SWGL（CPU 渲染）  │◀──────────│ 录制日志（给后加入的客户端回放）│◀─────────│ WebRender 事务录制器          │
+ │ winit 窗口 + softbuffer       │  view 连接 │ 事件 / 声音 / 下载 广播         │          │ (webrender::nvr)             │
+ │ 弹出层叠加、光标、全屏        │            │ PulseAudio 虚拟声卡 → Opus      │◀─────────│ 声音 → PulseAudio null sink   │
+ │ Opus 解码 → 系统声卡          │            │                               │          │                              │
+ │ 剪贴板、文件对话框、下载保存  │──────────▶│ 令牌校验、窗口尺寸限制、上传落盘│─TCP 回环▶│ camoufox.cfg 中的 NVR 脚本：  │
+ └──────────────────────────────┘ input 连接 └───────────────────────────────┘          │ 注入输入、剪贴板、文件选择器、│
+                                                                                         │ 下载监听、标题/弹出层/光标上报│
+                                                                                         └──────────────────────────────┘
 ```
 
-The recorder needs WebRender's `serde` feature. Gecko enables it through the
-`capture` feature, which Firefox builds with by default.
+### 为什么传“绘制指令”而不是视频
 
-Tools (Windows cross-build needs `rustup target add x86_64-pc-windows-gnu` and
-`apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64`):
+Firefox 的渲染分两步：页面布局后生成 **显示列表**（display list：在哪里画什么文字、矩形、图片、阴影……），
+再由 **WebRender** 把显示列表合成为像素。WebRender 是独立的 Rust 库，所有输入都通过“事务”（transaction）
+经 `RenderApi::send_transaction` 送入。
+
+NVR 在服务器上的 Gecko 里打了一个小补丁（`gecko/nvr-gecko.patch`）：在 `send_transaction` 处把每个事务
+（显示列表、字体、图片、预先光栅化的 blob 图块、滚动/动画属性……）序列化后写入一个 FIFO。
+nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端内置**同版本**的 WebRender，
+用纯 CPU 的软件 GL（SWGL）重放这些事务，得到与服务器上完全一致的画面。
+
+好处：
+
+- **清晰**：文字由客户端用本机字形光栅化器绘制（Windows 上为 DirectWrite/ClearType），没有视频压缩的模糊和色块；
+- **省带宽**：静止页面几乎不产生数据（实测约 1 KB/s，主要是心跳），滚动只传滚动偏移和新进入视野的内容；
+  实测在维基百科长文中持续滚动约 60–70 KB/s（1280×800 窗口）。新客户端连接时要先回放录制日志，
+  浏览几分钟后约数 MB（已压缩）；
+- **低延迟**：没有视频编码/解码的缓冲。
+
+代价：客户端和浏览器必须来自**同一份 WebRender 源码**（记录格式是 WebRender 内部类型的 bincode）。
+本仓库的 `wr/` 就是从该 Camoufox 版本中取出的 WebRender，因此三者总是一起发布、一起升级。
+版本不一致时会通过魔数和协议版本号明确报错，而不是花屏。
+
+### 后加入与内存控制
+
+显示列表采用增量“驻留（interning）”编码：后一个事务引用前面事务里出现过的内容，
+因此一个新客户端必须从浏览器启动时的第一条记录开始回放。服务器在内存中保留这份录制日志，
+新客户端连上时先快速回放日志，再接收实时数据。
+
+日志在内存中按 4 MiB 一段压缩存放（zstd，约为原始大小的 1/10），新客户端直接收到这些压缩段。
+日志有上限（默认 512 MiB 压缩后大小，`--max-log-mb`；按实测估算，持续高强度浏览约 2–3 小时，日常使用更久）。超过上限后日志被丢弃；之后若有新客户端加入，
+服务器会重启浏览器（会话恢复会自动打开原来的标签页、保持登录），所有客户端自动重连并从新的日志开始。
+
+### 输入与浏览器内的脚本
+
+nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌，`camoufox.cfg` 中的 NVR 脚本
+（`gecko/nvr-input.cfg.js`，仅在该变量存在时启用）在 127.0.0.1 上监听，接收服务器转发的 JSON 输入，并：
+
+- 用 Juggler（Playwright 驱动 Firefox 的同一套机制）的方式把鼠标、键盘注入为**可信的**窗口级事件，
+  用 `nsITextInputProcessor` 提交输入法文字，网页看到的是普通用户输入；
+- 上报窗口标题、弹出层（菜单、下拉框都是独立的 WebRender 文档）的位置，客户端把它们叠加到页面上；
+- 用一个替换了 `@mozilla.org/filepicker;1` 的文件选择器把“选择文件”转给客户端，上传完成后把服务器上的路径交给页面；
+- 监听下载列表，下载完成时通知服务器把文件推给客户端；
+- 同步剪贴板；把新窗口合并为标签页（客户端只显示一个窗口）；
+- 光标形状由 Gecko 补丁中的 `HeadlessWidget::SetCursor` 发出通知，脚本转发给客户端。
+
+### 窗口尺寸与指纹一致性
+
+指纹中有固定的屏幕尺寸（如 1920×1080）。客户端窗口变化时，远端浏览器窗口跟随变化（防抖 150 ms），
+但不会超过指纹的屏幕尺寸，也不小于 400×300 —— 这与真实用户在 1920×1080 显示器上调整窗口大小时网页看到的情况一致：
+`screen.*` 始终是指纹值，`window.outerWidth/innerWidth` 是真实窗口大小。
+
+### 声音
+
+服务器为浏览器启动一个私有的 PulseAudio（只有一个 null sink，即“虚拟声卡”），`parec` 采集其输出，
+编码为 48 kHz 立体声 Opus（每包 20 ms，128 kbps，静音时不发送），客户端解码后经 60 ms 抖动缓冲送入系统默认输出设备。
+
+### 连接与安全
+
+- 每个客户端建立两条 TLS 连接：`view`（服务器 → 客户端：画面、事件、声音、下载）和 `input`（客户端 → 服务器：输入、剪贴板、上传）。
+  两条都以一行 JSON 握手开始：`{"v":1,"token":"…","role":"view"}`。
+- 服务器首次启动时生成自签名证书（`/var/lib/nvr/tls`）；链接中的 `cert=` 是证书的 SHA-256，客户端只接受该证书（钉扎），
+  中间人无法冒充服务器。重装服务器（证书变化）后需要换新链接。
+- 令牌是 144 位随机数，常量时间比较。**链接等同于浏览器的控制权，请勿泄露**。
+- 双方每 15 秒心跳，45 秒无数据视为断线，客户端以 1–15 秒退避重连。
+
+协议细节见 [`nvr-proto/src/lib.rs`](nvr-proto/src/lib.rs)。
+
+---
+
+## 安装
+
+### 服务器（Linux x86-64）
+
+至少 2 核 4 GB 内存、5 GB 可用磁盘（浏览器连同三套系统字体约 2.5 GB），开放一个 TCP 端口（默认 7878）。
 
 ```sh
-SRC=$PWD nvr-poc/build-tools.sh
-# -> /build/nvr-dist/linux/{nvr-server,nvr-client,nvr-replay}
-#    /build/nvr-dist/windows/{nvr-client.exe,nvr-replay.exe}   (~16 MB, no extra DLLs)
+# 在服务器上，以 root 身份：
+curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.0.0/nvr-server-1.0.0-linux-x86_64.tar.gz
+tar xzf nvr-server-1.0.0-linux-x86_64.tar.gz
+cd nvr-server-1.0.0
+./install.sh                      # Windows 身份，时区/语言按服务器 IP
+# 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
+#     ./install.sh --os macos --port 443 --start-url https://example.com
 ```
 
-**The browser and nvr-server/nvr-client must be built from the same tree.** The
-record format is bincode of WebRender's internal types. A version mismatch is
-detected through the magic number (`WRNVR\0\0\x02`), but any change to
-WebRender's types needs a rebuild of both sides.
+安装脚本会：安装依赖（PulseAudio、GTK 等运行库、Python venv）、把程序装到 `/opt/nvr`、
+生成浏览器指纹 `/etc/nvr/fingerprint.json`、创建并启动 systemd 服务 `nvr`（以 `nvr` 用户运行），
+最后打印客户端链接：
 
-## Run
+```
+nvr://3f9c…@203.0.113.7:7878?cert=5be1…
+```
 
-Server (Linux, no display needed):
+常用命令：
 
 ```sh
-nvr-server --browser /path/dist/bin/camoufox-bin \
-           --env-json env.json \            # fingerprint env (CAMOU_CONFIG_*, FONTCONFIG_FILE, TZ, …)
-           --listen 0.0.0.0:7878 --token SECRET \
-           https://example.com
+sudo nvr-server link                 # 再次显示客户端链接
+journalctl -u nvr -f                 # 查看日志
+sudo nvr-fingerprint --geoip --out /etc/nvr/fingerprint.json && sudo systemctl restart nvr   # 换一个新身份
+sudo nvr-fingerprint --proxy socks5://1.2.3.4:1080 --geoip --out /etc/nvr/fingerprint.json   # 换代理
+sudo ./install.sh --uninstall [--purge]                       # 卸载（--purge 同时删除数据）
 ```
 
-- `--env-json` takes a JSON object of env vars, or `{ "env": {…} }` as written by
-  a fingerprint generator. The headless screen size comes from the
-  fingerprint's `screen.width/height`; override it with `--width/--height`.
-- The fingerprint's font pack must sit in **the same browser's** `dist/bin/fonts`
-  and `FONTCONFIG_FILE` must point there. Web content processes are sandboxed
-  and can only read fonts there; otherwise every page renders as hex boxes
-  while the browser UI looks fine.
-- Without `--token` (or `$NVR_TOKEN`), a random token is generated and printed.
-- `NVR_SERVER_DUMP=file.bin` also writes the stream to a file. Render it with
-  `nvr-replay file.bin outdir [--every N] [--list]`.
-- The server exits when the browser exits.
+更多选项写在 `/etc/nvr/nvr.env`（`NVR_ARGS`，见 `nvr-server --help`），例如 `--public-host 域名`、`--max-log-mb`、`--no-audio`。
 
-Client:
+> 云服务器请在安全组/防火墙中放行该 TCP 端口。安装脚本会自动在已启用的 ufw 中放行。
 
-```sh
-nvr-client server:7878 --token SECRET        # or NVR_TOKEN=SECRET nvr-client server:7878
-```
+### 客户端
 
-Or, for double-click use (Windows), put `nvr-client.ini` next to the exe:
+从 [Releases](https://github.com/aidever/nvr-browser/releases) 下载：
+
+- **Windows**：`nvr-client-windows-x86_64.zip`，解压后运行 `nvr-client.exe`（单文件，无需安装）。
+- **macOS**：`nvr-client-macos-universal.zip`，解压得到 `NVR Browser.app`，拖到“应用程序”。
+  该应用没有 Apple 开发者签名，第一次打开时请**右键 → 打开**（或执行 `xattr -dr com.apple.quarantine "/Applications/NVR Browser.app"`）。
+
+首次使用：在服务器上复制 `nvr-server link` 输出的整行链接，然后启动客户端，它会识别剪贴板中的链接，确认后保存，以后直接连接。
+也可以手动写配置文件 `nvr-client.ini`（放在程序旁边，或 Windows `%APPDATA%\nvr-browser\`、
+macOS `~/Library/Application Support/nvr-browser/`），见 [`docs/client-ini-example.ini`](docs/client-ini-example.ini)：
 
 ```ini
-server = server:7878
-token = SECRET
-# optional:
-fullscreen = no    # yes: start in borderless fullscreen
-cleartype = yes    # no: grayscale text (default yes on Windows only)
+link = nvr://TOKEN@HOST:7878?cert=...
+fullscreen = no
+clipboard = yes
+audio = yes
+hidpi = yes
 ```
 
-- The client starts **maximized**, and the remote browser window follows the
-  client window's size (resizing settles for 150 ms first), so the browser is
-  always shown 1:1, as sharp as a local browser. The size is kept inside the
-  fingerprint's screen (and at least 400×300); a client window larger than
-  that shows a border around the browser. **F11** toggles borderless
-  fullscreen. This matches the fingerprint: `screen` stays the identity's,
-  and `window.outer/innerWidth` are real sizes, as on a desktop where the
-  user resizes the window. `--width/--height` start with that window size
-  instead of maximized.
-- Text: the browser is Linux and marks its text grayscale. On Windows the
-  client renders it with subpixel AA (ClearType, via DirectWrite) like a
-  Windows browser; WebRender still uses grayscale where the background is not
-  opaque. Glyphs are rasterized on the client, so pages cannot see this.
-  Wine's DirectWrite has no real ClearType, so judge this on real Windows.
-- Mouse (click, double-click, right-click → context menu), wheel, keyboard and
-  IME text (Chinese etc.) are forwarded. Menus, `<select>` dropdowns and panels
-  are separate WebRender documents and are drawn over the page at the
-  position the browser reports.
-- Keys: the client tracks which keys the browser has seen go down. When the
-  window loses focus (Alt+Tab, Win key, a dialog) it releases them; modifiers
-  are released without key events, so Alt+Tab does not toggle the browser's
-  menu bar. Releases of keys the browser never saw go down are dropped. The
-  server also releases all modifiers when a client disconnects or crashes.
-- Several clients can connect at the same time. A late joiner replays the log
-  and gets the same picture.
-- Progress, font checks, focus/modifier-key events (not typed text) and
-  errors are written to `nvr-client.log` next to the executable. On Windows,
-  fatal errors and crashes also pop up a message box.
-  `NVR_DEBUG=1` adds popup/document tracing on stderr.
-- Font instances come from a Linux browser. On other platforms the client
-  drops the FreeType-only flags (they share bits with the Windows/macOS
-  flags), and on Windows it logs fonts that DirectWrite rejects (WebRender
-  would silently fall back to Arial, which shows the server's glyph ids as
-  boxes).
+快捷键：**F11** 全屏；macOS 上 **⌘** 相当于远端的 Ctrl（⌘C/⌘V/⌘T/⌘W…），**⌘Q** 退出客户端。
+日志：Windows `%LOCALAPPDATA%\nvr-browser\nvr-client.log`，macOS `~/Library/Application Support/nvr-browser/nvr-client.log`。
 
-## Security
+---
 
-- The TCP stream is **not encrypted**. Use it over SSH (`ssh -L 7878:127.0.0.1:7878`),
-  WireGuard or similar, and let the server listen on `127.0.0.1`.
-- The token stops strangers from connecting and driving the browser. It is
-  compared in constant time.
-- The browser's input socket is loopback-only and uses its own per-run token.
+## 从源码构建
 
-## Known limits
+```sh
+# 客户端与服务端程序（Rust 1.80+）
+cargo build --release -p nvr-client -p nvr-server
+# Linux 需要：libasound2-dev libgtk-3-dev cmake
+# Windows 客户端（在 Linux 上交叉编译，静态链接）：
+scripts/build-windows-gnu.sh
+# macOS 通用 .app：
+scripts/bundle-macos.sh <arm64 nvr-client> <x86_64 nvr-client> out/
+```
 
-- The server keeps the whole record log in memory, so late joiners can rebuild
-  the scene. Very long sessions grow it (Wikipedia: ~10 MB per page load). A
-  periodic "keyframe" (server-side scene snapshot) would bound this.
-- Video/canvas/WebGL content arrives as external images, read on the
-  browser side. High-frame-rate video is bandwidth-heavy (raw BGRA + zstd).
-- Only the most recent browser window is driven; a second browser window
-  is not shown separately.
-- Clipboard and file upload/download are not forwarded yet.
-- Headless mode has no desktop theme, and Gecko's stand-ins for the system
-  colors it has no entry for are white: toolbars (`-moz-headerbar*`), the
-  sidebar (`-moz-sidebar*`) and tree column headers (`-moz-colheader*`) were
-  white on white. `nvr-input.cfg.js` sets Firefox's light Windows colors for
-  all of them (chrome-only, not visible to pages).
-- Headless Gecko only composites when something changes, so an idle page
-  sends nothing. That is expected, not a stall.
+浏览器（只在构建服务端发行包时需要，约 1 小时，需要 16 GB 以上内存）：
 
-## License
+```sh
+git clone https://github.com/daijro/camoufox && cd camoufox && git checkout v159.0-beta.42
+make dir                                   # 取得 Firefox 源码并打上 Camoufox 补丁
+cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patch
+./mach build && ./mach package             # 之后用 scripts/package-server.sh 打包
+```
 
-MPL-2.0 (see `LICENSE`), the same as WebRender and Gecko, which this code patches and links.
+| 目录 | 内容 |
+|---|---|
+| `gecko/nvr-gecko.patch` | Gecko 补丁：WebRender 事务录制器（`webrender/src/nvr.rs`）、外部图像读取、无头光标通知。 |
+| `gecko/nvr-input.cfg.js` | 浏览器内的 NVR 脚本（输入、剪贴板、文件、下载、弹出层…）。 |
+| `wr/` | 与浏览器同版本的 WebRender / SWGL 源码（来自 Firefox，MPL-2.0）。 |
+| `nvr-proto/` | 协议常量与链接格式。 |
+| `nvr-server/` | 服务端。 |
+| `nvr-client/` | 客户端（`nvr-client`）与离线回放工具（`nvr-replay`）。 |
+| `server/` | 安装脚本、指纹生成器。 |
+| `scripts/` | 构建、打包、测试脚本。 |
+
+## 已知限制
+
+- 视频、Canvas、WebGL 内容以图像（BGRA + zstd）传输，高帧率视频比普通浏览耗带宽，适合偶尔观看，不适合长时间看高清视频。
+- 每个服务器进程是一个浏览器身份；多个身份请运行多个实例（不同端口、不同 `--state` 目录）。
+- 剪贴板只同步文本；上传不支持选择文件夹。
+- 录制日志达到上限（默认 512 MiB 压缩后大小，持续高强度浏览约 2–3 小时）后，**新的**连接（包括断线重连、电脑睡眠唤醒）
+  会让服务器重启浏览器：标签页和登录状态由会话恢复保留，但页面会重新加载，未提交的表单内容会丢失。
+  内存充足时可调大 `--max-log-mb`。
+- HTTP 代理的账号密码由浏览器弹窗询问一次（可保存）；Firefox 不支持带密码的 SOCKS5 代理。
+- macOS 应用未经 Apple 公证（见上文的打开方法）。
+
+## 许可
+
+MPL-2.0（见 `LICENSE`），与其所修改和链接的 WebRender、Gecko 相同。浏览器基于 [Camoufox](https://github.com/daijro/camoufox)（MPL-2.0）。

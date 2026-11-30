@@ -1,0 +1,143 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+//! Settings: `nvr-client.ini` next to the executable, else in the per-user
+//! config directory (`%APPDATA%\nvr-browser`, `~/Library/Application
+//! Support/nvr-browser`, `~/.config/nvr-browser`).
+//!
+//! ```ini
+//! link = nvr://TOKEN@HOST:PORT?cert=...   ; printed by nvr-server
+//! fullscreen = no                          ; start in fullscreen
+//! cleartype = yes                          ; subpixel text (default on Windows)
+//! clipboard = yes                          ; share the clipboard with the browser
+//! audio = yes                              ; play the browser's sound
+//! hidpi = yes                              ; render at the display's scale factor
+//! ```
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use nvr_proto::Link;
+
+use crate::diag::log;
+
+pub const FILE_NAME: &str = "nvr-client.ini";
+
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("nvr-browser"))
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .map(|d| d.join("nvr-browser"))
+        .or_else(|| std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf()))
+}
+
+pub struct Config {
+    pub values: HashMap<String, String>,
+    /// Where the settings came from, or where they are saved.
+    pub path: Option<PathBuf>,
+}
+
+fn parse(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    map
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(FILE_NAME)));
+        let user = config_dir().map(|d| d.join(FILE_NAME));
+        for path in [beside, user.clone()].into_iter().flatten() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                log(&format!("settings from {}", path.display()));
+                return Config { values: parse(&text), path: Some(path) };
+            }
+        }
+        Config { values: HashMap::new(), path: user }
+    }
+
+    /// `no`/`off`/`false`/`0` -> false, anything else -> true.
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        self.values
+            .get(key)
+            .map_or(default, |v| !matches!(v.to_ascii_lowercase().as_str(), "no" | "off" | "false" | "0"))
+    }
+
+    /// The configured link: `None` if there is none, `Some(None)` if it is
+    /// not a valid link.
+    pub fn link(&self) -> Option<Option<Link>> {
+        self.values.get("link").filter(|l| !l.is_empty()).map(|l| Link::parse(l))
+    }
+
+    /// Stores the link, keeping the other settings (and comments) of the file.
+    pub fn save_link(&mut self, link: &Link) -> std::io::Result<PathBuf> {
+        let path = self.path.clone().ok_or_else(|| std::io::Error::other("no config directory"))?;
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut out: Vec<String> =
+            old.lines().filter(|l| !l.trim_start().to_ascii_lowercase().starts_with("link")).map(str::to_owned).collect();
+        if out.is_empty() {
+            out.push("; NVR browser client settings (see README)".into());
+        }
+        out.insert(out.len().min(1), format!("link = {}", link.to_url()));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, out.join("\n") + "\n")?;
+        self.values.insert("link".into(), link.to_url());
+        Ok(path)
+    }
+}
+
+/// First run: no link configured. A link in the clipboard (the user copied
+/// what the server printed) is offered; otherwise the user is told where to
+/// get one.
+pub fn first_run(cfg: &mut Config) -> Option<Link> {
+    let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+    let found = clip.split_whitespace().find(|w| w.starts_with("nvr://")).map(Link::parse);
+    match found {
+        Some(Some(link)) => {
+            let ok = rfd::MessageDialog::new()
+                .set_title("NVR browser")
+                .set_level(rfd::MessageLevel::Info)
+                .set_description(format!(
+                    "Connect to the NVR server at {} using the link in the clipboard?\n\nThe link is saved, so next time the client connects directly.",
+                    link.server
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if ok != rfd::MessageDialogResult::Yes {
+                return None;
+            }
+            match cfg.save_link(&link) {
+                Ok(p) => log(&format!("link saved to {}", p.display())),
+                Err(e) => log(&format!("could not save the link: {e}")),
+            }
+            Some(link)
+        }
+        Some(None) => {
+            crate::diag::message_box("The clipboard holds an nvr:// link, but it is not complete. Copy the whole line that nvr-server printed.");
+            None
+        }
+        None => {
+            let place = cfg.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| FILE_NAME.into());
+            crate::diag::message_box(&format!(
+                "No server configured.\n\n\
+                 On the server, run:  nvr-server link\n\
+                 copy the nvr://… link it prints, and start NVR browser again: it picks the link up from the clipboard.\n\n\
+                 (Or write  link = nvr://…  into {place})"
+            ));
+            None
+        }
+    }
+}

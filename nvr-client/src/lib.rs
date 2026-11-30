@@ -462,6 +462,10 @@ impl DocRenderer {
 
 impl Drop for DocRenderer {
     fn drop(&mut self) {
+        // Unregister from the (shared) render backend first and wait for it:
+        // a backend still holding this window would send results to the
+        // dropped renderer and panic.
+        self.api.shut_down(true);
         self.ctx.make_current();
         if let Some(r) = self.renderer.take() {
             r.deinit();

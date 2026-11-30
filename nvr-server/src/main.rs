@@ -1,254 +1,63 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 //! nvr-server: runs a headless Camoufox whose WebRender transactions are
-//! recorded (gecko patch `webrender::nvr`) and streams them to nvr-client.
+//! recorded (gecko patch `webrender::nvr`) and streams them to nvr-client
+//! over TLS, together with the browser's sound, downloads and clipboard.
 //!
-//! nvr-server --browser <camoufox-bin> [--env-json env.json] [--listen 0.0.0.0:7878]
-//!            [--token T | $NVR_TOKEN] [--width W --height H] [--profile DIR] [URL]
+//! ```text
+//! nvr-server --browser <camoufox-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
+//!            [--state /var/lib/nvr] [--public-host HOST] [--token T | $NVR_TOKEN]
+//!            [--width W --height H] [--max-log-mb N] [--no-audio] [URL]
+//! nvr-server link [--state DIR]        print the client link of an installed server
+//! ```
 //!
-//! Wire protocol (TCP):
-//!   client -> server: one JSON line `{"token": "..."}`, then
-//!                     one JSON line per input event (see nvr-input.cfg.js).
-//!   server -> client: a zstd stream of `MAGIC` followed by frames
-//!                     `kind: u8, len: u32 LE, payload`; kind 0 is a WebRender
-//!                     record (bincode `webrender::nvr::Record`), kind 1 a JSON
-//!                     event from the browser (e.g. `{"t":"title","s":"..."}`).
-//!
-//! A client that connects late gets the whole log from the start: display
-//! lists are interned deltas, so every record is needed to rebuild the scene.
-//! The connection is not encrypted; tunnel it (SSH, WireGuard) over untrusted
-//! networks. The token only keeps strangers from driving the browser.
+//! See `nvr_proto` for the wire protocol.
+
+mod audio;
+mod browser;
+mod files;
+mod hub;
+mod tls;
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const MAGIC: &[u8; 8] = b"WRNVR\0\0\x02";
-const KIND_RECORD: u8 = 0;
-const KIND_EVENT: u8 = 1;
+use nvr_proto::{frame, Link, KIND_EVENT, PROTOCOL};
 
-#[derive(Default)]
-struct Log {
-    frames: Vec<Arc<Vec<u8>>>,
-    bytes: usize,
-    closed: bool,
-}
+use browser::{Browser, MAGIC};
+use hub::{Out, Shared, Viewer};
 
-struct Shared {
-    log: Mutex<Log>,
-    grew: Condvar,
-    /// Line-oriented link to the input server inside the browser.
-    input: Mutex<Option<TcpStream>>,
-    token: String,
-    /// Headless screen size; the browser window is kept inside it.
-    screen: (u32, u32),
-}
+/// A viewer that has received nothing for this long gets a ping, so NAT
+/// routers keep the connection and the client knows the server is alive.
+const PING_EVERY: Duration = Duration::from_secs(15);
+/// Clients ping their input connection at the same rate.
+const INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 
-impl Shared {
-    /// Window size a client asked for, kept between a usable minimum and
-    /// the (fingerprint) screen: a real window is never larger than it.
-    fn clamp_size(&self, w: u64, h: u64) -> (u64, u64) {
-        let (sw, sh) = (self.screen.0 as u64, self.screen.1 as u64);
-        (w.clamp(400.min(sw), sw), h.clamp(300.min(sh), sh))
-    }
+static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
 
-    fn push(&self, kind: u8, payload: &[u8]) {
-        let mut frame = Vec::with_capacity(5 + payload.len());
-        frame.push(kind);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(payload);
-        let mut log = self.log.lock().unwrap();
-        log.bytes += frame.len();
-        log.frames.push(Arc::new(frame));
-        self.grew.notify_all();
-    }
-
-    fn close(&self) {
-        self.log.lock().unwrap().closed = true;
-        self.grew.notify_all();
-    }
-
-    fn send_input(&self, line: &str) {
-        let mut input = self.input.lock().unwrap();
-        if let Some(stream) = input.as_mut() {
-            if stream.write_all(line.as_bytes()).and_then(|_| stream.write_all(b"\n")).is_err() {
-                eprintln!("nvr-server: input link lost");
-                *input = None;
-            }
-        }
-    }
-}
-
-/// JSON with every non-ASCII character escaped, so the browser side can read
-/// it as a byte string.
-fn ascii_json(v: &serde_json::Value) -> String {
-    let s = v.to_string();
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c);
-        } else {
-            let mut buf = [0u16; 2];
-            for u in c.encode_utf16(&mut buf) {
-                out.push_str(&format!("\\u{:04x}", u));
-            }
-        }
-    }
-    out
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(data)
 }
 
 fn random_token() -> String {
-    let mut b = [0u8; 16];
+    let mut b = [0u8; 18];
     File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("read /dev/urandom");
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Reads the recorder's FIFO into the log.
-fn record_reader(shared: Arc<Shared>, fifo: PathBuf) {
-    // Blocks until the browser opens the pipe (on its first transaction).
-    let file = File::open(&fifo).expect("open recorder FIFO");
-    unsafe {
-        // Bigger pipe buffer: fewer stalls of the browser's compositor thread.
-        use std::os::fd::AsRawFd;
-        libc::fcntl(file.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20);
-    }
-    let mut r = BufReader::with_capacity(1 << 20, file);
-    let mut magic = [0u8; 8];
-    if r.read_exact(&mut magic).is_err() || &magic != MAGIC {
-        eprintln!("nvr-server: recorder stream has a different version; rebuild the browser and server together");
-        std::process::exit(1);
-    }
-    eprintln!("nvr-server: browser is streaming");
-    // Debugging aid: NVR_SERVER_DUMP=<file> keeps a copy for nvr-replay.
-    let mut dump = std::env::var_os("NVR_SERVER_DUMP").map(|p| {
-        let mut f = BufWriter::new(File::create(p).expect("create NVR_SERVER_DUMP"));
-        f.write_all(MAGIC).unwrap();
-        f
-    });
-    let mut n = 0u64;
-    loop {
-        let mut len = [0u8; 4];
-        if r.read_exact(&mut len).is_err() {
-            break;
-        }
-        let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
-        if r.read_exact(&mut buf).is_err() {
-            break;
-        }
-        if let Some(f) = dump.as_mut() {
-            let _ = f.write_all(&len).and_then(|_| f.write_all(&buf)).and_then(|_| f.flush());
-        }
-        shared.push(KIND_RECORD, &buf);
-        n += 1;
-        if n % 1000 == 0 {
-            let log = shared.log.lock().unwrap();
-            eprintln!("nvr-server: {n} records, log {} MiB", log.bytes >> 20);
-        }
-    }
-    eprintln!("nvr-server: recorder stream ended");
-    shared.close();
-}
-
-/// Connects to the browser's input server and relays its events.
-fn input_link(shared: Arc<Shared>, port: u16, token: String) {
-    let stream = loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(s) => break s,
-            Err(_) => thread::sleep(Duration::from_millis(250)),
-        }
-    };
-    let _ = stream.set_nodelay(true);
-    let mut w = stream.try_clone().unwrap();
-    w.write_all(format!("{token}\n").as_bytes()).unwrap();
-    *shared.input.lock().unwrap() = Some(w);
-    eprintln!("nvr-server: input link up");
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { break };
-        shared.push(KIND_EVENT, line.as_bytes());
-    }
-    eprintln!("nvr-server: input link closed");
-    *shared.input.lock().unwrap() = None;
-}
-
-fn serve_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
-    let peer = stream.peer_addr()?;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut hello = String::new();
-    reader.read_line(&mut hello)?;
-    let hello: serde_json::Value = serde_json::from_str(&hello).unwrap_or_default();
-    let token = hello["token"].as_str().unwrap_or("");
-    if !ct_eq(token.as_bytes(), shared.token.as_bytes()) {
-        eprintln!("nvr-server: {peer}: bad token");
-        return Ok(());
-    }
-    stream.set_read_timeout(None)?;
-    eprintln!("nvr-server: {peer}: connected");
-    if let (Some(w), Some(h)) = (hello["w"].as_u64(), hello["h"].as_u64()) {
-        let (w, h) = shared.clamp_size(w, h);
-        shared.send_input(&ascii_json(&serde_json::json!({"t": "resize", "w": w, "h": h})));
-    }
-
-    // Writer: the whole log, then whatever is appended to it.
-    let writer_shared = shared.clone();
-    let out = stream.try_clone()?;
-    let writer = thread::spawn(move || -> std::io::Result<()> {
-        let mut z = zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 16, out), 3)?;
-        z.write_all(MAGIC)?;
-        let mut next = 0;
-        loop {
-            let batch: Vec<Arc<Vec<u8>>> = {
-                let mut log = writer_shared.log.lock().unwrap();
-                while next == log.frames.len() && !log.closed {
-                    log = writer_shared.grew.wait(log).unwrap();
-                }
-                if next == log.frames.len() {
-                    break;
-                }
-                log.frames[next..].to_vec()
-            };
-            next += batch.len();
-            for f in &batch {
-                z.write_all(f)?;
-            }
-            z.flush()?;
-        }
-        z.finish()?.flush()
-    });
-
-    // Reader: input events.
-    for line in reader.lines() {
-        // A client that crashes or closes with unread data resets the
-        // connection; that must still reach the cleanup below.
-        let Ok(line) = line else { break };
-        match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(mut v) if v.get("t").is_some() => {
-                if v["t"] == "resize" {
-                    let (w, h) = shared.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
-                    v["w"] = w.into();
-                    v["h"] = h.into();
-                }
-                shared.send_input(&ascii_json(&v))
-            }
-            _ => eprintln!("nvr-server: {peer}: ignoring malformed input {line:?}"),
-        }
-    }
-    eprintln!("nvr-server: {peer}: disconnected");
-    // Keys the client still held (it crashed or was closed mid-shortcut)
-    // must not stay down in the browser.
-    shared.send_input(&ascii_json(&serde_json::json!({"t": "reset"})));
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    let _ = writer.join();
-    Ok(())
 }
 
 /// `screen.width` / `screen.height` from Camoufox's config, which is split
@@ -265,113 +74,415 @@ fn fingerprint_screen(env: &HashMap<String, String>) -> Option<(u32, u32)> {
     Some((v["screen.width"].as_u64()? as u32, v["screen.height"].as_u64()? as u32))
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut browser = None;
-    let mut env_json = None;
-    let mut listen = "0.0.0.0:7878".to_string();
-    let mut token = std::env::var("NVR_TOKEN").ok();
-    let (mut width, mut height) = (None::<u32>, None::<u32>);
-    let mut profile = None;
-    let mut url = None;
-    while let Some(a) = args.next() {
-        let mut val = || args.next().unwrap_or_else(|| panic!("{a} needs a value"));
-        match a.as_str() {
-            "--browser" => browser = Some(val()),
-            "--env-json" => env_json = Some(val()),
-            "--listen" => listen = val(),
-            "--token" => token = Some(val()),
-            "--width" => width = Some(val().parse().expect("--width")),
-            "--height" => height = Some(val().parse().expect("--height")),
-            "--profile" => profile = Some(val()),
-            "-h" | "--help" => {
-                println!("usage: nvr-server --browser <camoufox-bin> [--env-json env.json] [--listen ADDR] [--token T] [--width W --height H] [--profile DIR] [URL]");
-                return;
+/// The address other machines most likely reach this one at: the source
+/// address of the default route (no packet is sent).
+fn guess_public_host() -> Option<String> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    Some(s.local_addr().ok()?.ip().to_string())
+}
+
+/// Reads one line (the hello) without buffering past it.
+fn read_line(r: &mut impl Read, max: usize) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() < max {
+        r.read_exact(&mut b)?;
+        if b[0] == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).into_owned());
+        }
+        line.push(b[0]);
+    }
+    Err(std::io::Error::other("hello too long"))
+}
+
+struct Server {
+    browser: Arc<Browser>,
+    uploads: files::Uploads,
+    token: String,
+    tls: Arc<rustls::ServerConfig>,
+}
+
+impl Server {
+    fn serve(&self, tcp: TcpStream) -> std::io::Result<()> {
+        let peer = tcp.peer_addr()?;
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+        let conn = rustls::ServerConnection::new(self.tls.clone()).map_err(std::io::Error::other)?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let hello: serde_json::Value = serde_json::from_str(&read_line(&mut tls, 4096)?).unwrap_or_default();
+        if !ct_eq(hello["token"].as_str().unwrap_or("").as_bytes(), self.token.as_bytes()) {
+            eprintln!("nvr-server: {peer}: bad token");
+            return Ok(());
+        }
+        let version = hello["v"].as_u64().unwrap_or(0);
+        match hello["role"].as_str() {
+            Some("view") if version == PROTOCOL => {
+                eprintln!("nvr-server: {peer}: viewer connected ({})", hello["client"].as_str().unwrap_or("?"));
+                tls.sock.set_read_timeout(None)?;
+                let r = self.serve_view(tls);
+                eprintln!("nvr-server: {peer}: viewer disconnected");
+                r
             }
-            _ if !a.starts_with('-') => url = Some(a),
-            _ => panic!("unknown argument {a}"),
+            Some("view") => {
+                let msg = format!(
+                    "This client speaks protocol {version}, the server {PROTOCOL}. Install the client from the same release as the server ({}).",
+                    env!("CARGO_PKG_VERSION")
+                );
+                eprintln!("nvr-server: {peer}: {msg}");
+                let mut z = zstd::stream::write::Encoder::new(tls, 3)?;
+                z.write_all(MAGIC)?;
+                z.write_all(&frame(KIND_EVENT, serde_json::json!({"t": "error", "s": msg}).to_string().as_bytes()))?;
+                z.finish()?.flush()
+            }
+            Some("input") if version == PROTOCOL => {
+                tls.sock.set_read_timeout(Some(INPUT_TIMEOUT))?;
+                self.serve_input(tls);
+                // Keys the client still held (it crashed or was closed
+                // mid-shortcut) must not stay down in the browser.
+                self.browser.send_input(&serde_json::json!({"t": "reset"}));
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
-    let browser = browser.expect("--browser <path to camoufox-bin> is required");
-    let token = token.unwrap_or_else(|| {
-        let t = random_token();
-        eprintln!("nvr-server: client token: {t}");
-        t
+
+    fn serve_view(&self, tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>) -> std::io::Result<()> {
+        let shared = &self.browser.shared;
+        let mut hub = shared.lock();
+        if hub.truncated {
+            // The log no longer holds the whole scene: start a fresh run (the
+            // session is restored), which also reconnects the other viewers.
+            let old = hub.generation;
+            drop(hub);
+            eprintln!("nvr-server: a client joined after the replay log was dropped; restarting the browser");
+            self.browser.request_restart();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            hub = shared.lock();
+            while hub.generation == old && Instant::now() < deadline {
+                hub = shared.wait(hub, Duration::from_millis(200));
+            }
+        }
+        let id = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
+        let mut next = hub.base;
+        hub.viewers.insert(id, Viewer { next, ..Default::default() });
+        let generation = hub.generation;
+        drop(hub);
+
+        let result = (|| -> std::io::Result<()> {
+            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?;
+            w.raw(MAGIC)?;
+            w.flush()?;
+            let ping = Arc::new(frame(KIND_EVENT, br#"{"t":"ping"}"#));
+            loop {
+                let mut out: Vec<Out> = Vec::new();
+                {
+                    let mut hub = shared.lock();
+                    let deadline = Instant::now() + PING_EVERY;
+                    loop {
+                        if hub.generation != generation {
+                            return Ok(()); // the browser restarted; the client reconnects
+                        }
+                        match hub.read_from(next, &mut out) {
+                            Some(end) => next = end,
+                            None => {
+                                eprintln!("nvr-server: viewer {id} fell behind the replay log; disconnecting");
+                                return Ok(());
+                            }
+                        }
+                        if let Some(v) = hub.viewers.get_mut(&id) {
+                            v.next = next;
+                            out.extend(v.queue.drain(..).map(Out::Raw));
+                            out.extend(v.live.drain(..).map(Out::Raw));
+                        }
+                        if !out.is_empty() {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            out.push(Out::Raw(ping.clone()));
+                            break;
+                        }
+                        hub = shared.wait(hub, deadline - Instant::now());
+                    }
+                }
+                for o in &out {
+                    match o {
+                        Out::Raw(f) => w.raw(f)?,
+                        Out::Sealed(z) => w.sealed(z)?,
+                    }
+                }
+                w.flush()?;
+                // Viewers' queues shrank: a waiting file transfer may go on.
+                shared.notify();
+            }
+        })();
+        shared.lock().viewers.remove(&id);
+        shared.notify();
+        result
+    }
+
+    fn serve_input(&self, tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>) {
+        for line in BufReader::new(tls).lines() {
+            // A client that crashes resets the connection; that must still
+            // reach the cleanup in the caller.
+            let Ok(line) = line else { break };
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            match v["t"].as_str() {
+                None | Some("ping") => {}
+                Some("resize") => {
+                    let (w, h) = self.browser.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
+                    v["w"] = w.into();
+                    v["h"] = h.into();
+                    self.browser.send_input(&v);
+                }
+                Some(_) => {
+                    if !self.uploads.handle(&self.browser, &v) {
+                        self.browser.send_input(&v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Args {
+    browser: Option<PathBuf>,
+    fingerprint: Option<PathBuf>,
+    listen: String,
+    state: PathBuf,
+    public_host: Option<String>,
+    token: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    max_log_mb: usize,
+    audio: bool,
+    profile: Option<PathBuf>,
+    url: Option<String>,
+}
+
+const USAGE: &str = "usage: nvr-server --browser <camoufox-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
+                  [--state /var/lib/nvr] [--public-host HOST] [--token T]
+                  [--width W --height H] [--max-log-mb 512] [--no-audio] [--profile DIR] [URL]
+       nvr-server link [--state DIR]";
+
+fn parse_args() -> (Option<String>, Args) {
+    let mut args = std::env::args().skip(1).peekable();
+    let command = args.peek().filter(|a| !a.starts_with('-')).filter(|a| *a == "link").cloned();
+    if command.is_some() {
+        args.next();
+    }
+    let mut a = Args {
+        browser: None,
+        fingerprint: None,
+        listen: format!("0.0.0.0:{}", nvr_proto::DEFAULT_PORT),
+        state: PathBuf::from("/var/lib/nvr"),
+        public_host: None,
+        token: std::env::var("NVR_TOKEN").ok().filter(|t| !t.is_empty()),
+        width: None,
+        height: None,
+        max_log_mb: 512,
+        audio: true,
+        profile: None,
+        url: None,
+    };
+    while let Some(arg) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| die(&format!("{arg} needs a value")));
+        match arg.as_str() {
+            "--browser" => a.browser = Some(val().into()),
+            "--fingerprint" | "--env-json" => a.fingerprint = Some(val().into()),
+            "--listen" => a.listen = val(),
+            "--state" => a.state = val().into(),
+            "--public-host" => a.public_host = Some(val()),
+            "--token" => a.token = Some(val()),
+            "--width" => a.width = Some(val().parse().unwrap_or_else(|_| die("--width"))),
+            "--height" => a.height = Some(val().parse().unwrap_or_else(|_| die("--height"))),
+            "--max-log-mb" => a.max_log_mb = val().parse().unwrap_or_else(|_| die("--max-log-mb")),
+            "--no-audio" => a.audio = false,
+            "--profile" => a.profile = Some(val().into()),
+            "-V" | "--version" => {
+                println!("nvr-server {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            _ if !arg.starts_with('-') => a.url = Some(arg),
+            _ => die(&format!("unknown argument {arg}\n{USAGE}")),
+        }
+    }
+    (command, a)
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("nvr-server: {msg}");
+    std::process::exit(2);
+}
+
+/// The fingerprint file: `{"env": {...}, "prefs": {...}}` as written by
+/// `nvr-fingerprint`, or a plain object of environment variables.
+fn read_fingerprint(path: &Path) -> (HashMap<String, String>, serde_json::Map<String, serde_json::Value>) {
+    let v: serde_json::Value = File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| serde_json::from_reader(f).map_err(|e| e.to_string()))
+        .unwrap_or_else(|e| die(&format!("fingerprint {}: {e}", path.display())));
+    let env_obj = v.get("env").unwrap_or(&v).as_object().cloned().unwrap_or_default();
+    let env = env_obj
+        .into_iter()
+        .map(|(k, v)| (k, v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
+        .collect();
+    let prefs = v.get("prefs").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+    (env, prefs)
+}
+
+fn main() {
+    let (command, args) = parse_args();
+    if command.as_deref() == Some("link") {
+        match std::fs::read_to_string(args.state.join("link.txt")) {
+            Ok(l) => println!("{}", l.trim()),
+            Err(e) => die(&format!("no link in {} ({e}); has the server run yet?", args.state.display())),
+        }
+        return;
+    }
+    let binary = args.browser.clone().unwrap_or_else(|| die(&format!("--browser is required\n{USAGE}")));
+    std::fs::create_dir_all(&args.state).unwrap_or_else(|e| die(&format!("state dir {}: {e}", args.state.display())));
+
+    let token = args.token.clone().unwrap_or_else(|| {
+        let path = args.state.join("token");
+        match std::fs::read_to_string(&path) {
+            Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => {
+                let t = random_token();
+                write_private(&path, t.as_bytes()).unwrap_or_else(|e| die(&format!("write {}: {e}", path.display())));
+                t
+            }
+        }
     });
+    let identity = tls::load_or_create(&args.state.join("tls")).unwrap_or_else(|e| die(&e.to_string()));
 
-    let run_dir = std::env::temp_dir().join(format!("nvr-server-{}", std::process::id()));
-    std::fs::create_dir_all(&run_dir).unwrap();
-    let fifo = run_dir.join("wr.fifo");
-    let ok = Command::new("mkfifo").arg("-m").arg("600").arg(&fifo).status().map(|s| s.success());
-    assert!(matches!(ok, Ok(true)), "mkfifo failed");
-    let profile = profile.map(PathBuf::from).unwrap_or_else(|| run_dir.join("profile"));
-    std::fs::create_dir_all(&profile).unwrap();
-    let input_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let input_token = random_token();
-
-    let mut env: HashMap<String, String> = HashMap::new();
-    if let Some(path) = env_json {
-        let v: serde_json::Value = serde_json::from_reader(File::open(&path).expect("open --env-json")).expect("parse --env-json");
-        let map = v.get("env").unwrap_or(&v).as_object().expect("--env-json: object of env vars");
-        for (k, v) in map {
-            env.insert(k.clone(), v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()));
+    let (env, prefs) = match &args.fingerprint {
+        Some(p) => read_fingerprint(p),
+        None => {
+            eprintln!("nvr-server: no --fingerprint given; the browser runs with its default (Linux) identity");
+            (HashMap::new(), serde_json::Map::new())
         }
-    }
-    // The headless screen should be the fingerprint's screen: popups are
-    // kept inside it, and pages can compare it with window sizes.
+    };
+    // The headless screen is the fingerprint's screen: popups are kept
+    // inside it, and pages compare it with the window size.
     let fp_screen = fingerprint_screen(&env);
-    let width = width.or(fp_screen.map(|s| s.0)).unwrap_or(1920);
-    let height = height.or(fp_screen.map(|s| s.1)).unwrap_or(1080);
-    eprintln!("nvr-server: headless screen {width}x{height}");
-    let shared = Arc::new(Shared {
-        log: Mutex::new(Log::default()),
-        grew: Condvar::new(),
-        input: Mutex::new(None),
-        token,
-        screen: (width, height),
+    let screen = (
+        args.width.or(fp_screen.map(|s| s.0)).unwrap_or(1920),
+        args.height.or(fp_screen.map(|s| s.1)).unwrap_or(1080),
+    );
+    eprintln!("nvr-server {}: headless screen {}x{}", env!("CARGO_PKG_VERSION"), screen.0, screen.1);
+
+    let shared = Arc::new(Shared::new(args.max_log_mb << 20));
+    let pulse = if args.audio { audio::start(&args.state.join("audio"), shared.clone()) } else { None };
+    let downloads = args.state.join("downloads");
+    let dl_dir = downloads.clone();
+    let on_event = Box::new(move |b: &Browser, v: serde_json::Value| match v["t"].as_str() {
+        Some("download") => files::send_download(b.shared.clone(), &dl_dir, v["path"].as_str().unwrap_or("")),
+        Some("pick") if b.shared.lock().viewers.is_empty() => {
+            b.send_input(&serde_json::json!({"t": "picked", "id": v["id"], "paths": []}));
+        }
+        _ => b.shared.broadcast(Arc::new(frame(KIND_EVENT, v.to_string().as_bytes())), false),
     });
-    let mut cmd = Command::new(&browser);
-    cmd.arg("--headless").arg("--no-remote").arg("-profile").arg(&profile);
-    if let Some(u) = &url {
-        cmd.arg(u);
-    }
-    cmd.envs(&env)
-        .env("MOZ_HEADLESS_WIDTH", width.to_string())
-        .env("MOZ_HEADLESS_HEIGHT", height.to_string())
-        .env("MOZ_NVR_PIPE", &fifo)
-        .env("MOZ_NVR_INPUT_PORT", input_port.to_string())
-        .env("MOZ_NVR_INPUT_TOKEN", &input_token)
-        .env("MOZ_CRASHREPORTER_DISABLE", "1")
-        .env_remove("MOZ_NVR_DUMP_DIR")
-        .stdin(Stdio::null());
-    let mut child = cmd.spawn().expect("start browser");
-    eprintln!("nvr-server: browser pid {}", child.id());
-
+    let browser = Arc::new(Browser::new(shared.clone(), screen, on_event));
+    let cfg = browser::Config {
+        binary,
+        profile: args.profile.clone().unwrap_or_else(|| args.state.join("profile")),
+        run_dir: args.state.join("run"),
+        downloads,
+        env,
+        prefs,
+        screen,
+        start_url: args.url.clone(),
+        pulse_server: pulse.map(|p| p.server),
+    };
     {
-        let s = shared.clone();
-        thread::spawn(move || record_reader(s, fifo));
-        let s = shared.clone();
-        thread::spawn(move || input_link(s, input_port, input_token));
-    }
-    {
-        let run_dir = run_dir.clone();
-        thread::spawn(move || {
-            let status = child.wait();
-            eprintln!("nvr-server: browser exited: {status:?}");
-            let _ = std::fs::remove_dir_all(&run_dir);
-            std::process::exit(0);
-        });
+        let b = browser.clone();
+        thread::Builder::new().name("browser".into()).spawn(move || browser::supervise(b, cfg)).unwrap();
     }
 
-    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| panic!("listen on {listen}: {e}"));
-    eprintln!("nvr-server: listening on {listen}");
+    let listener = TcpListener::bind(&args.listen).unwrap_or_else(|e| die(&format!("listen on {}: {e}", args.listen)));
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(nvr_proto::DEFAULT_PORT);
+    let host = args.public_host.clone().or_else(guess_public_host).unwrap_or_else(|| "SERVER-IP".into());
+    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
+    let link = Link { token: token.clone(), server: format!("{host}:{port}"), cert: identity.fingerprint.clone() };
+    let _ = write_private(&args.state.join("link.txt"), format!("{}\n", link.to_url()).as_bytes());
+    eprintln!("nvr-server: listening on {} (TLS)", args.listen);
+    eprintln!("nvr-server: client link (keep it secret, it grants control of the browser):");
+    eprintln!("    {}", link.to_url());
+
+    let server = Arc::new(Server { browser, uploads: files::Uploads::new(args.state.join("uploads")), token, tls: identity.config });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let s = shared.clone();
+        let s = server.clone();
         thread::spawn(move || {
-            if let Err(e) = serve_client(s, stream) {
-                eprintln!("nvr-server: client error: {e}");
+            if let Err(e) = s.serve(stream) {
+                if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                    eprintln!("nvr-server: connection: {e}");
+                }
             }
         });
+    }
+}
+
+/// A viewer's stream: a sequence of zstd frames. Live data goes through a
+/// streaming encoder; sealed log segments (complete zstd frames) are copied
+/// in between, which ends the current encoder frame first.
+struct ViewWriter<W: Write> {
+    enc: Option<zstd::stream::write::Encoder<'static, W>>,
+    out: Option<W>,
+}
+
+impl<W: Write> ViewWriter<W> {
+    fn new(w: W) -> std::io::Result<Self> {
+        Ok(ViewWriter { enc: Some(zstd::stream::write::Encoder::new(w, 3)?), out: None })
+    }
+
+    fn raw(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if self.enc.is_none() {
+            let w = self.out.take().expect("writer");
+            self.enc = Some(zstd::stream::write::Encoder::new(w, 3)?);
+        }
+        self.enc.as_mut().unwrap().write_all(data)
+    }
+
+    fn sealed(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if let Some(e) = self.enc.take() {
+            self.out = Some(e.finish()?);
+        }
+        self.out.as_mut().unwrap().write_all(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match (&mut self.enc, &mut self.out) {
+            (Some(e), _) => e.flush(),
+            (None, Some(w)) => w.flush(),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn view_writer_mixes_frames() {
+        let mut w = ViewWriter::new(Vec::new()).unwrap();
+        w.raw(b"magic-").unwrap();
+        w.flush().unwrap();
+        w.sealed(&zstd::bulk::compress(b"sealed-one-", 3).unwrap()).unwrap();
+        w.sealed(&zstd::bulk::compress(b"sealed-two-", 3).unwrap()).unwrap();
+        w.raw(b"live").unwrap();
+        w.flush().unwrap();
+        let bytes = w.enc.take().unwrap().finish().unwrap();
+        let mut d = zstd::stream::read::Decoder::new(&bytes[..]).unwrap();
+        let mut s = String::new();
+        d.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "magic-sealed-one-sealed-two-live");
     }
 }

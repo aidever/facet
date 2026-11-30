@@ -72,19 +72,6 @@ index fb367358be..344094bd7b 100644
      assert!(unsafe { is_in_render_thread() });
  
      // Ensure the WR profiler callbacks are hooked up to the Gecko profiler.
-diff --git a/gfx/wr/Cargo.toml b/gfx/wr/Cargo.toml
-index ab91663fb7..d923ef4674 100644
---- a/gfx/wr/Cargo.toml
-+++ b/gfx/wr/Cargo.toml
-@@ -5,6 +5,8 @@ members = [
-     "webrender_api",
-     "wrench",
-     "wrshell",
-+    "nvr-client",
-+    "nvr-server",
- ]
- resolver = "2"
- 
 diff --git a/gfx/wr/webrender/src/lib.rs b/gfx/wr/webrender/src/lib.rs
 index b64b96bb50..985ef393c6 100644
 --- a/gfx/wr/webrender/src/lib.rs
@@ -99,59 +86,6 @@ index b64b96bb50..985ef393c6 100644
  
  pub mod shader_source {
      include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
-diff --git a/gfx/wr/webrender/src/render_api.rs b/gfx/wr/webrender/src/render_api.rs
-index c55fec97ee..b2aadce2dc 100644
---- a/gfx/wr/webrender/src/render_api.rs
-+++ b/gfx/wr/webrender/src/render_api.rs
-@@ -1526,8 +1526,14 @@ impl RenderApi {
-     pub fn send_transaction(&mut self, document_id: DocumentId, transaction: Transaction) {
-         let mut transaction = transaction.finalize(document_id);
- 
-+        #[cfg(feature = "serde")]
-+        let nvr_fonts = crate::nvr::font_instance_extras(&transaction);
-+
-         self.resources.update(&mut transaction);
- 
-+        #[cfg(feature = "serde")]
-+        crate::nvr::record(&mut transaction, nvr_fonts);
-+
-         if transaction.generate_frame.as_bool() {
-             transaction.profile.start_time(profiler::API_SEND_TIME);
-             transaction.profile.start_time(profiler::TOTAL_FRAME_CPU_TIME);
-diff --git a/gfx/wr/webrender/src/scene_building.rs b/gfx/wr/webrender/src/scene_building.rs
-index 7f3f26e55b..8900cf6f01 100644
---- a/gfx/wr/webrender/src/scene_building.rs
-+++ b/gfx/wr/webrender/src/scene_building.rs
-@@ -2878,7 +2878,13 @@ impl<'a> SceneBuilder<'a> {
-                 .limit_by(font_instance.render_mode);
-             let mut flags = font_instance.flags;
-             if let Some(options) = glyph_options {
--                render_mode = render_mode.limit_by(options.render_mode);
-+                #[allow(unused_mut)]
-+                let mut item_mode = options.render_mode;
-+                #[cfg(feature = "serde")]
-+                if item_mode == crate::api::FontRenderMode::Alpha && crate::nvr::subpixel_text() {
-+                    item_mode = crate::api::FontRenderMode::Subpixel;
-+                }
-+                render_mode = render_mode.limit_by(item_mode);
-                 flags |= options.flags;
-             }
- 
-diff --git a/gfx/wr/webrender_api/src/display_list.rs b/gfx/wr/webrender_api/src/display_list.rs
-index ebf1681395..089fad9fb3 100644
---- a/gfx/wr/webrender_api/src/display_list.rs
-+++ b/gfx/wr/webrender_api/src/display_list.rs
-@@ -569,6 +569,10 @@ impl BuiltDisplayList {
-         &self.delta
-     }
- 
-+    pub fn spatial_tree_data(&self) -> &[u8] {
-+        &self.payload.spatial_tree
-+    }
-+
-     pub fn items_data(&self) -> &[u8] {
-         &self.payload.items_data
-     }
 diff --git a/gfx/wr/webrender/src/nvr.rs b/gfx/wr/webrender/src/nvr.rs
 new file mode 100644
 index 0000000000..d406cbed19
@@ -567,3 +501,105 @@ index 0000000000..d406cbed19
 +        rec.out = None;
 +    }
 +}
+diff --git a/gfx/wr/webrender/src/render_api.rs b/gfx/wr/webrender/src/render_api.rs
+index c55fec97ee..b2aadce2dc 100644
+--- a/gfx/wr/webrender/src/render_api.rs
++++ b/gfx/wr/webrender/src/render_api.rs
+@@ -1526,8 +1526,14 @@ impl RenderApi {
+     pub fn send_transaction(&mut self, document_id: DocumentId, transaction: Transaction) {
+         let mut transaction = transaction.finalize(document_id);
+ 
++        #[cfg(feature = "serde")]
++        let nvr_fonts = crate::nvr::font_instance_extras(&transaction);
++
+         self.resources.update(&mut transaction);
+ 
++        #[cfg(feature = "serde")]
++        crate::nvr::record(&mut transaction, nvr_fonts);
++
+         if transaction.generate_frame.as_bool() {
+             transaction.profile.start_time(profiler::API_SEND_TIME);
+             transaction.profile.start_time(profiler::TOTAL_FRAME_CPU_TIME);
+diff --git a/gfx/wr/webrender/src/scene_building.rs b/gfx/wr/webrender/src/scene_building.rs
+index 7f3f26e55b..8900cf6f01 100644
+--- a/gfx/wr/webrender/src/scene_building.rs
++++ b/gfx/wr/webrender/src/scene_building.rs
+@@ -2878,7 +2878,13 @@ impl<'a> SceneBuilder<'a> {
+                 .limit_by(font_instance.render_mode);
+             let mut flags = font_instance.flags;
+             if let Some(options) = glyph_options {
+-                render_mode = render_mode.limit_by(options.render_mode);
++                #[allow(unused_mut)]
++                let mut item_mode = options.render_mode;
++                #[cfg(feature = "serde")]
++                if item_mode == crate::api::FontRenderMode::Alpha && crate::nvr::subpixel_text() {
++                    item_mode = crate::api::FontRenderMode::Subpixel;
++                }
++                render_mode = render_mode.limit_by(item_mode);
+                 flags |= options.flags;
+             }
+ 
+diff --git a/gfx/wr/webrender_api/src/display_list.rs b/gfx/wr/webrender_api/src/display_list.rs
+index ebf1681395..089fad9fb3 100644
+--- a/gfx/wr/webrender_api/src/display_list.rs
++++ b/gfx/wr/webrender_api/src/display_list.rs
+@@ -569,6 +569,10 @@ impl BuiltDisplayList {
+         &self.delta
+     }
+ 
++    pub fn spatial_tree_data(&self) -> &[u8] {
++        &self.payload.spatial_tree
++    }
++
+     pub fn items_data(&self) -> &[u8] {
+         &self.payload.items_data
+     }
+diff --git a/widget/headless/HeadlessWidget.cpp b/widget/headless/HeadlessWidget.cpp
+index 0979e7f0a4..70379be4ce 100644
+--- a/widget/headless/HeadlessWidget.cpp
++++ b/widget/headless/HeadlessWidget.cpp
+@@ -22,6 +22,8 @@
+ #include "mozilla/widget/PlatformWidgetTypes.h"
+ #include "mozilla/widget/Screen.h"
+ #include "nsIScreen.h"
++#include "mozilla/Services.h"
++#include "nsIObserverService.h"
+ 
+ using namespace mozilla;
+ using namespace mozilla::gfx;
+@@ -163,6 +165,23 @@ void HeadlessWidget::RaiseWindow() {
+   if (mWidgetListener) mWidgetListener->WindowActivated();
+ }
+ 
++// NVR: headless windows have no cursor; tell observers (the NVR input
++// script, which forwards it to the remote client) which one the page wants.
++void HeadlessWidget::SetCursor(const Cursor& aCursor) {
++  nsIWidget::SetCursor(aCursor);
++  static int32_t sLastCursor = -1;
++  int32_t cursor = int32_t(aCursor.mDefaultCursor);
++  if (cursor == sLastCursor || !NS_IsMainThread()) {
++    return;
++  }
++  sLastCursor = cursor;
++  if (nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService()) {
++    nsAutoString data;
++    data.AppendInt(cursor);
++    obs->NotifyObservers(nullptr, "nvr-cursor", data.get());
++  }
++}
++
+ void HeadlessWidget::Show(bool aState) {
+   mVisible = aState;
+ 
+diff --git a/widget/headless/HeadlessWidget.h b/widget/headless/HeadlessWidget.h
+index b9f4166887..a9bd3aa5f0 100644
+--- a/widget/headless/HeadlessWidget.h
++++ b/widget/headless/HeadlessWidget.h
+@@ -58,6 +58,7 @@ class HeadlessWidget final : public nsIWidget {
+ 
+   void Destroy() override;
+   void Show(bool aState) override;
++  void SetCursor(const Cursor& aCursor) override;
+   bool IsVisible() const override;
+   void Move(const DesktopPoint&) override;
+   void Resize(const DesktopSize&, bool aRepaint) override;

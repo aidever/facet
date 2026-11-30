@@ -1,152 +1,76 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 //! nvr-client: shows a remote Camoufox served by nvr-server.
 //!
-//! nvr-client <host:port> [--token T | $NVR_TOKEN] [--width 1280 --height 800]
+//! ```text
+//! nvr-client [nvr://TOKEN@HOST:PORT?cert=...] [--width W --height H]
+//! ```
 //!
-//! Without <host:port> the server and token are read from `nvr-client.ini`
-//! next to the executable (`server = host:port`, `token = ...`), so the client
-//! can be started by double-clicking it. Progress and errors go to
-//! `nvr-client.log` next to the executable; on Windows fatal errors are also
-//! shown in a message box (the GUI build has no console).
-//!
-//! The client starts maximized and the remote browser window follows the
-//! client window's size, so the browser is always shown 1:1 (sharp). The
-//! size is kept inside the fingerprint's screen; a larger client window shows
-//! a border. F11 toggles borderless fullscreen; `fullscreen = yes` in the ini
-//! starts that way. `cleartype = no` keeps grayscale text.
+//! Without a link on the command line the link comes from `nvr-client.ini`
+//! (see `config`); on first start a link in the clipboard is offered.
 //!
 //! The browser is drawn locally by WebRender (SWGL) from the transaction
-//! stream; mouse, wheel and keyboard input go back to the server as JSON lines.
+//! stream; input, clipboard and uploads go back as JSON lines; the browser's
+//! sound, cursor and downloads come with the stream. The remote browser
+//! window follows the client window's size (inside the fingerprint's
+//! screen), so the page is shown 1:1 and sharp. Lost connections are
+//! re-established automatically.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audio;
+mod config;
+mod diag;
+mod files;
+mod net;
+
 use std::collections::HashMap;
-use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufReader, Read};
 use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use diag::log;
+use net::Outbox;
 use nvr::webrender::api::DocumentId;
-use nvr::{EngineMsg, Frame, Session, KIND_EVENT, KIND_RECORD};
+use nvr::{EngineMsg, Frame, Session};
+use nvr_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_RECORD};
 use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId};
+
+const APP: &str = "NVR browser";
+/// macOS: Command acts as Control in the (Windows-identity) browser, so the
+/// usual shortcuts (Cmd+C, Cmd+T, ...) do what a Mac user expects.
+const MAC: bool = cfg!(target_os = "macos");
+/// The server pings every 15 s; this much silence means the link is dead.
+const VIEW_TIMEOUT: Duration = Duration::from_secs(45);
+const PING_EVERY: Duration = Duration::from_secs(15);
 
 enum UserEvent {
     Frame,
     Title(String),
-    /// The browser window's size; the local window follows it.
-    ViewSize(u32, u32),
-    Closed(String),
+    Connected,
+    Disconnected(String),
+    Fatal(String),
+    Clip(String),
+    Cursor(u32),
+    Pick(serde_json::Value),
+    Fullscreen(bool),
+    Downloaded(PathBuf),
+    /// A temporary title status (download finished) expired.
+    ClearStatus(String),
 }
-
-/// Diagnostics: a log file next to the executable, a panic hook and (on
-/// Windows) a crash handler, so failures are never silent in the GUI build.
-mod diag {
-    use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
-
-    static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
-    static START: OnceLock<Instant> = OnceLock::new();
-
-    pub fn log_path() -> Option<std::path::PathBuf> {
-        std::env::current_exe().ok().map(|e| e.with_extension("log"))
-    }
-
-    pub fn init() {
-        START.get_or_init(Instant::now);
-        if let Some(f) = log_path().and_then(|p| std::fs::File::create(p).ok()) {
-            *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
-        }
-        std::panic::set_hook(Box::new(|info| {
-            let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
-            let msg = format!("crash: panic in thread '{name}': {info}");
-            log(&msg);
-            log(&std::backtrace::Backtrace::force_capture().to_string());
-            message_box(&msg);
-            std::process::exit(101);
-        }));
-        #[cfg(windows)]
-        win::install_crash_handler();
-        log(&format!(
-            "nvr-client {} ({} {})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
-    }
-
-    pub fn log(s: &str) {
-        let t = START.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
-        eprintln!("nvr-client: {s}");
-        let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = g.as_mut() {
-            let _ = writeln!(f, "[{t:8.2}] {s}");
-            let _ = f.flush();
-        }
-    }
-
-    pub fn message_box(msg: &str) {
-        #[cfg(windows)]
-        win::message_box(msg);
-        #[cfg(not(windows))]
-        let _ = msg;
-    }
-
-    #[cfg(windows)]
-    mod win {
-        use windows_sys::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
-        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-
-        pub fn message_box(msg: &str) {
-            let mut text = msg.to_owned();
-            if let Some(p) = super::log_path() {
-                text += &format!("\n\nLog: {}", p.display());
-            }
-            let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-            let (text, title) = (w(&text), w("NVR browser"));
-            unsafe {
-                MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
-            }
-        }
-
-        unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
-            let rec = unsafe { &*(*info).ExceptionRecord };
-            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-            let addr = rec.ExceptionAddress as usize;
-            let what = match rec.ExceptionCode as u32 {
-                0xC0000005 => "access violation",
-                0xC00000FD => "stack overflow",
-                0xC000001D => "illegal instruction (CPU lacks a required instruction set?)",
-                0xC0000409 => "stack buffer overrun / fail-fast",
-                _ => "unhandled exception",
-            };
-            let msg = format!(
-                "crash: {what} (code 0x{:08X}) at 0x{addr:X} (exe+0x{:X})",
-                rec.ExceptionCode as u32,
-                addr.wrapping_sub(base)
-            );
-            super::log(&msg);
-            message_box(&msg);
-            0 // EXCEPTION_CONTINUE_SEARCH
-        }
-
-        pub fn install_crash_handler() {
-            unsafe {
-                SetUnhandledExceptionFilter(Some(on_crash));
-            }
-        }
-    }
-}
-use diag::log;
 
 fn fail(msg: String) -> ! {
     log(&format!("error: {msg}"));
@@ -154,70 +78,231 @@ fn fail(msg: String) -> ! {
     std::process::exit(1);
 }
 
-/// Settings from nvr-client.ini next to the exe (`key = value`, keys in
-/// lower case): `server`, `token`, `fullscreen`, `cleartype`.
-fn read_ini() -> HashMap<String, String> {
-    let mut ini = HashMap::new();
-    let Some(path) = std::env::current_exe().ok().map(|e| e.with_file_name("nvr-client.ini")) else {
-        return ini;
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else { return ini };
-    log(&format!("reading {}", path.display()));
-    for line in text.lines() {
-        let line = line.trim().trim_start_matches('\u{feff}');
-        if line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            ini.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-        }
-    }
-    ini
+/// How a connection ended.
+enum End {
+    /// Try again.
+    Retry(String),
+    /// The server rejected the client before streaming (wrong token).
+    Rejected,
+    /// Retrying cannot help (certificate mismatch, protocol version).
+    Fatal(String),
 }
 
-/// `no`/`off`/`false`/`0` -> false, anything else -> true.
-fn ini_flag(ini: &HashMap<String, String>, key: &str, default: bool) -> bool {
-    ini.get(key).map_or(default, |v| !matches!(v.to_ascii_lowercase().as_str(), "no" | "off" | "false" | "0"))
-}
-
-/// Network reader + WebRender engine. Returns when the stream ends.
-fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex<Option<Frame>>>) {
-    let (tx, rx) = mpsc::channel::<EngineMsg>();
-    {
-        let tx = tx.clone();
-        let reader = thread::Builder::new().name("net".into()).spawn(move || {
-            let result = (|| -> std::io::Result<()> {
-                let mut z = zstd::stream::read::Decoder::new(BufReader::with_capacity(1 << 16, stream))?;
-                nvr::read_magic(&mut z).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::InvalidData => e,
-                    _ => std::io::Error::new(e.kind(), format!("the server closed the connection (wrong token?): {e}")),
-                })?;
-                log("stream accepted by the server");
-                loop {
-                    let mut kind = [0u8; 1];
-                    if z.read_exact(&mut kind).is_err() {
-                        return Ok(());
-                    }
-                    let Some(payload) = nvr::read_chunk(&mut z)? else { return Ok(()) };
-                    let msg = match kind[0] {
-                        KIND_RECORD => EngineMsg::Record(nvr::decode_record(&payload)?),
-                        KIND_EVENT => EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned()),
-                        _ => continue,
-                    };
-                    if tx.send(msg).is_err() {
-                        return Ok(());
-                    }
+/// Keeps the client connected: connects, streams until the connection
+/// ends, and reconnects with back-off. Runs the WebRender engine, so it
+/// needs a large stack.
+fn connection(link: Link, outbox: Arc<Outbox>, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex<Option<Frame>>>, audio: Option<audio::Audio>) {
+    let audio = audio.map(Arc::new);
+    let mut delay = Duration::from_secs(1);
+    let mut rejected = 0;
+    loop {
+        let started = Instant::now();
+        let end = session(&link, &outbox, &proxy, &latest, audio.clone());
+        outbox.set(None);
+        let why = match end {
+            End::Fatal(msg) => {
+                let _ = proxy.send_event(UserEvent::Fatal(msg));
+                return;
+            }
+            End::Rejected => {
+                rejected += 1;
+                if rejected >= 3 {
+                    let _ = proxy.send_event(UserEvent::Fatal(
+                        "The server does not accept this client's link (wrong token).\n\n\
+                         Get the current link with  nvr-server link  on the server and update link = … in nvr-client.ini."
+                            .into(),
+                    ));
+                    return;
                 }
-            })();
-            let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));
-        });
-        if let Err(e) = reader {
-            fail(format!("network thread: {e}"));
+                "the server refused the link".to_string()
+            }
+            End::Retry(why) => {
+                rejected = 0;
+                why
+            }
+        };
+        if started.elapsed() > Duration::from_secs(30) {
+            delay = Duration::from_secs(1);
         }
+        log(&format!("disconnected: {why}; reconnecting in {}s", delay.as_secs()));
+        let _ = proxy.send_event(UserEvent::Disconnected(why));
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(15));
     }
+}
+
+fn session(
+    link: &Link,
+    outbox: &Arc<Outbox>,
+    proxy: &EventLoopProxy<UserEvent>,
+    latest: &Arc<Mutex<Option<Frame>>>,
+    audio: Option<Arc<audio::Audio>>,
+) -> End {
+    let classify = |e: std::io::Error| {
+        let s = e.to_string();
+        if s.contains(net::CERT_MISMATCH) {
+            End::Fatal(format!(
+                "{s}.\n\nEither the server was reinstalled (get the new link with  nvr-server link), \
+                 or someone is intercepting the connection."
+            ))
+        } else {
+            End::Retry(s)
+        }
+    };
+    log(&format!("connecting to {}", link.server));
+    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT)) {
+        Ok(v) => v,
+        Err(e) => return classify(e),
+    };
+    let view_sock = match view.sock.try_clone() {
+        Ok(s) => s,
+        Err(e) => return End::Retry(e.to_string()),
+    };
+    let mut z = match zstd::stream::read::Decoder::new(BufReader::with_capacity(1 << 16, view)) {
+        Ok(z) => z,
+        Err(e) => return End::Retry(e.to_string()),
+    };
+    if let Err(e) = nvr::read_magic(&mut z) {
+        return match e.kind() {
+            std::io::ErrorKind::InvalidData => End::Fatal(e.to_string()),
+            std::io::ErrorKind::UnexpectedEof => End::Rejected,
+            _ => classify(e),
+        };
+    }
+    let input = match net::connect(link, "input", None) {
+        Ok(i) => i,
+        Err(e) => return classify(e),
+    };
+    outbox.set(Some(input));
+    // Nothing is held down yet, whatever an earlier connection left.
+    outbox.send(&json!({"t": "reset"}));
+    log("connected");
+    let _ = proxy.send_event(UserEvent::Connected);
+
+    // Pings keep NAT mappings and show the server this client is alive; a
+    // broken input link also ends the view, so both reconnect.
+    let alive = Arc::new(AtomicBool::new(true));
+    {
+        let (alive1, outbox1) = (alive.clone(), outbox.clone());
+        let sock = view_sock.try_clone().ok();
+        thread::spawn(move || {
+            let (alive, outbox) = (alive1, outbox1);
+            while alive.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(500));
+                if !outbox.connected() {
+                    if let Some(s) = &sock {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    return;
+                }
+            }
+        });
+        let (alive2, outbox2) = (alive.clone(), outbox.clone());
+        thread::spawn(move || {
+            let (alive, outbox) = (alive2, outbox2);
+            let mut next = Instant::now() + PING_EVERY;
+            while alive.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(500));
+                if Instant::now() >= next {
+                    next = Instant::now() + PING_EVERY;
+                    outbox.send(&json!({"t": "ping"}));
+                }
+            }
+        });
+    }
+
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let fatal: Arc<Mutex<Option<String>>> = Arc::default();
+    {
+        let (tx, proxy, fatal) = (tx.clone(), proxy.clone(), fatal.clone());
+        thread::Builder::new()
+            .name("net".into())
+            .spawn(move || {
+                let mut downloads = files::Downloads::default();
+                let result = (|| -> std::io::Result<()> {
+                    loop {
+                        let mut kind = [0u8; 1];
+                        if let Err(e) = z.read_exact(&mut kind) {
+                            return match e.kind() {
+                                std::io::ErrorKind::UnexpectedEof => Ok(()),
+                                _ => Err(e),
+                            };
+                        }
+                        let Some(payload) = nvr::read_chunk(&mut z)? else { return Ok(()) };
+                        let msg = match kind[0] {
+                            KIND_RECORD => EngineMsg::Record(nvr::decode_record(&payload)?),
+                            KIND_EVENT => {
+                                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+                                let ev = match v["t"].as_str().unwrap_or("") {
+                                    "title" | "popups" | "log" => {
+                                        EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
+                                    }
+                                    "clip" => {
+                                        let _ = proxy.send_event(UserEvent::Clip(v["s"].as_str().unwrap_or("").into()));
+                                        continue;
+                                    }
+                                    "cursor" => {
+                                        let _ = proxy.send_event(UserEvent::Cursor(v["c"].as_u64().unwrap_or(0) as u32));
+                                        continue;
+                                    }
+                                    "pick" => {
+                                        let _ = proxy.send_event(UserEvent::Pick(v));
+                                        continue;
+                                    }
+                                    "fullscreen" => {
+                                        let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
+                                        continue;
+                                    }
+                                    "error" => {
+                                        *fatal.lock().unwrap() = Some(v["s"].as_str().unwrap_or("server error").into());
+                                        return Ok(());
+                                    }
+                                    _ => continue, // "ping" and events of newer servers
+                                };
+                                ev
+                            }
+                            KIND_AUDIO => {
+                                if let Some(a) = &audio {
+                                    a.push(payload);
+                                }
+                                continue;
+                            }
+                            KIND_FILE => {
+                                if let Some(path) = downloads.handle(&payload) {
+                                    let _ = proxy.send_event(UserEvent::Downloaded(path));
+                                }
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        if tx.send(msg).is_err() {
+                            return Ok(());
+                        }
+                    }
+                })();
+                let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));
+            })
+            .unwrap_or_else(|e| fail(format!("network thread: {e}")));
+    }
+    let why = engine(tx, rx, proxy, latest);
+    alive.store(false, Ordering::Relaxed);
+    let _ = view_sock.shutdown(std::net::Shutdown::Both);
+    if let Some(msg) = fatal.lock().unwrap().take() {
+        return End::Fatal(msg);
+    }
+    End::Retry(why)
+}
+
+/// Applies records to the WebRender session and publishes composed frames
+/// (window plus popups). Returns why the stream ended.
+fn engine(
+    tx: mpsc::Sender<EngineMsg>,
+    rx: mpsc::Receiver<EngineMsg>,
+    proxy: &EventLoopProxy<UserEvent>,
+    latest: &Arc<Mutex<Option<Frame>>>,
+) -> String {
     let mut records = 0usize;
     let mut first_frame = true;
-
     let mut session = Session::new(tx);
     let mut last_view = None;
     let mut dirty = Vec::new();
@@ -226,7 +311,7 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
     let mut popup_docs: Vec<Option<DocumentId>> = Vec::new();
     let mut frames: HashMap<DocumentId, Frame> = HashMap::new();
     loop {
-        let Ok(first) = rx.recv() else { return };
+        let Ok(first) = rx.recv() else { return "engine stopped".into() };
         // Apply everything that is already queued before rendering, so a burst
         // of records costs one frame instead of one per record.
         let mut msg = Some(first);
@@ -264,10 +349,7 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
                         _ => {}
                     }
                 }
-                EngineMsg::Closed(err) => {
-                    let _ = proxy.send_event(UserEvent::Closed(err.unwrap_or_else(|| "server closed the connection".into())));
-                    return;
-                }
+                EngineMsg::Closed(err) => return err.unwrap_or_else(|| "the server closed the connection".into()),
             }
             if Instant::now() < deadline {
                 msg = rx.try_recv().ok();
@@ -280,7 +362,6 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
                 last_view = view;
                 if let Some(v) = view {
                     log(&format!("browser view {}x{}", v.width, v.height));
-                    let _ = proxy.send_event(UserEvent::ViewSize(v.width as u32, v.height as u32));
                 }
             }
         }
@@ -290,11 +371,6 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
         for &(_, _, w, h) in &popups {
             let taken: Vec<DocumentId> = assigned.iter().flatten().copied().collect();
             assigned.push(session.find_popup_doc(w, h, &taken));
-        }
-        if assigned != popup_docs || changed {
-            if std::env::var_os("NVR_DEBUG").is_some() {
-                eprintln!("nvr: popups {popups:?} -> {assigned:?}; views {:?}", session.debug_views());
-            }
         }
         if assigned != popup_docs {
             for doc in assigned.iter().flatten() {
@@ -348,13 +424,16 @@ fn overlay(base: &mut Frame, top: &Frame, x: i32, y: i32) {
 }
 
 struct Input {
-    out: TcpStream,
+    outbox: Arc<Outbox>,
     pos: PhysicalPosition<f64>,
     modifiers: ModifiersState,
     buttons: u32,
     last_click: Option<(Instant, PhysicalPosition<f64>, u32, u32)>,
     last_key_text: Option<(Instant, String)>,
     placement: Placement,
+    /// Device pixels per CSS pixel of the browser (the client's scale
+    /// factor with `hidpi`, else 1).
+    dpr: f64,
     /// Keys the browser has seen go down and not up: code -> key.
     held: HashMap<String, String>,
     /// Keyboard diagnostics written to the log so far (capped).
@@ -363,20 +442,20 @@ struct Input {
 
 impl Input {
     fn send(&mut self, v: serde_json::Value) {
-        let mut line = v.to_string();
-        line.push('\n');
-        let _ = self.out.write_all(line.as_bytes());
+        self.outbox.send(&v);
     }
 
     fn mods(&self) -> u32 {
         let m = self.modifiers;
-        (m.alt_key() as u32) | (m.control_key() as u32) << 1 | (m.shift_key() as u32) << 2 | (m.super_key() as u32) << 3
+        let (ctrl, meta) = if MAC { (m.control_key() || m.super_key(), false) } else { (m.control_key(), m.super_key()) };
+        (m.alt_key() as u32) | (ctrl as u32) << 1 | (m.shift_key() as u32) << 2 | (meta as u32) << 3
     }
 
-    /// Window position -> browser window position.
+    /// Window position -> browser window position (CSS pixels).
     fn remote_pos(&self) -> (f64, f64) {
         let p = self.placement;
-        (((self.pos.x - p.ox) / p.scale).max(0.0), ((self.pos.y - p.oy) / p.scale).max(0.0))
+        let s = p.scale * self.dpr;
+        (((self.pos.x - p.ox) / s).max(0.0), ((self.pos.y - p.oy) / s).max(0.0))
     }
 
     fn mouse(&mut self, t: &str, button: u32, clicks: u32) {
@@ -439,26 +518,77 @@ fn dom_key(key: &Key) -> String {
     }
 }
 
+/// The system cursor for Gecko's `nsCursor` (widget/nsIWidget.h order);
+/// `None` hides the cursor.
+fn cursor_icon(c: u32) -> Option<CursorIcon> {
+    use CursorIcon::*;
+    Some(match c {
+        1 => Wait,
+        2 => Text,
+        3 => Pointer,
+        4 => NResize,
+        5 => SResize,
+        6 => WResize,
+        7 => EResize,
+        8 => NwResize,
+        9 => SeResize,
+        10 => NeResize,
+        11 => SwResize,
+        12 => Crosshair,
+        13 => Move,
+        14 => Help,
+        15 => Copy,
+        16 => Alias,
+        17 => ContextMenu,
+        18 => Cell,
+        19 => Grab,
+        20 => Grabbing,
+        21 => Progress,
+        22 => ZoomIn,
+        23 => ZoomOut,
+        24 => NotAllowed,
+        25 => ColResize,
+        26 => RowResize,
+        27 => NoDrop,
+        28 => VerticalText,
+        29 => AllScroll,
+        30 => NeswResize,
+        31 => NwseResize,
+        32 => NsResize,
+        33 => EwResize,
+        34 => return None,
+        _ => Default,
+    })
+}
+
 struct App {
     proxy: EventLoopProxy<UserEvent>,
-    stream: Option<TcpStream>,
+    link: Option<Link>,
     latest: Arc<Mutex<Option<Frame>>>,
     input: Input,
     initial: (u32, u32),
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
-    view: Option<(u32, u32)>,
     /// Start in borderless fullscreen instead of a maximized window.
     start_fullscreen: bool,
     /// `--width/--height` given: start with that window size, not maximized.
     sized: bool,
+    hidpi: bool,
+    audio: bool,
     /// Window size not yet sent to the browser, and when it was last changed.
     pending_resize: Option<(PhysicalSize<u32>, Instant)>,
-    /// Size last sent to the browser.
-    sent_size: Option<PhysicalSize<u32>>,
+    /// Size (CSS pixels) and scale (percent) last sent to the browser.
+    sent_size: Option<(u32, u32, u32)>,
     /// Until this time, maximize again if the window manager undoes it
     /// (Wine restores a window maximized before it was mapped).
     keep_maximized: Option<Instant>,
+    clipboard: Option<arboard::Clipboard>,
+    /// The clipboard text both sides are known to have.
+    last_clip: Option<String>,
+    /// The page asked for fullscreen (so leaving it ends ours).
+    page_fullscreen: bool,
+    page_title: String,
+    status: Option<String>,
 }
 
 /// How long the window size must settle before the browser follows it.
@@ -483,12 +613,46 @@ impl App {
             el.set_control_flow(ControlFlow::WaitUntil(due));
             return;
         }
-        self.pending_resize = None;
         el.set_control_flow(ControlFlow::Wait);
-        if self.sent_size != Some(size) {
-            self.sent_size = Some(size);
-            log(&format!("browser window -> {}x{}", size.width, size.height));
-            self.input.send(json!({"t": "resize", "w": size.width, "h": size.height}));
+        if !self.input.outbox.connected() {
+            return; // sent once connected
+        }
+        self.pending_resize = None;
+        let dpr = self.input.dpr;
+        let (w, h) = ((size.width as f64 / dpr).round() as u32, (size.height as f64 / dpr).round() as u32);
+        let sent = (w, h, (dpr * 100.0).round() as u32);
+        if self.sent_size != Some(sent) {
+            self.sent_size = Some(sent);
+            log(&format!("browser window -> {w}x{h} at scale {dpr}"));
+            self.input.send(json!({"t": "resize", "w": w, "h": h, "scale": dpr}));
+        }
+    }
+
+    fn update_title(&self) {
+        let Some(w) = &self.window else { return };
+        let page = if self.page_title.is_empty() { APP } else { &self.page_title };
+        match &self.status {
+            Some(s) => w.set_title(&format!("{page} — {s}")),
+            None => w.set_title(page),
+        }
+    }
+
+    /// Local clipboard -> browser, when it changed (checked when the window
+    /// gets focus, i.e. after the user copied something elsewhere).
+    fn push_clipboard(&mut self) {
+        let Some(cb) = self.clipboard.as_mut() else { return };
+        let text = match cb.get_text() {
+            Ok(t) => t,
+            Err(arboard::Error::ContentNotAvailable) => return,
+            Err(e) => {
+                log(&format!("clipboard read: {e}"));
+                return;
+            }
+        };
+        if self.last_clip.as_ref() != Some(&text) && text.len() <= 1 << 20 && self.input.outbox.connected() {
+            log(&format!("clipboard -> browser ({} chars)", text.chars().count()));
+            self.input.send(json!({"t": "clip", "s": text}));
+            self.last_clip = Some(text);
         }
     }
 }
@@ -507,7 +671,7 @@ impl ApplicationHandler<UserEvent> for App {
             Some(m) if !self.sized => PhysicalSize::new(m.width * 4 / 5, m.height * 4 / 5),
             _ => PhysicalSize::new(self.initial.0, self.initial.1),
         };
-        let mut attrs = Window::default_attributes().with_title("NVR browser").with_inner_size(size);
+        let mut attrs = Window::default_attributes().with_title(APP).with_inner_size(size);
         if self.start_fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         } else if !self.sized {
@@ -520,6 +684,9 @@ impl ApplicationHandler<UserEvent> for App {
             window.set_maximized(true);
             self.keep_maximized = Some(Instant::now() + Duration::from_secs(2));
         }
+        if self.hidpi {
+            self.input.dpr = window.scale_factor();
+        }
         log(&format!(
             "window created: inner {:?}, maximized {}, scale factor {}, monitor {:?}",
             window.inner_size(),
@@ -531,13 +698,16 @@ impl ApplicationHandler<UserEvent> for App {
         self.surface = Some(softbuffer::Surface::new(&ctx, window.clone()).unwrap_or_else(|e| fail(format!("surface: {e}"))));
         self.window_resized(window.inner_size());
         self.window = Some(window);
-        let stream = self.stream.take().unwrap();
-        let (proxy, latest) = (self.proxy.clone(), self.latest.clone());
+        self.status = Some("connecting…".into());
+        self.update_title();
+        let link = self.link.take().unwrap();
+        let (outbox, proxy, latest) = (self.input.outbox.clone(), self.proxy.clone(), self.latest.clone());
+        let audio = self.audio.then(audio::Audio::start);
         // WebRender/SWGL use deep stacks; Windows threads default to 1-2 MB.
         thread::Builder::new()
             .name("engine".into())
             .stack_size(64 << 20)
-            .spawn(move || engine(stream, proxy, latest))
+            .spawn(move || connection(link, outbox, proxy, latest, audio))
             .unwrap_or_else(|e| fail(format!("engine thread: {e}")));
     }
 
@@ -545,14 +715,77 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(window) = self.window.clone() else { return };
         match event {
             UserEvent::Frame => window.request_redraw(),
-            UserEvent::Title(t) => window.set_title(&if t.is_empty() { "NVR browser".into() } else { t }),
-            UserEvent::ViewSize(w, h) => {
-                self.view = Some((w, h));
-                window.request_redraw();
+            UserEvent::Title(t) => {
+                self.page_title = t;
+                self.update_title();
             }
-            UserEvent::Closed(why) => {
+            UserEvent::Connected => {
+                self.status = None;
+                self.update_title();
+                // A new browser run (or server) does not know our size.
+                self.sent_size = None;
+                self.window_resized(window.inner_size());
+                if let Some((s, _)) = self.pending_resize {
+                    self.pending_resize = Some((s, Instant::now() - RESIZE_SETTLE));
+                }
+                if window.has_focus() {
+                    self.push_clipboard();
+                }
+            }
+            UserEvent::Disconnected(why) => {
+                self.status = Some(format!("reconnecting… ({why})"));
+                self.update_title();
+                self.input.held.clear();
+                self.input.buttons = 0;
+            }
+            UserEvent::Fatal(msg) => {
                 el.exit();
-                fail(why);
+                fail(msg);
+            }
+            UserEvent::Clip(text) => {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    if let Err(e) = cb.set_text(text.clone()) {
+                        log(&format!("clipboard: {e}"));
+                    }
+                    self.last_clip = Some(text);
+                }
+            }
+            UserEvent::Cursor(c) => match cursor_icon(c) {
+                Some(icon) => {
+                    window.set_cursor_visible(true);
+                    window.set_cursor(icon);
+                }
+                None => window.set_cursor_visible(false),
+            },
+            UserEvent::Pick(req) => {
+                let outbox = self.input.outbox.clone();
+                thread::spawn(move || files::pick_and_upload(outbox, req));
+            }
+            UserEvent::Fullscreen(on) => {
+                if on && window.fullscreen().is_none() {
+                    self.page_fullscreen = true;
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                } else if !on && self.page_fullscreen {
+                    self.page_fullscreen = false;
+                    window.set_fullscreen(None);
+                }
+            }
+            UserEvent::Downloaded(path) => {
+                log(&format!("downloaded {}", path.display()));
+                window.request_user_attention(Some(UserAttentionType::Informational));
+                self.status = Some(format!("downloaded {}", path.file_name().unwrap_or_default().to_string_lossy()));
+                self.update_title();
+                let (proxy, status) = (self.proxy.clone(), self.status.clone().unwrap_or_default());
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(6));
+                    let _ = proxy.send_event(UserEvent::ClearStatus(status));
+                });
+            }
+            UserEvent::ClearStatus(s) => {
+                if self.status.as_deref() == Some(s.as_str()) {
+                    self.status = None;
+                    self.update_title();
+                }
             }
         }
     }
@@ -573,11 +806,21 @@ impl ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if self.hidpi {
+                    self.input.dpr = scale_factor;
+                    if let Some(w) = &self.window {
+                        self.window_resized(w.inner_size());
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => self.present(),
             WindowEvent::ModifiersChanged(m) => self.input.modifiers = m.state(),
             WindowEvent::Focused(focused) => {
                 self.input.key_note(|| format!("window {}", if focused { "focused" } else { "lost focus" }));
-                if !focused {
+                if focused {
+                    self.push_clipboard();
+                } else {
                     self.input.release_all();
                 }
             }
@@ -623,23 +866,44 @@ impl ApplicationHandler<UserEvent> for App {
                 self.input.send(json!({"t": "wh", "x": x, "y": y, "dx": dx, "dy": dy, "mode": mode, "m": m}));
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if event.logical_key == Key::Named(NamedKey::F11) =>
+                if event.logical_key == Key::Named(NamedKey::F11)
+                    || (MAC && self.input.modifiers.super_key() && event.logical_key == Key::Character("q".into())) =>
             {
+                if event.state != ElementState::Pressed || event.repeat {
+                    return;
+                }
+                if event.logical_key != Key::Named(NamedKey::F11) {
+                    el.exit(); // Cmd+Q quits the client, not the remote browser
+                    return;
+                }
                 // F11 is the client's own fullscreen toggle (the browser
                 // follows the new window size like any other resize).
-                if event.state == ElementState::Pressed && !event.repeat {
-                    if let Some(w) = &self.window {
-                        let full = w.fullscreen().is_some();
-                        w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
-                        log(&format!("fullscreen {}", if full { "off" } else { "on" }));
-                    }
+                if let Some(w) = &self.window {
+                    let full = w.fullscreen().is_some();
+                    w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+                    self.page_fullscreen = false;
+                    log(&format!("fullscreen {}", if full { "off" } else { "on" }));
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 let down = event.state == ElementState::Pressed;
-                let key = dom_key(&event.logical_key);
-                let code = dom_code(event.physical_key);
+                let mut key = dom_key(&event.logical_key);
+                let mut code = dom_code(event.physical_key);
+                if MAC && key == "Meta" {
+                    key = "Control".into();
+                    code = code.replace("Meta", "Control");
+                }
                 let id = if code.is_empty() { key.clone() } else { code.clone() };
+                // Paste: make sure the browser has the current local
+                // clipboard first (focus changes are not always reported).
+                let m = self.input.modifiers;
+                let paste_mod = if MAC { m.super_key() } else { m.control_key() };
+                if down
+                    && !is_synthetic
+                    && ((paste_mod && code == "KeyV") || (m.shift_key() && code == "Insert"))
+                {
+                    self.push_clipboard();
+                }
                 if matches!(event.logical_key, Key::Named(_)) || is_synthetic {
                     self.input.key_note(|| {
                         format!("key {} {key} ({code}){}{}", if down { "down" } else { "up" },
@@ -809,77 +1073,92 @@ fn main() {
     diag::init();
     nvr::set_logger(|s| log(s));
     let mut args = std::env::args().skip(1);
-    let mut addr = None;
-    let mut token = std::env::var("NVR_TOKEN").ok();
+    let mut link_arg = None;
     let (mut width, mut height) = (1280u32, 800u32);
     let mut sized = false;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| fail(format!("{a} needs a value")));
         match a.as_str() {
-            "--token" => token = Some(val()),
             "--width" => (width, sized) = (val().parse().unwrap_or_else(|_| fail("--width".into())), true),
             "--height" => (height, sized) = (val().parse().unwrap_or_else(|_| fail("--height".into())), true),
-            "-h" | "--help" => {
-                println!("usage: nvr-client <host:port> [--token T | $NVR_TOKEN] [--width W --height H]");
+            "-V" | "--version" => {
+                println!("nvr-client {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            _ if !a.starts_with('-') => addr = Some(a),
+            "-h" | "--help" => {
+                println!("usage: nvr-client [nvr://TOKEN@HOST:PORT?cert=...] [--width W --height H]");
+                return;
+            }
+            _ if a.starts_with("nvr://") => link_arg = Some(a),
+            // macOS passes -psn_... to apps started from Finder on old systems.
+            _ if a.starts_with("-psn_") => {}
             _ => fail(format!("unknown argument {a}")),
         }
     }
-    let ini = read_ini();
-    if addr.is_none() {
-        addr = ini.get("server").cloned();
-        token = token.or_else(|| ini.get("token").cloned());
-    }
-    let start_fullscreen = ini_flag(&ini, "fullscreen", false);
-    let cleartype = ini_flag(&ini, "cleartype", cfg!(windows));
+    let mut cfg = config::Config::load();
+    let link = match link_arg {
+        Some(l) => Link::parse(&l).unwrap_or_else(|| fail(format!("not a valid link: {l}"))),
+        None => match cfg.link() {
+            Some(Some(l)) => l,
+            Some(None) => fail(format!(
+                "The link in {} is not valid. Replace it with the line  nvr-server link  prints.",
+                cfg.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            )),
+            None => match config::first_run(&mut cfg) {
+                Some(l) => l,
+                None => std::process::exit(0),
+            },
+        },
+    };
+    let start_fullscreen = cfg.flag("fullscreen", false);
+    let cleartype = cfg.flag("cleartype", cfg!(windows));
+    let share_clipboard = cfg.flag("clipboard", true);
+    let hidpi = cfg.flag("hidpi", true);
+    let audio = cfg.flag("audio", true);
     nvr::set_subpixel_text(cleartype);
-    log(&format!("settings: fullscreen {start_fullscreen}, cleartype {cleartype}"));
-    let addr = addr.unwrap_or_else(|| {
-        fail(
-            "No server given.\n\nCreate nvr-client.ini next to nvr-client.exe with:\n\n\
-             server = HOST:PORT\ntoken = YOUR_TOKEN\n\n\
-             or run: nvr-client.exe HOST:PORT --token YOUR_TOKEN"
-                .into(),
-        )
-    });
-    let token = token.unwrap_or_else(|| fail("A token is required (token = ... in nvr-client.ini, --token, or NVR_TOKEN).".into()));
-    log(&format!("connecting to {addr}"));
-
-    let stream = TcpStream::connect(&addr).unwrap_or_else(|e| fail(format!("Cannot connect to {addr}: {e}")));
-    log("connected");
-    let _ = stream.set_nodelay(true);
-    let mut out = stream.try_clone().unwrap();
-    // "reset": nothing is held down yet, whatever an earlier session left.
-    let hello = json!({"token": token}).to_string() + "\n" + &json!({"t": "reset"}).to_string() + "\n";
-    out.write_all(hello.as_bytes()).unwrap_or_else(|e| fail(format!("send hello: {e}")));
+    log(&format!(
+        "settings: fullscreen {start_fullscreen}, cleartype {cleartype}, clipboard {share_clipboard}, hidpi {hidpi}, audio {audio}"
+    ));
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap_or_else(|e| fail(format!("event loop: {e}")));
+    let clipboard = if share_clipboard {
+        arboard::Clipboard::new().map_err(|e| log(&format!("clipboard unavailable: {e}"))).ok()
+    } else {
+        None
+    };
     let mut app = App {
         proxy: event_loop.create_proxy(),
-        stream: Some(stream),
+        link: Some(link),
         latest: Arc::new(Mutex::new(None)),
         input: Input {
-            out,
+            outbox: Arc::new(Outbox::default()),
             pos: PhysicalPosition::new(0.0, 0.0),
             modifiers: ModifiersState::empty(),
             buttons: 0,
             last_click: None,
             last_key_text: None,
             placement: Placement { scale: 1.0, ox: 0.0, oy: 0.0 },
+            dpr: 1.0,
             held: HashMap::new(),
             key_notes: 0,
         },
         initial: (width, height),
         window: None,
         surface: None,
-        view: None,
         start_fullscreen,
         sized,
+        hidpi,
+        audio,
         pending_resize: None,
         sent_size: None,
         keep_maximized: None,
+        clipboard,
+        last_clip: None,
+        page_fullscreen: false,
+        page_title: String::new(),
+        status: None,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
+    // Network and audio threads must not keep the process alive.
+    std::process::exit(0);
 }

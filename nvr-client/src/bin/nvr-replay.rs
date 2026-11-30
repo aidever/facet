@@ -2,6 +2,8 @@
 //! writes every Nth frame of the browser window as PNG.
 //!
 //! nvr-replay <nvr-PID.bin> <out-dir> [--every N]
+//!
+//! The last frame is always written as `last.png`.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -22,7 +24,7 @@ fn save_png(path: &Path, f: &Frame) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: nvr-replay <nvr-PID.bin> <out-dir> [--every N] [--list]");
+        eprintln!("usage: nvr-replay <nvr-PID.bin[.zst]> <out-dir> [--every N] [--list]");
         std::process::exit(2);
     }
     let out = Path::new(&args[2]);
@@ -32,12 +34,18 @@ fn main() {
         _ => 1,
     };
     let list = args.iter().any(|a| a == "--list");
-    let mut r = BufReader::new(File::open(&args[1]).expect("open dump"));
+    let file = File::open(&args[1]).expect("open dump");
+    let mut r: Box<dyn std::io::BufRead> = if args[1].ends_with(".zst") {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(file).expect("zstd")))
+    } else {
+        Box::new(BufReader::new(file))
+    };
     nvr::read_magic(&mut r).expect("header");
 
     let (tx, rx) = mpsc::channel();
     let mut session = Session::new(tx);
     let (mut frames, mut written) = (0u64, 0);
+    let mut last: Option<nvr::Frame> = None;
     while let Some(bytes) = nvr::read_chunk(&mut r).expect("read") {
         let rec = nvr::decode_record(&bytes).expect("decode");
         let (doc, seq, generate) = (rec.document_id, rec.seq, rec.generate_frame);
@@ -59,7 +67,7 @@ fn main() {
             match rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(EngineMsg::FrameReady(d)) if d == doc => {
                     frames += 1;
-                    got = Some(session.frame_ready(d, frames % every == 0));
+                    got = Some(session.frame_ready(d, true));
                 }
                 Ok(EngineMsg::FrameReady(d)) => {
                     session.frame_ready(d, false);
@@ -72,9 +80,15 @@ fn main() {
             }
         }
         if let Some(Some(f)) = got {
-            save_png(&out.join(format!("frame-{seq:06}.png")), &f);
-            written += 1;
+            if frames % every == 0 {
+                save_png(&out.join(format!("frame-{seq:06}.png")), &f);
+                written += 1;
+            }
+            last = Some(f);
         }
+    }
+    if let Some(f) = &last {
+        save_png(&out.join("last.png"), f);
     }
     let main = session.main_doc();
     println!("{} records; main document {:?} {:?}; wrote {written} PNG(s)", session.records, main, main.and_then(|d| session.view(d)));
