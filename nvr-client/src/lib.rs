@@ -122,6 +122,22 @@ pub fn set_logger(f: fn(&str)) {
     let _ = LOGGER.set(f);
 }
 
+static SUBPIXEL_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(windows));
+
+/// Subpixel (ClearType-style) text instead of the grayscale anti-aliasing the
+/// browser asks for. On by default on Windows, where browsers use ClearType.
+/// Glyphs are rasterized locally, so this does not change what pages see.
+/// Set before the first document is created.
+pub fn set_subpixel_text(on: bool) {
+    SUBPIXEL_TEXT.store(on, std::sync::atomic::Ordering::Relaxed);
+    // Text items carry the browser's render mode too; see webrender::nvr.
+    webrender::nvr::set_subpixel_text(on);
+}
+
+fn subpixel_text() -> bool {
+    SUBPIXEL_TEXT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn note(s: &str) {
     match LOGGER.get() {
         Some(f) => f(s),
@@ -238,11 +254,21 @@ impl Decoder {
                     ResourceUpdate::AddFontInstance(mut inst) => {
                         if let Some(o) = inst.options.as_mut() {
                             let local = local_font_flags(o.flags);
+                            // WebRender still drops to grayscale where text
+                            // sits on a transparent background.
+                            let mode = match o.render_mode {
+                                FontRenderMode::Alpha if subpixel_text() => FontRenderMode::Subpixel,
+                                m => m,
+                            };
                             if !self.logged_flags {
                                 self.logged_flags = true;
-                                note(&format!("font instance flags: server {:?} -> local {:?}, mode {:?}", o.flags, local, o.render_mode));
+                                note(&format!(
+                                    "font instance: server flags {:?} -> local {:?}, mode {:?} -> {:?}",
+                                    o.flags, local, o.render_mode, mode
+                                ));
                             }
                             o.flags = local;
+                            o.render_mode = mode;
                         }
                         ResourceUpdate::AddFontInstance(inst)
                     }
@@ -392,6 +418,7 @@ impl DocRenderer {
             allow_advanced_blend_equation: true,
             surface_origin_is_top_left: true,
             clear_color: ColorF::WHITE,
+            enable_subpixel_aa: subpixel_text(),
             ..Default::default()
         };
         let (renderer, sender) = webrender::create_webrender_instance(

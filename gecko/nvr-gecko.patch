@@ -118,6 +118,25 @@ index c55fec97ee..b2aadce2dc 100644
          if transaction.generate_frame.as_bool() {
              transaction.profile.start_time(profiler::API_SEND_TIME);
              transaction.profile.start_time(profiler::TOTAL_FRAME_CPU_TIME);
+diff --git a/gfx/wr/webrender/src/scene_building.rs b/gfx/wr/webrender/src/scene_building.rs
+index 7f3f26e55b..8900cf6f01 100644
+--- a/gfx/wr/webrender/src/scene_building.rs
++++ b/gfx/wr/webrender/src/scene_building.rs
+@@ -2878,7 +2878,13 @@ impl<'a> SceneBuilder<'a> {
+                 .limit_by(font_instance.render_mode);
+             let mut flags = font_instance.flags;
+             if let Some(options) = glyph_options {
+-                render_mode = render_mode.limit_by(options.render_mode);
++                #[allow(unused_mut)]
++                let mut item_mode = options.render_mode;
++                #[cfg(feature = "serde")]
++                if item_mode == crate::api::FontRenderMode::Alpha && crate::nvr::subpixel_text() {
++                    item_mode = crate::api::FontRenderMode::Subpixel;
++                }
++                render_mode = render_mode.limit_by(item_mode);
+                 flags |= options.flags;
+             }
+ 
 diff --git a/gfx/wr/webrender_api/src/display_list.rs b/gfx/wr/webrender_api/src/display_list.rs
 index ebf1681395..089fad9fb3 100644
 --- a/gfx/wr/webrender_api/src/display_list.rs
@@ -135,10 +154,10 @@ index ebf1681395..089fad9fb3 100644
      }
 diff --git a/gfx/wr/webrender/src/nvr.rs b/gfx/wr/webrender/src/nvr.rs
 new file mode 100644
-index 0000000000..5601e54651
+index 0000000000..d406cbed19
 --- /dev/null
 +++ b/gfx/wr/webrender/src/nvr.rs
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,409 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -278,6 +297,20 @@ index 0000000000..5601e54651
 +/// its own memory.
 +pub fn set_external_image_reader(reader: ExternalImageReader) {
 +    let _ = EXTERNAL_IMAGE_READER.set(reader);
++}
++
++static SUBPIXEL_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Replay side only (never set in the browser): render text the browser
++/// marked grayscale with subpixel AA, as a Windows browser would. The browser
++/// decides per text item from its own (Linux) font settings; WebRender still
++/// falls back to grayscale where the background is not opaque.
++pub fn set_subpixel_text(on: bool) {
++    SUBPIXEL_TEXT.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub(crate) fn subpixel_text() -> bool {
++    SUBPIXEL_TEXT.load(std::sync::atomic::Ordering::Relaxed)
 +}
 +
 +enum FontSource {

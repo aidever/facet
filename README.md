@@ -101,21 +101,36 @@ Or, for double-click use (Windows), put `nvr-client.ini` next to the exe:
 ```ini
 server = server:7878
 token = SECRET
+# optional:
+fullscreen = yes   # no: start in a window
+cleartype = yes    # no: grayscale text (default yes on Windows only)
 ```
 
-- The window opens at the browser's size, capped at 90 %×85 % of the monitor.
-  Resizing scales the picture (area-averaged), because the fingerprint pins
-  the browser window size on purpose. **F11** toggles borderless fullscreen,
-  which shows the browser 1:1 (sharpest) when the monitor is at least as large
-  as the fingerprint's window.
+- The fingerprint pins the browser window size (`window.outerWidth/Height`,
+  1920×1032 = maximized on a 1920×1080 screen), so the client never resizes
+  the browser. When the monitor is at least that large, the client starts in
+  **borderless fullscreen** and shows the browser 1:1, which is as sharp as a
+  local browser. **F11** toggles a normal window, where the picture is scaled
+  down (area-averaged) and text is softer.
+- Text: the browser is Linux and marks its text grayscale. On Windows the
+  client renders it with subpixel AA (ClearType, via DirectWrite) like a
+  Windows browser; WebRender still uses grayscale where the background is not
+  opaque. Glyphs are rasterized on the client, so pages cannot see this.
+  Wine's DirectWrite has no real ClearType, so judge this on real Windows.
 - Mouse (click, double-click, right-click → context menu), wheel, keyboard and
   IME text (Chinese etc.) are forwarded. Menus, `<select>` dropdowns and panels
   are separate WebRender documents and are drawn over the page at the
   position the browser reports.
+- Keys: the client tracks which keys the browser has seen go down. When the
+  window loses focus (Alt+Tab, Win key, a dialog) it releases them; modifiers
+  are released without key events, so Alt+Tab does not toggle the browser's
+  menu bar. Releases of keys the browser never saw go down are dropped. The
+  server also releases all modifiers when a client disconnects or crashes.
 - Several clients can connect at the same time. A late joiner replays the log
   and gets the same picture.
-- Progress, font checks and errors are written to `nvr-client.log` next to the
-  executable. On Windows, fatal errors and crashes also pop up a message box.
+- Progress, font checks, focus/modifier-key events (not typed text) and
+  errors are written to `nvr-client.log` next to the executable. On Windows,
+  fatal errors and crashes also pop up a message box.
   `NVR_DEBUG=1` adds popup/document tracing on stderr.
 - Font instances come from a Linux browser. On other platforms the client
   drops the FreeType-only flags (they share bits with the Windows/macOS
@@ -141,6 +156,9 @@ token = SECRET
 - Only the most recent browser window is driven; a second browser window
   is not shown separately.
 - Clipboard and file upload/download are not forwarded yet.
+- Headless mode has no desktop theme, and Gecko's stand-in toolbar colors
+  (`-moz-headerbar*`) are white on white; `nvr-input.cfg.js` sets Firefox's
+  light Windows colors (chrome-only, not visible to pages).
 - Headless Gecko only composites when something changes, so an idle page
   sends nothing. That is expected, not a stall.
 

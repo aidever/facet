@@ -217,13 +217,18 @@ fn serve_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
 
     // Reader: input events.
     for line in reader.lines() {
-        let line = line?;
+        // A client that crashes or closes with unread data resets the
+        // connection; that must still reach the cleanup below.
+        let Ok(line) = line else { break };
         match serde_json::from_str::<serde_json::Value>(&line) {
             Ok(v) if v.get("t").is_some() => shared.send_input(&ascii_json(&v)),
             _ => eprintln!("nvr-server: {peer}: ignoring malformed input {line:?}"),
         }
     }
     eprintln!("nvr-server: {peer}: disconnected");
+    // Keys the client still held (it crashed or was closed mid-shortcut)
+    // must not stay down in the browser.
+    shared.send_input(&ascii_json(&serde_json::json!({"t": "reset"})));
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = writer.join();
     Ok(())

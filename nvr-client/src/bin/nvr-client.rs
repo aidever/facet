@@ -8,8 +8,11 @@
 //! `nvr-client.log` next to the executable; on Windows fatal errors are also
 //! shown in a message box (the GUI build has no console).
 //!
-//! The window starts at --width x --height and then takes the browser's size
-//! (limited to the monitor); smaller windows show the browser scaled down.
+//! The browser's window size is part of its fingerprint, so it never changes.
+//! When the monitor is large enough the client starts in borderless
+//! fullscreen, which shows the browser 1:1 (sharp); F11 toggles a normal
+//! window, where the browser is scaled down to fit. `fullscreen = no` in the
+//! ini starts windowed; `cleartype = no` keeps grayscale text.
 //!
 //! The browser is drawn locally by WebRender (SWGL) from the transaction
 //! stream; mouse, wheel and keyboard input go back to the server as JSON lines.
@@ -151,29 +154,30 @@ fn fail(msg: String) -> ! {
     std::process::exit(1);
 }
 
-/// `server = host:port` and `token = ...` from nvr-client.ini next to the exe.
-fn read_ini() -> (Option<String>, Option<String>) {
+/// Settings from nvr-client.ini next to the exe (`key = value`, keys in
+/// lower case): `server`, `token`, `fullscreen`, `cleartype`.
+fn read_ini() -> HashMap<String, String> {
+    let mut ini = HashMap::new();
     let Some(path) = std::env::current_exe().ok().map(|e| e.with_file_name("nvr-client.ini")) else {
-        return (None, None);
+        return ini;
     };
-    let Ok(text) = std::fs::read_to_string(&path) else { return (None, None) };
+    let Ok(text) = std::fs::read_to_string(&path) else { return ini };
     log(&format!("reading {}", path.display()));
-    let (mut server, mut token) = (None, None);
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim().to_owned();
-            match k.trim().to_ascii_lowercase().as_str() {
-                "server" => server = Some(v),
-                "token" => token = Some(v),
-                _ => {}
-            }
+            ini.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    (server, token)
+    ini
+}
+
+/// `no`/`off`/`false`/`0` -> false, anything else -> true.
+fn ini_flag(ini: &HashMap<String, String>, key: &str, default: bool) -> bool {
+    ini.get(key).map_or(default, |v| !matches!(v.to_ascii_lowercase().as_str(), "no" | "off" | "false" | "0"))
 }
 
 /// Network reader + WebRender engine. Returns when the stream ends.
@@ -248,7 +252,7 @@ fn engine(stream: TcpStream, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex
                         Some("title") => {
                             let _ = proxy.send_event(UserEvent::Title(v["s"].as_str().unwrap_or("").to_owned()));
                         }
-                        Some("log") => eprintln!("nvr: browser: {}", v["s"].as_str().unwrap_or("")),
+                        Some("log") => log(&format!("browser: {}", v["s"].as_str().unwrap_or(""))),
                         Some("popups") => {
                             let n = |p: &serde_json::Value, k: &str| p[k].as_f64().unwrap_or(0.0) as i32;
                             popups = v["list"]
@@ -351,6 +355,10 @@ struct Input {
     last_click: Option<(Instant, PhysicalPosition<f64>, u32, u32)>,
     last_key_text: Option<(Instant, String)>,
     placement: Placement,
+    /// Keys the browser has seen go down and not up: code -> key.
+    held: HashMap<String, String>,
+    /// Keyboard diagnostics written to the log so far (capped).
+    key_notes: u32,
 }
 
 impl Input {
@@ -374,6 +382,37 @@ impl Input {
     fn mouse(&mut self, t: &str, button: u32, clicks: u32) {
         let ((x, y), m, bs) = (self.remote_pos(), self.mods(), self.buttons);
         self.send(json!({"t": t, "x": x, "y": y, "b": button, "c": clicks, "m": m, "bs": bs}));
+    }
+
+    /// Logs keyboard events that explain stuck or missing keys, without
+    /// recording what is typed: modifier and named keys, synthetic events,
+    /// focus changes and input-method commit lengths.
+    fn key_note(&mut self, s: impl FnOnce() -> String) {
+        if self.key_notes < 300 {
+            self.key_notes += 1;
+            log(&format!("input: {}", s()));
+        }
+    }
+
+    /// The window lost focus: whatever is still held will never see its
+    /// release here (Alt+Tab, Win key, a dialog), so release it in the
+    /// browser now. Modifiers go up "quietly" so a lone Alt release does not
+    /// toggle the browser's menu bar.
+    fn release_all(&mut self) {
+        let held: Vec<(String, String)> = self.held.drain().collect();
+        if !held.is_empty() {
+            self.key_note(|| format!("focus lost: releasing {:?}", held.iter().map(|(c, _)| c).collect::<Vec<_>>()));
+        }
+        for (code, key) in held {
+            self.send(json!({"t": "ku", "key": key, "code": code, "rep": false, "quiet": true}));
+        }
+        for (b, bit) in [(0, 1), (2, 2), (1, 4), (3, 8), (4, 16)] {
+            if self.buttons & bit != 0 {
+                self.buttons &= !bit;
+                self.mouse("mu", b, 1);
+            }
+        }
+        self.modifiers = ModifiersState::empty();
     }
 }
 
@@ -409,6 +448,8 @@ struct App {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     view: Option<(u32, u32)>,
+    /// Start in borderless fullscreen when the browser fits on the monitor.
+    start_fullscreen: bool,
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -449,16 +490,26 @@ impl ApplicationHandler<UserEvent> for App {
                 let first = self.view.is_none();
                 self.view = Some((w, h));
                 if first {
-                    // Show the browser 1:1 if it fits on this monitor.
+                    // Windowed size: the browser scaled to fit the monitor.
                     let (mut cw, mut ch) = (w, h);
-                    if let Some(m) = window.current_monitor() {
-                        let ms = m.size();
+                    let monitor = window.current_monitor().map(|m| m.size());
+                    if let Some(ms) = monitor {
                         let s = (ms.width as f64 * 0.9 / w as f64).min(ms.height as f64 * 0.85 / h as f64).min(1.0);
                         cw = (w as f64 * s) as u32;
                         ch = (h as f64 * s) as u32;
                     }
                     log(&format!("resizing window to {cw}x{ch}"));
                     let _ = window.request_inner_size(PhysicalSize::new(cw, ch));
+                    // Any window with a title bar is smaller than the
+                    // browser's (maximized) size, and scaled text is soft;
+                    // fullscreen shows it 1:1.
+                    let fits = monitor.is_some_and(|ms| ms.width >= w && ms.height >= h);
+                    if self.start_fullscreen && fits {
+                        log("starting in fullscreen (1:1); F11 switches to a window");
+                        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    } else {
+                        log(&format!("starting windowed (fullscreen setting {}, monitor {monitor:?})", self.start_fullscreen));
+                    }
                 }
                 window.request_redraw();
             }
@@ -479,6 +530,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.present(),
             WindowEvent::ModifiersChanged(m) => self.input.modifiers = m.state(),
+            WindowEvent::Focused(focused) => {
+                self.input.key_note(|| format!("window {}", if focused { "focused" } else { "lost focus" }));
+                if !focused {
+                    self.input.release_all();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.pos = position;
                 self.input.mouse("mm", 0, 0);
@@ -534,17 +591,44 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 let down = event.state == ElementState::Pressed;
+                let key = dom_key(&event.logical_key);
+                let code = dom_code(event.physical_key);
+                let id = if code.is_empty() { key.clone() } else { code.clone() };
+                if matches!(event.logical_key, Key::Named(_)) || is_synthetic {
+                    self.input.key_note(|| {
+                        format!("key {} {key} ({code}){}{}", if down { "down" } else { "up" },
+                            if event.repeat { " repeat" } else { "" }, if is_synthetic { " synthetic" } else { "" })
+                    });
+                }
+                if is_synthetic {
+                    // Windows reports keys held while the window gains focus
+                    // as synthetic presses (ignored: they were pressed
+                    // elsewhere), and releases on focus loss as synthetic
+                    // releases (forwarded quietly; Focused(false) also
+                    // releases everything).
+                    if !down && self.input.held.remove(&id).is_some() {
+                        self.input.send(json!({"t": "ku", "key": key, "code": code, "rep": false, "quiet": true}));
+                    }
+                    return;
+                }
                 if down {
                     if let Some(text) = &event.text {
                         self.input.last_key_text = Some((Instant::now(), text.to_string()));
                     }
+                    self.input.held.insert(id, key.clone());
+                } else if self.input.held.remove(&id).is_none() {
+                    // Already released (focus loss) or pressed outside the
+                    // window: the browser never saw it go down. A lone Alt
+                    // release would turn on its menu bar's keyboard mode.
+                    self.input.key_note(|| format!("key up {key} ({code}) not forwarded: not down in the browser"));
+                    return;
                 }
                 self.input.send(json!({
                     "t": if down { "kd" } else { "ku" },
-                    "key": dom_key(&event.logical_key),
-                    "code": dom_code(event.physical_key),
+                    "key": key,
+                    "code": code,
                     "rep": event.repeat,
                 }));
             }
@@ -553,10 +637,13 @@ impl ApplicationHandler<UserEvent> for App {
                 // commit; the key event already typed it.
                 let dup = matches!(&self.input.last_key_text,
                     Some((t, s)) if *s == text && t.elapsed() < Duration::from_millis(100));
+                self.input.key_note(|| format!("ime commit of {} chars{}", text.chars().count(), if dup { " (duplicate of a key, skipped)" } else { "" }));
                 if !dup && !text.is_empty() {
                     self.input.send(json!({"t": "text", "s": text}));
                 }
             }
+            WindowEvent::Ime(Ime::Enabled) => self.input.key_note(|| "ime enabled".into()),
+            WindowEvent::Ime(Ime::Disabled) => self.input.key_note(|| "ime disabled".into()),
             _ => {}
         }
     }
@@ -695,11 +782,15 @@ fn main() {
             _ => fail(format!("unknown argument {a}")),
         }
     }
+    let ini = read_ini();
     if addr.is_none() {
-        let (server, ini_token) = read_ini();
-        addr = server;
-        token = token.or(ini_token);
+        addr = ini.get("server").cloned();
+        token = token.or_else(|| ini.get("token").cloned());
     }
+    let start_fullscreen = ini_flag(&ini, "fullscreen", true);
+    let cleartype = ini_flag(&ini, "cleartype", cfg!(windows));
+    nvr::set_subpixel_text(cleartype);
+    log(&format!("settings: fullscreen {start_fullscreen}, cleartype {cleartype}"));
     let addr = addr.unwrap_or_else(|| {
         fail(
             "No server given.\n\nCreate nvr-client.ini next to nvr-client.exe with:\n\n\
@@ -717,7 +808,8 @@ fn main() {
     let mut out = stream.try_clone().unwrap();
     // The browser's window size is part of its fingerprint, so the client
     // scales the picture instead of asking the browser to resize.
-    let hello = json!({"token": token}).to_string() + "\n";
+    // "reset": nothing is held down yet, whatever an earlier session left.
+    let hello = json!({"token": token}).to_string() + "\n" + &json!({"t": "reset"}).to_string() + "\n";
     out.write_all(hello.as_bytes()).unwrap_or_else(|e| fail(format!("send hello: {e}")));
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap_or_else(|e| fail(format!("event loop: {e}")));
@@ -733,11 +825,14 @@ fn main() {
             last_click: None,
             last_key_text: None,
             placement: Placement { scale: 1.0, ox: 0.0, oy: 0.0 },
+            held: HashMap::new(),
+            key_notes: 0,
         },
         initial: (width, height),
         window: None,
         surface: None,
         view: None,
+        start_fullscreen,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
 }

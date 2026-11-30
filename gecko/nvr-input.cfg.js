@@ -13,6 +13,19 @@
     return;
   }
   const token = getenv("MOZ_NVR_INPUT_TOKEN") || "";
+  // Headless mode has no desktop theme: the stand-ins for the toolbar's
+  // system colors (-moz-headerbar*) are all white, so the menu bar, inactive
+  // tab titles and toolbar buttons that inherit them were white on white.
+  // These are chrome-only colors (pages cannot read them); the values are
+  // Firefox's light theme on Windows.
+  for (const [name, value] of [
+    ["ui.-moz-headerbar", "#f0f0f4"],
+    ["ui.-moz-headerbarinactive", "#f0f0f4"],
+    ["ui.-moz-headerbartext", "#15141a"],
+    ["ui.-moz-headerbarinactivetext", "#15141a"],
+  ]) {
+    defaultPref(name, value);
+  }
   const C = Components.classes;
   const I = Components.interfaces;
 
@@ -29,6 +42,24 @@
       tipWin = win;
     }
     return tip;
+  }
+
+  // Modifier keys the client may have left down (window lost focus, client
+  // closed or crashed). Releasing them without dispatching key events keeps
+  // e.g. a lone Alt release from toggling the menu bar.
+  const MODIFIERS = [
+    ["Alt", "AltLeft"], ["Alt", "AltRight"], ["AltGraph", "AltRight"],
+    ["Control", "ControlLeft"], ["Control", "ControlRight"],
+    ["Shift", "ShiftLeft"], ["Shift", "ShiftRight"],
+    ["Meta", "MetaLeft"], ["Meta", "MetaRight"],
+  ];
+  function releaseModifiers(win) {
+    const t = textInput(win);
+    for (const [key, code] of MODIFIERS) {
+      try {
+        t.keyup(new win.KeyboardEvent("", { key, code }), t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT);
+      } catch (e) {}
+    }
   }
 
   function mouse(win, type, m) {
@@ -68,10 +99,18 @@
         if (m.t === "kd") {
           t.keydown(ev);
         } else {
-          t.keyup(ev);
+          // "quiet": a release the user did not make (focus loss); for
+          // modifiers it only updates the modifier state.
+          // (The flag is an error for non-modifier keys.)
+          const quiet = m.quiet && MODIFIERS.some(([key]) => key === m.key);
+          t.keyup(ev, quiet ? t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT : 0);
         }
         break;
       }
+      case "reset":
+        releaseModifiers(win);
+        send({ t: "log", s: "input reset: modifiers released" });
+        break;
       case "text":
         textInput(win).commitCompositionWith(m.s);
         break;
