@@ -84,14 +84,15 @@ jobs:
           scripts/replay-test.sh target/release/nvr-replay
       - name: Build
         run: |
-          cargo build --release -p nvr-client --target aarch64-apple-darwin
-          cargo build --release -p nvr-client --target x86_64-apple-darwin
+          # The cmake crate used by opus does not pass the target arch to CMake.
+          CMAKE_OSX_ARCHITECTURES=arm64 cargo build --release -p nvr-client --target aarch64-apple-darwin
+          CMAKE_OSX_ARCHITECTURES=x86_64 cargo build --release -p nvr-client --target x86_64-apple-darwin
       - name: Bundle
         run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release/nvr-client target/x86_64-apple-darwin/release/nvr-client out
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: out/*
+          path: out/*.zip
 
   release:
     name: Attach to release
