@@ -1,6 +1,6 @@
 [package]
 name = "nvr-client"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MPL-2.0"
 description = "Remote browser client: renders the WebRender stream from nvr-server with SWGL and sends input back."

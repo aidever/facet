@@ -102,16 +102,19 @@ Or, for double-click use (Windows), put `nvr-client.ini` next to the exe:
 server = server:7878
 token = SECRET
 # optional:
-fullscreen = yes   # no: start in a window
+fullscreen = no    # yes: start in borderless fullscreen
 cleartype = yes    # no: grayscale text (default yes on Windows only)
 ```
 
-- The fingerprint pins the browser window size (`window.outerWidth/Height`,
-  1920×1032 = maximized on a 1920×1080 screen), so the client never resizes
-  the browser. When the monitor is at least that large, the client starts in
-  **borderless fullscreen** and shows the browser 1:1, which is as sharp as a
-  local browser. **F11** toggles a normal window, where the picture is scaled
-  down (area-averaged) and text is softer.
+- The client starts **maximized**, and the remote browser window follows the
+  client window's size (resizing settles for 150 ms first), so the browser is
+  always shown 1:1, as sharp as a local browser. The size is kept inside the
+  fingerprint's screen (and at least 400×300); a client window larger than
+  that shows a border around the browser. **F11** toggles borderless
+  fullscreen. This matches the fingerprint: `screen` stays the identity's,
+  and `window.outer/innerWidth` are real sizes, as on a desktop where the
+  user resizes the window. `--width/--height` start with that window size
+  instead of maximized.
 - Text: the browser is Linux and marks its text grayscale. On Windows the
   client renders it with subpixel AA (ClearType, via DirectWrite) like a
   Windows browser; WebRender still uses grayscale where the background is not
@@ -156,9 +159,11 @@ cleartype = yes    # no: grayscale text (default yes on Windows only)
 - Only the most recent browser window is driven; a second browser window
   is not shown separately.
 - Clipboard and file upload/download are not forwarded yet.
-- Headless mode has no desktop theme, and Gecko's stand-in toolbar colors
-  (`-moz-headerbar*`) are white on white; `nvr-input.cfg.js` sets Firefox's
-  light Windows colors (chrome-only, not visible to pages).
+- Headless mode has no desktop theme, and Gecko's stand-ins for the system
+  colors it has no entry for are white: toolbars (`-moz-headerbar*`), the
+  sidebar (`-moz-sidebar*`) and tree column headers (`-moz-colheader*`) were
+  white on white. `nvr-input.cfg.js` sets Firefox's light Windows colors for
+  all of them (chrome-only, not visible to pages).
 - Headless Gecko only composites when something changes, so an idle page
   sends nothing. That is expected, not a stall.
 

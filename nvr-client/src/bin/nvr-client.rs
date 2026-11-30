@@ -8,11 +8,11 @@
 //! `nvr-client.log` next to the executable; on Windows fatal errors are also
 //! shown in a message box (the GUI build has no console).
 //!
-//! The browser's window size is part of its fingerprint, so it never changes.
-//! When the monitor is large enough the client starts in borderless
-//! fullscreen, which shows the browser 1:1 (sharp); F11 toggles a normal
-//! window, where the browser is scaled down to fit. `fullscreen = no` in the
-//! ini starts windowed; `cleartype = no` keeps grayscale text.
+//! The client starts maximized and the remote browser window follows the
+//! client window's size, so the browser is always shown 1:1 (sharp). The
+//! size is kept inside the fingerprint's screen; a larger client window shows
+//! a border. F11 toggles borderless fullscreen; `fullscreen = yes` in the ini
+//! starts that way. `cleartype = no` keeps grayscale text.
 //!
 //! The browser is drawn locally by WebRender (SWGL) from the transaction
 //! stream; mouse, wheel and keyboard input go back to the server as JSON lines.
@@ -34,7 +34,7 @@ use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -448,28 +448,88 @@ struct App {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     view: Option<(u32, u32)>,
-    /// Start in borderless fullscreen when the browser fits on the monitor.
+    /// Start in borderless fullscreen instead of a maximized window.
     start_fullscreen: bool,
+    /// `--width/--height` given: start with that window size, not maximized.
+    sized: bool,
+    /// Window size not yet sent to the browser, and when it was last changed.
+    pending_resize: Option<(PhysicalSize<u32>, Instant)>,
+    /// Size last sent to the browser.
+    sent_size: Option<PhysicalSize<u32>>,
+    /// Until this time, maximize again if the window manager undoes it
+    /// (Wine restores a window maximized before it was mapped).
+    keep_maximized: Option<Instant>,
+}
+
+/// How long the window size must settle before the browser follows it.
+/// Each browser resize relayouts and resends the whole scene.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
+impl App {
+    fn window_resized(&mut self, size: PhysicalSize<u32>) {
+        // Minimized windows report 0x0; keep the browser as it is.
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.pending_resize = Some((size, Instant::now()));
+    }
+
+    /// Sends a settled window size to the browser (the server keeps it
+    /// inside the fingerprint's screen).
+    fn flush_resize(&mut self, el: &ActiveEventLoop) {
+        let Some((size, at)) = self.pending_resize else { return };
+        let due = at + RESIZE_SETTLE;
+        if Instant::now() < due {
+            el.set_control_flow(ControlFlow::WaitUntil(due));
+            return;
+        }
+        self.pending_resize = None;
+        el.set_control_flow(ControlFlow::Wait);
+        if self.sent_size != Some(size) {
+            self.sent_size = Some(size);
+            log(&format!("browser window -> {}x{}", size.width, size.height));
+            self.input.send(json!({"t": "resize", "w": size.width, "h": size.height}));
+        }
+    }
 }
 
 impl ApplicationHandler<UserEvent> for App {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.flush_resize(el);
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("NVR browser")
-            .with_inner_size(PhysicalSize::new(self.initial.0, self.initial.1));
+        // Restored (unmaximized) size: --width/--height, or 80% of the screen.
+        let size = match el.primary_monitor().map(|m| m.size()) {
+            Some(m) if !self.sized => PhysicalSize::new(m.width * 4 / 5, m.height * 4 / 5),
+            _ => PhysicalSize::new(self.initial.0, self.initial.1),
+        };
+        let mut attrs = Window::default_attributes().with_title("NVR browser").with_inner_size(size);
+        if self.start_fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else if !self.sized {
+            attrs = attrs.with_maximized(true);
+        }
         let window = Arc::new(el.create_window(attrs).unwrap_or_else(|e| fail(format!("window: {e}"))));
         window.set_ime_allowed(true);
+        if !self.start_fullscreen && !self.sized {
+            // Some window managers ignore the creation-time attribute.
+            window.set_maximized(true);
+            self.keep_maximized = Some(Instant::now() + Duration::from_secs(2));
+        }
         log(&format!(
-            "window created: inner {:?}, scale factor {}, monitor {:?}",
+            "window created: inner {:?}, maximized {}, scale factor {}, monitor {:?}",
             window.inner_size(),
+            window.is_maximized(),
             window.scale_factor(),
             window.current_monitor().map(|m| m.size())
         ));
         let ctx = softbuffer::Context::new(window.clone()).unwrap_or_else(|e| fail(format!("softbuffer: {e}")));
         self.surface = Some(softbuffer::Surface::new(&ctx, window.clone()).unwrap_or_else(|e| fail(format!("surface: {e}"))));
+        self.window_resized(window.inner_size());
         self.window = Some(window);
         let stream = self.stream.take().unwrap();
         let (proxy, latest) = (self.proxy.clone(), self.latest.clone());
@@ -487,30 +547,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Frame => window.request_redraw(),
             UserEvent::Title(t) => window.set_title(&if t.is_empty() { "NVR browser".into() } else { t }),
             UserEvent::ViewSize(w, h) => {
-                let first = self.view.is_none();
                 self.view = Some((w, h));
-                if first {
-                    // Windowed size: the browser scaled to fit the monitor.
-                    let (mut cw, mut ch) = (w, h);
-                    let monitor = window.current_monitor().map(|m| m.size());
-                    if let Some(ms) = monitor {
-                        let s = (ms.width as f64 * 0.9 / w as f64).min(ms.height as f64 * 0.85 / h as f64).min(1.0);
-                        cw = (w as f64 * s) as u32;
-                        ch = (h as f64 * s) as u32;
-                    }
-                    log(&format!("resizing window to {cw}x{ch}"));
-                    let _ = window.request_inner_size(PhysicalSize::new(cw, ch));
-                    // Any window with a title bar is smaller than the
-                    // browser's (maximized) size, and scaled text is soft;
-                    // fullscreen shows it 1:1.
-                    let fits = monitor.is_some_and(|ms| ms.width >= w && ms.height >= h);
-                    if self.start_fullscreen && fits {
-                        log("starting in fullscreen (1:1); F11 switches to a window");
-                        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                    } else {
-                        log(&format!("starting windowed (fullscreen setting {}, monitor {monitor:?})", self.start_fullscreen));
-                    }
-                }
                 window.request_redraw();
             }
             UserEvent::Closed(why) => {
@@ -523,7 +560,15 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
+                if let (Some(until), Some(w)) = (self.keep_maximized, &self.window) {
+                    if Instant::now() < until && !w.is_maximized() {
+                        self.keep_maximized = None;
+                        log("window was restored by the window manager; maximizing again");
+                        w.set_maximized(true);
+                    }
+                }
+                self.window_resized(size);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -580,9 +625,8 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                 if event.logical_key == Key::Named(NamedKey::F11) =>
             {
-                // F11 is the client's own fullscreen toggle: borderless
-                // fullscreen shows the browser 1:1 (sharp) when the monitor is
-                // at least as large as the fingerprint's window.
+                // F11 is the client's own fullscreen toggle (the browser
+                // follows the new window size like any other resize).
                 if event.state == ElementState::Pressed && !event.repeat {
                     if let Some(w) = &self.window {
                         let full = w.fullscreen().is_some();
@@ -768,12 +812,13 @@ fn main() {
     let mut addr = None;
     let mut token = std::env::var("NVR_TOKEN").ok();
     let (mut width, mut height) = (1280u32, 800u32);
+    let mut sized = false;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| fail(format!("{a} needs a value")));
         match a.as_str() {
             "--token" => token = Some(val()),
-            "--width" => width = val().parse().unwrap_or_else(|_| fail("--width".into())),
-            "--height" => height = val().parse().unwrap_or_else(|_| fail("--height".into())),
+            "--width" => (width, sized) = (val().parse().unwrap_or_else(|_| fail("--width".into())), true),
+            "--height" => (height, sized) = (val().parse().unwrap_or_else(|_| fail("--height".into())), true),
             "-h" | "--help" => {
                 println!("usage: nvr-client <host:port> [--token T | $NVR_TOKEN] [--width W --height H]");
                 return;
@@ -787,7 +832,7 @@ fn main() {
         addr = ini.get("server").cloned();
         token = token.or_else(|| ini.get("token").cloned());
     }
-    let start_fullscreen = ini_flag(&ini, "fullscreen", true);
+    let start_fullscreen = ini_flag(&ini, "fullscreen", false);
     let cleartype = ini_flag(&ini, "cleartype", cfg!(windows));
     nvr::set_subpixel_text(cleartype);
     log(&format!("settings: fullscreen {start_fullscreen}, cleartype {cleartype}"));
@@ -806,8 +851,6 @@ fn main() {
     log("connected");
     let _ = stream.set_nodelay(true);
     let mut out = stream.try_clone().unwrap();
-    // The browser's window size is part of its fingerprint, so the client
-    // scales the picture instead of asking the browser to resize.
     // "reset": nothing is held down yet, whatever an earlier session left.
     let hello = json!({"token": token}).to_string() + "\n" + &json!({"t": "reset"}).to_string() + "\n";
     out.write_all(hello.as_bytes()).unwrap_or_else(|e| fail(format!("send hello: {e}")));
@@ -833,6 +876,10 @@ fn main() {
         surface: None,
         view: None,
         start_fullscreen,
+        sized,
+        pending_resize: None,
+        sent_size: None,
+        keep_maximized: None,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
 }

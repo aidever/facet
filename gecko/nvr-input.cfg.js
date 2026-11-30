@@ -13,16 +13,25 @@
     return;
   }
   const token = getenv("MOZ_NVR_INPUT_TOKEN") || "";
-  // Headless mode has no desktop theme: the stand-ins for the toolbar's
-  // system colors (-moz-headerbar*) are all white, so the menu bar, inactive
-  // tab titles and toolbar buttons that inherit them were white on white.
-  // These are chrome-only colors (pages cannot read them); the values are
-  // Firefox's light theme on Windows.
+  // Headless mode has no desktop theme, and the stand-ins for system colors
+  // that nsXPLookAndFeel has no entry for are white: the toolbars
+  // (-moz-headerbar*: menu bar, inactive tab titles, toolbar buttons), the
+  // sidebar (-moz-sidebar*) and tree column headers (-moz-colheader*) were
+  // white on white. Every such color the browser UI uses is set here, to
+  // Firefox's light theme on Windows. They are chrome-only (pages cannot
+  // read them). The highlight colors come from all.js and need nothing.
   for (const [name, value] of [
     ["ui.-moz-headerbar", "#f0f0f4"],
     ["ui.-moz-headerbarinactive", "#f0f0f4"],
     ["ui.-moz-headerbartext", "#15141a"],
     ["ui.-moz-headerbarinactivetext", "#15141a"],
+    ["ui.-moz-sidebar", "#f9f9fb"],
+    ["ui.-moz-sidebartext", "#15141a"],
+    ["ui.-moz-sidebarborder", "#cfcfd8"],
+    ["ui.-moz-colheader", "#f0f0f4"],
+    ["ui.-moz-colheaderhover", "#e0e0e6"],
+    ["ui.-moz-colheaderactive", "#cfcfd8"],
+    ["ui.-moz-colheaderactivetext", "#15141a"],
   ]) {
     defaultPref(name, value);
   }
@@ -115,6 +124,13 @@
         textInput(win).commitCompositionWith(m.s);
         break;
       case "resize":
+        // The window follows the client's window. CamoufoxWindow holds the
+        // identity's startup size for a few seconds (and may pin the content
+        // area); this event is its hook for a driver taking over the size.
+        if (!win.nvrSized) {
+          win.nvrSized = true;
+          win.dispatchEvent(new win.CustomEvent("CamoufoxViewportSized"));
+        }
         if (m.w > 0 && m.h > 0 && (win.outerWidth !== m.w || win.outerHeight !== m.h)) {
           win.resizeTo(m.w, m.h);
         }

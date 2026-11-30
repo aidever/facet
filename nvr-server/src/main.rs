@@ -44,9 +44,18 @@ struct Shared {
     /// Line-oriented link to the input server inside the browser.
     input: Mutex<Option<TcpStream>>,
     token: String,
+    /// Headless screen size; the browser window is kept inside it.
+    screen: (u32, u32),
 }
 
 impl Shared {
+    /// Window size a client asked for, kept between a usable minimum and
+    /// the (fingerprint) screen: a real window is never larger than it.
+    fn clamp_size(&self, w: u64, h: u64) -> (u64, u64) {
+        let (sw, sh) = (self.screen.0 as u64, self.screen.1 as u64);
+        (w.clamp(400.min(sw), sw), h.clamp(300.min(sh), sh))
+    }
+
     fn push(&self, kind: u8, payload: &[u8]) {
         let mut frame = Vec::with_capacity(5 + payload.len());
         frame.push(kind);
@@ -185,6 +194,7 @@ fn serve_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(None)?;
     eprintln!("nvr-server: {peer}: connected");
     if let (Some(w), Some(h)) = (hello["w"].as_u64(), hello["h"].as_u64()) {
+        let (w, h) = shared.clamp_size(w, h);
         shared.send_input(&ascii_json(&serde_json::json!({"t": "resize", "w": w, "h": h})));
     }
 
@@ -221,7 +231,14 @@ fn serve_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
         // connection; that must still reach the cleanup below.
         let Ok(line) = line else { break };
         match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(v) if v.get("t").is_some() => shared.send_input(&ascii_json(&v)),
+            Ok(mut v) if v.get("t").is_some() => {
+                if v["t"] == "resize" {
+                    let (w, h) = shared.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
+                    v["w"] = w.into();
+                    v["h"] = h.into();
+                }
+                shared.send_input(&ascii_json(&v))
+            }
             _ => eprintln!("nvr-server: {peer}: ignoring malformed input {line:?}"),
         }
     }
@@ -292,13 +309,6 @@ fn main() {
     let input_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let input_token = random_token();
 
-    let shared = Arc::new(Shared {
-        log: Mutex::new(Log::default()),
-        grew: Condvar::new(),
-        input: Mutex::new(None),
-        token,
-    });
-
     let mut env: HashMap<String, String> = HashMap::new();
     if let Some(path) = env_json {
         let v: serde_json::Value = serde_json::from_reader(File::open(&path).expect("open --env-json")).expect("parse --env-json");
@@ -313,6 +323,13 @@ fn main() {
     let width = width.or(fp_screen.map(|s| s.0)).unwrap_or(1920);
     let height = height.or(fp_screen.map(|s| s.1)).unwrap_or(1080);
     eprintln!("nvr-server: headless screen {width}x{height}");
+    let shared = Arc::new(Shared {
+        log: Mutex::new(Log::default()),
+        grew: Condvar::new(),
+        input: Mutex::new(None),
+        token,
+        screen: (width, height),
+    });
     let mut cmd = Command::new(&browser);
     cmd.arg("--headless").arg("--no-remote").arg("-profile").arg(&profile);
     if let Some(u) = &url {
