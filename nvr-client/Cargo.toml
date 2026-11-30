@@ -1,0 +1,29 @@
+[package]
+name = "nvr-client"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Remote browser client: renders the WebRender stream from nvr-server with SWGL and sends input back."
+
+[lib]
+name = "nvr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nvr-client"
+path = "src/bin/nvr-client.rs"
+
+[[bin]]
+name = "nvr-replay"
+path = "src/bin/nvr-replay.rs"
+
+[dependencies]
+webrender = { path = "../webrender", features = ["capture", "replay", "sw_compositor"] }
+swgl = { path = "../swgl" }
+gleam = { workspace = true }
+bincode = "1.0"
+png = "0.17"
+serde_json = "1"
+zstd = "0.13"
+winit = "0.30"
+softbuffer = "0.4"
