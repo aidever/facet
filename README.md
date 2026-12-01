@@ -105,11 +105,21 @@ nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端
 
 ### 后加入与内存控制
 
-显示列表采用增量“驻留（interning）”编码：后一个事务引用前面事务里出现过的内容，
-因此一个新客户端必须从浏览器启动时的第一条记录开始回放。服务器在内存中保留这份录制日志，
-新客户端连上时先快速回放日志，再接收实时数据。
+新客户端需要浏览器当前的完整状态（显示列表、图片、字体……）。服务器在内存中保留录制日志，
+新客户端连上时先回放日志（期间窗口标题显示 “loading…”，不绘制中间画面），再接收实时数据。
 
-日志在内存中按 4 MiB 一段压缩存放（zstd，约为原始大小的 1/10），新客户端直接收到这些压缩段。
+- **压缩（compaction）**：日志每增长约 8 MiB，服务器在后台把所有客户端都已收到的部分合并成“当前状态”：
+  每个文档一条记录（仍在使用的图片、字体、每个 pipeline 最新的显示列表、滚动位置等），旧的显示列表和已删除的图片被丢弃。
+  因此新客户端下载的量取决于当前页面，而不是浏览器运行了多久。
+- **图片**：浏览器发出的是解码后的像素。服务器把较大的图片编码为 WebP 再发送（不透明图片有损，质量 88；
+  带透明度的图片无损并保留透明像素的颜色），通常只有原来的 1/10–1/20。
+- **字体文件**只发送一次：客户端把字体按 SHA-256 缓存在磁盘上（Windows `%LOCALAPPDATA%\nvr-browser\fonts`，
+  macOS `~/Library/Caches/nvr-browser/fonts`，Linux `~/.cache/nvr-browser/fonts`，最多 1 GiB），连接时告诉服务器自己已有哪些，
+  服务器只发送缺少的（浏览器的中日韩字体约 35 MB）。
+
+实测（B 站首页，Retina 缩放 2）：首次连接约 45 MB（其中字体约 43 MB），之后重连约 2–4 MB。
+
+日志在内存中按 4 MiB 一段压缩存放（zstd），新客户端直接收到这些压缩段。
 日志有上限（默认 512 MiB 压缩后大小，`--max-log-mb`；按实测估算，持续高强度浏览约 2–3 小时，日常使用更久）。超过上限后日志被丢弃；之后若有新客户端加入，
 服务器会重启浏览器（会话恢复会自动打开原来的标签页、保持登录），所有客户端自动重连并从新的日志开始。
 
@@ -162,9 +172,9 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.1.0/nvr-server-1.1.0-linux-x86_64.tar.gz
-tar xzf nvr-server-1.1.0-linux-x86_64.tar.gz
-cd nvr-server-1.1.0
+curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.2.0/nvr-server-1.2.0-linux-x86_64.tar.gz
+tar xzf nvr-server-1.2.0-linux-x86_64.tar.gz
+cd nvr-server-1.2.0
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
@@ -252,7 +262,7 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
 ## 已知限制
 
 - 网页视频以 H.264 传输（见上文“视频”），带宽按画面大小约 2–5 Mbit/s；画质低于本地播放，受服务器 CPU 影响（软件编码）。
-  Canvas、WebGL 和普通图片以图像（BGRA + zstd）传输，动画多的页面比普通浏览耗带宽。
+  Canvas、WebGL 和普通图片以图像传输（较大的为 WebP，见上文），动画多的页面比普通浏览耗带宽。
 - 每个服务器进程是一个浏览器身份；多个身份请运行多个实例（不同端口、不同 `--state` 目录）。
 - 剪贴板只同步文本；上传不支持选择文件夹。
 - 录制日志达到上限（默认 512 MiB 压缩后大小，持续高强度浏览约 2–3 小时）后，**新的**连接（包括断线重连、电脑睡眠唤醒）

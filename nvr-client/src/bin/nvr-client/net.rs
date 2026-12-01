@@ -84,7 +84,7 @@ fn tls_config(link: &Link) -> Arc<rustls::ClientConfig> {
 }
 
 /// Opens a connection in `role` ("view" or "input") and sends the hello.
-pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>) -> io::Result<Tls> {
+pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String]) -> io::Result<Tls> {
     let addrs: Vec<_> = link
         .server
         .to_socket_addrs()
@@ -108,12 +108,15 @@ pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>) -> io::R
     let conn = ClientConnection::new(tls_config(link), ServerName::try_from("nvr-server").unwrap())
         .map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, tcp);
-    let hello = serde_json::json!({
+    let mut hello = serde_json::json!({
         "v": PROTOCOL,
         "token": link.token,
         "role": role,
         "client": format!("nvr-client {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
     });
+    if !fonts.is_empty() {
+        hello["fonts"] = fonts.into();
+    }
     tls.write_all(format!("{hello}\n").as_bytes())?;
     tls.flush()?;
     Ok(tls)

@@ -17,7 +17,7 @@
 //!   resize, clipboard, uploads, pings). The server never writes to it.
 
 /// Bumped on any incompatible change of the hello, frames or events.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 
 /// A bincode `webrender::nvr::Record`.
 pub const KIND_RECORD: u8 = 0;
@@ -30,6 +30,18 @@ pub const KIND_FILE: u8 = 3;
 /// One video frame: a [`video::VideoHeader`] followed by H.264 (Annex B).
 /// Sent only to connected clients; each stream starts with an IDR frame.
 pub const KIND_VIDEO: u8 = 4;
+/// An image of the next record, WebP encoded: `key: u64 LE` (namespace <<
+/// 32 | key), then the WebP file. The record carries that image with empty
+/// data (BGRA8, tight rows); the client decodes this into it.
+pub const KIND_IMAGE: u8 = 5;
+/// A font file the next records use: `id: u64 LE` (the record's font blob
+/// id), then the file's SHA-256 (32 bytes). Records carry no font bytes.
+pub const KIND_FONT: u8 = 6;
+/// A font file: its SHA-256 (32 bytes), then the file. Sent once per
+/// connection before the `KIND_FONT` frames that need it, and only for
+/// files the client did not list as cached in its view hello
+/// (`"fonts": [hex SHA-256, ...]`).
+pub const KIND_FONT_DATA: u8 = 7;
 
 pub mod video;
 

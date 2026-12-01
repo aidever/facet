@@ -321,7 +321,20 @@ fn record_reader(browser: Arc<Browser>, generation: u64, fifo: PathBuf) {
         if let Some(f) = dump.as_mut() {
             let _ = f.write_all(&len).and_then(|_| f.write_all(&buf)).and_then(|_| f.flush());
         }
-        browser.shared.log(generation, frame(KIND_RECORD, &buf));
+        let r = match crate::images::rewrite(&buf) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("nvr-server: undecodable record ({e}); passed on as is");
+                crate::images::Rewritten { frames: vec![frame(KIND_RECORD, &buf)], fonts: Vec::new() }
+            }
+        };
+        for (hash, data) in r.fonts {
+            browser.shared.add_font(generation, hash, data);
+        }
+        for f in r.frames {
+            browser.shared.log(generation, f);
+        }
+        browser.shared.maybe_compact(generation);
         n += 1;
         if n % 5000 == 0 {
             eprintln!("nvr-server: {n} records, log {} MiB stored (compressed)", browser.shared.lock().bytes >> 20);

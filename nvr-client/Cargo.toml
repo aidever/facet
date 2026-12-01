@@ -39,6 +39,7 @@ pollster = "0.4"
 cpal = "0.15"
 opus = "0.3"
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
+image-webp = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 dwrote = "0.11"

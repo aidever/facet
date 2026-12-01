@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type Frame = Arc<Vec<u8>>;
 
@@ -27,6 +27,12 @@ pub struct Segment {
     pub start: usize,
     pub data: Frame,
 }
+
+/// Growth of the stored log (beyond the size of the last compaction result)
+/// that triggers a compaction.
+const COMPACT_MIN: usize = 8 << 20;
+/// Minimum time between compaction attempts.
+const COMPACT_RETRY: Duration = Duration::from_secs(20);
 
 /// Audio packets a viewer may fall behind by before old ones are dropped
 /// (~1 s); late audio is worse than a gap.
@@ -70,6 +76,15 @@ pub struct Hub {
     /// a new one needs a fresh browser run.
     pub truncated: bool,
     pub viewers: HashMap<u64, Viewer>,
+    /// Bumped whenever the log is emptied (a running compaction is void).
+    epoch: u64,
+    /// The end of the log prefix being compacted; sealing does not cross it.
+    compact_cut: Option<usize>,
+    /// Stored bytes right after the last compaction.
+    compacted_bytes: usize,
+    last_compaction: Option<Instant>,
+    /// Font files of this run by SHA-256, as `KIND_FONT_DATA` frames.
+    pub fonts: HashMap<[u8; 32], Frame>,
 }
 
 impl Hub {
@@ -100,6 +115,9 @@ impl Hub {
         self.tail_base = base;
         self.bytes = 0;
         self.tail_bytes = 0;
+        self.epoch += 1;
+        self.compact_cut = None;
+        self.compacted_bytes = 0;
     }
 }
 
@@ -147,7 +165,11 @@ impl Shared {
         if hub.tail_bytes >= SEGMENT {
             // Seal what every viewer already has (a viewer sent part of the
             // tail must get the rest as frames, not as a segment).
-            let cut = hub.viewers.values().map(|v| v.next).min().unwrap_or(usize::MAX).clamp(hub.tail_base, hub.end());
+            let mut cut = hub.viewers.values().map(|v| v.next).min().unwrap_or(usize::MAX).clamp(hub.tail_base, hub.end());
+            // A segment must not straddle the end of a prefix being compacted.
+            if let Some(c) = hub.compact_cut.filter(|c| *c > hub.tail_base) {
+                cut = cut.min(c);
+            }
             let n = cut - hub.tail_base;
             let raw_len: usize = hub.frames[..n].iter().map(|f| f.len()).sum();
             if raw_len >= SEGMENT / 2 {
@@ -179,6 +201,112 @@ impl Shared {
         }
         drop(hub);
         self.notify();
+    }
+
+    /// Keeps a font file of browser run `generation` for the viewers.
+    pub fn add_font(&self, generation: u64, hash: [u8; 32], data: Vec<u8>) {
+        let mut hub = self.lock();
+        if hub.generation == generation {
+            hub.fonts.entry(hash).or_insert_with(|| {
+                let mut p = hash.to_vec();
+                p.extend_from_slice(&data);
+                Arc::new(nvr_proto::frame(nvr_proto::KIND_FONT_DATA, &p))
+            });
+        }
+    }
+
+    /// Starts compacting the log in the background once it has grown enough
+    /// since the last compaction (see `compact`). Only the part every viewer
+    /// already has is compacted, so nobody's position moves.
+    pub fn maybe_compact(self: &Arc<Self>, generation: u64) {
+        if std::env::var_os("NVR_NO_COMPACT").is_some() {
+            return;
+        }
+        let mut hub = self.lock();
+        let grown = hub.bytes > hub.compacted_bytes + COMPACT_MIN.max(hub.compacted_bytes);
+        if hub.generation != generation
+            || hub.truncated
+            || hub.compact_cut.is_some()
+            || !grown
+            || hub.last_compaction.is_some_and(|t| t.elapsed() < COMPACT_RETRY)
+        {
+            return;
+        }
+        let cut = hub.viewers.values().map(|v| v.next).min().unwrap_or(usize::MAX).min(hub.end());
+        let at_boundary = cut >= hub.tail_base || hub.segments.iter().any(|s| s.start == cut);
+        if cut < hub.base + 2 || !at_boundary {
+            return;
+        }
+        let segments: Vec<Frame> = hub.segments.iter().filter(|s| s.start < cut).map(|s| s.data.clone()).collect();
+        let tail: Vec<Frame> = hub.frames[..cut.saturating_sub(hub.tail_base)].to_vec();
+        let (epoch, base) = (hub.epoch, hub.base);
+        hub.compact_cut = Some(cut);
+        hub.last_compaction = Some(Instant::now());
+        drop(hub);
+
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let result = (|| -> std::io::Result<Vec<Vec<u8>>> {
+                let mut c = crate::compact::Compactor::default();
+                for z in &segments {
+                    c.frames(&zstd::decode_all(&z[..])?)?;
+                }
+                for f in &tail {
+                    c.frame(f)?;
+                }
+                Ok(c.finish())
+            })();
+            let frames = match result {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("nvr-server: compacting the replay log: {e}");
+                    let mut hub = shared.lock();
+                    if hub.epoch == epoch {
+                        hub.compact_cut = None;
+                    }
+                    return;
+                }
+            };
+            let k = frames.len();
+            let data = match zstd::bulk::compress(&frames.concat(), 3) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("nvr-server: compressing the compacted log: {e}");
+                    Vec::new()
+                }
+            };
+            let mut hub = shared.lock();
+            if hub.epoch != epoch {
+                return;
+            }
+            hub.compact_cut = None;
+            // Someone joined meanwhile (and is reading the old prefix), or
+            // compaction did not pay off.
+            if data.is_empty() || hub.base != base || hub.viewers.values().any(|v| v.next < cut) || k >= cut - base {
+                return;
+            }
+            let before = hub.bytes;
+            hub.segments.retain(|s| s.start >= cut);
+            if hub.tail_base < cut {
+                let n = cut - hub.tail_base;
+                let removed: usize = hub.frames[..n].iter().map(|f| f.len()).sum();
+                hub.tail_bytes -= removed;
+                hub.frames.drain(..n);
+                hub.tail_base = cut;
+            }
+            hub.segments.insert(0, Segment { start: cut - k, data: Arc::new(data) });
+            hub.base = cut - k;
+            hub.bytes = hub.segments.iter().map(|s| s.data.len()).sum::<usize>() + hub.tail_bytes;
+            hub.compacted_bytes = hub.bytes;
+            eprintln!(
+                "nvr-server: compacted the replay log ({} frames): {} -> {} MiB in {:.1} s",
+                cut - base,
+                before >> 20,
+                hub.bytes >> 20,
+                t.elapsed().as_secs_f32()
+            );
+        });
     }
 
     /// Sends `frame` to every connected viewer; `live` frames may be dropped.
@@ -244,6 +372,7 @@ impl Shared {
         let mut hub = self.lock();
         hub.generation = generation;
         hub.clear_log(0);
+        hub.fonts.clear();
         hub.truncated = false;
         drop(hub);
         self.notify();
@@ -314,6 +443,57 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(hub.read_from(7, &mut out), Some(500));
         assert_eq!(collect(&out), fs[7..].concat());
+    }
+
+    #[test]
+    fn compaction_keeps_positions() {
+        let shared = Arc::new(Shared::new(1 << 30));
+        shared.new_generation(1);
+        // Events only: the compacted log is the newest of each type.
+        let ev = |t: &str, i: usize| {
+            let mut x = i as u64 * 0x9E37_79B9_7F4A_7C15 + 1;
+            let pad: String = (0..4000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    char::from(b'a' + (x % 26) as u8)
+                })
+                .collect();
+            nvr_proto::frame(nvr_proto::KIND_EVENT, serde_json::json!({"t": t, "s": i, "pad": pad}).to_string().as_bytes())
+        };
+        for i in 0..4000 {
+            shared.log(1, ev(if i % 2 == 0 { "title" } else { "popups" }, i));
+        }
+        // A viewer partway in (at a segment start, where viewers' positions
+        // are): only what it has is compacted.
+        let p = shared.lock().segments.last().unwrap().start;
+        assert!(p > 1000);
+        shared.lock().viewers.insert(1, Viewer { next: p, ..Default::default() });
+        shared.lock().compacted_bytes = 0;
+        let before = shared.lock().bytes;
+        assert!(before > COMPACT_MIN, "{before}");
+        shared.maybe_compact(1);
+        let t = Instant::now();
+        while shared.lock().compact_cut.is_some() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hub = shared.lock();
+        assert_eq!(hub.base, p - 2, "two frames: newest title and popups");
+        let mut out = Vec::new();
+        assert_eq!(hub.read_from(hub.base, &mut out), Some(4000));
+        let all = collect(&out);
+        let mut c = crate::compact::Compactor::default();
+        c.frames(&all).unwrap();
+        assert_eq!(c.frames_in, 2 + 4000 - p);
+        // The viewer goes on where it was.
+        let mut out = Vec::new();
+        assert_eq!(hub.read_from(p, &mut out), Some(4000));
+        assert_eq!(collect(&out), (p..4000).flat_map(|i| ev(if i % 2 == 0 { "title" } else { "popups" }, i)).collect::<Vec<u8>>());
+        // Newest of each, in log order.
+        let first: serde_json::Value = serde_json::from_slice(&all[5..5 + u32::from_le_bytes(all[1..5].try_into().unwrap()) as usize]).unwrap();
+        assert_eq!(first["s"], p - 2);
     }
 
     #[test]

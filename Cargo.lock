@@ -465,6 +465,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08c48aae112d48ed9f069b33538ea9e3e90aa263cfa3d1c24309612b1f7472de"
 
 [[package]]
+name = "byteorder-lite"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1811,6 +1817,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2002,6 +2018,17 @@ dependencies = [
  "libc",
  "plain",
  "redox_syscall 0.7.3",
+]
+
+[[package]]
+name = "libwebp-sys"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5fb44f18054c7f3ceaab5c75ee33077edc79a25de3420eb8d7efda7b3de0e"
+dependencies = [
+ "cc",
+ "glob",
+ "pkg-config",
 ]
 
 [[package]]
@@ -2301,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "nvr-client"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "base64",
@@ -2310,6 +2337,7 @@ dependencies = [
  "dirs",
  "dwrote",
  "gleam",
+ "image-webp",
  "nvr-proto",
  "openh264",
  "opus",
@@ -2329,14 +2357,17 @@ dependencies = [
 
 [[package]]
 name = "nvr-proto"
-version = "1.1.1"
+version = "1.2.0"
 
 [[package]]
 name = "nvr-server"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "base64",
+ "bincode",
+ "image-webp",
  "libc",
+ "libwebp-sys",
  "nvr-proto",
  "openh264",
  "opus",
@@ -2344,6 +2375,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "webrender",
  "zstd",
 ]
 
@@ -2954,6 +2986,12 @@ checksum = "02b3e5e68a3a1a02aad3ec490a98007cbc13c37cbe84a3cd7b8e406d76e7f778"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-xml"

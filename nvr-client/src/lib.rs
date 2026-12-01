@@ -51,6 +51,28 @@ pub fn read_chunk(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
+/// A WebP image (`KIND_IMAGE`) as tight BGRA pixels.
+pub fn decode_webp_bgra(webp: &[u8]) -> Option<Vec<u8>> {
+    let mut d = image_webp::WebPDecoder::new(io::Cursor::new(webp)).ok()?;
+    let (w, h) = d.dimensions();
+    let alpha = d.has_alpha();
+    let mut buf = vec![0u8; d.output_buffer_size()?];
+    d.read_image(&mut buf).ok()?;
+    let n = w as usize * h as usize;
+    if alpha {
+        for p in buf.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        Some(buf)
+    } else {
+        let mut out = Vec::with_capacity(n * 4);
+        for p in buf.chunks_exact(3) {
+            out.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+        Some(out)
+    }
+}
+
 pub fn decode_record(bytes: &[u8]) -> io::Result<Record> {
     bincode::deserialize(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -199,6 +221,8 @@ pub struct Decoder {
     video: HashMap<u64, (DeviceIntSize, ImageFormat)>,
     /// Of those, the ones WebRender currently has as external images.
     external: std::collections::HashSet<u64>,
+    /// Pixels of the next record's images that it carries without data.
+    images: HashMap<u64, Arc<Vec<u8>>>,
 }
 
 fn video_external(key: u64) -> ImageData {
@@ -270,6 +294,19 @@ impl Decoder {
         }
         self.external.remove(&k);
         image_data(d, data)
+    }
+
+    /// An image the record carries without data: the pixels that came in a
+    /// `KIND_IMAGE` frame before it.
+    fn fill_image(&mut self, key: ImageKey, d: &mut ImageDescriptor, data: &mut ImageData) {
+        if !matches!(data, ImageData::Raw(b) if b.is_empty()) {
+            return;
+        }
+        if let Some(px) = self.images.remove(&image_key_u64(key)) {
+            d.stride = None;
+            d.offset = 0;
+            *data = ImageData::Raw(px);
+        }
     }
 
     pub fn transaction(&mut self, rec: Record) -> Transaction {
@@ -346,10 +383,12 @@ impl Decoder {
                     // The browser could not read these (video, canvas, ...):
                     // a flat stand-in keeps key lifetimes consistent.
                     ResourceUpdate::AddImage(mut a) => {
+                        self.fill_image(a.key, &mut a.descriptor, &mut a.data);
                         a.data = self.video_or(a.key, &mut a.descriptor, a.data);
                         ResourceUpdate::AddImage(a)
                     }
                     ResourceUpdate::UpdateImage(mut a) => {
+                        self.fill_image(a.key, &mut a.descriptor, &mut a.data);
                         a.data = self.video_or(a.key, &mut a.descriptor, a.data);
                         ResourceUpdate::UpdateImage(a)
                     }
@@ -392,6 +431,7 @@ impl Decoder {
         if rec.generate_frame {
             txn.generate_frame(rec.seq, true, false, RenderReasons::TESTING);
         }
+        self.images.clear();
         txn
     }
 }
@@ -447,6 +487,10 @@ fn image_data(d: &mut ImageDescriptor, data: ImageData) -> ImageData {
 /// Messages to the thread that owns the renderers.
 pub enum EngineMsg {
     Record(Record),
+    /// The pixels (tight BGRA) of an image of the next record (`KIND_IMAGE`).
+    Image(u64, Arc<Vec<u8>>),
+    /// A font file of the following records, by font blob id (`KIND_FONT`).
+    Font(u64, Arc<Vec<u8>>),
     /// Decoded video planes: (image key as `image_key_u64`, tight pixels).
     Video(Vec<(u64, Arc<Vec<u8>>)>),
     Event(String),
@@ -458,14 +502,17 @@ pub enum EngineMsg {
 struct Notifier {
     tx: Sender<EngineMsg>,
     doc: DocumentId,
+    /// Frames published since the document was last rendered.
+    published: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl RenderNotifier for Notifier {
     fn clone(&self) -> Box<dyn RenderNotifier> {
-        Box::new(Notifier { tx: self.tx.clone(), doc: self.doc })
+        Box::new(Notifier { tx: self.tx.clone(), doc: self.doc, published: self.published.clone() })
     }
     fn wake_up(&self, _composite_needed: bool) {}
     fn new_frame_ready(&self, _: DocumentId, _: FramePublishId, _: &FrameReadyParams) {
+        self.published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = self.tx.send(EngineMsg::FrameReady(self.doc));
     }
 }
@@ -517,6 +564,8 @@ struct DocRenderer {
     video: VideoTextures,
     /// Video textures whose images were deleted; freed after the next render.
     video_unused: Vec<u64>,
+    /// Shared with the notifier: frames published since the last render.
+    published: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl DocRenderer {
@@ -525,6 +574,7 @@ impl DocRenderer {
         ctx.make_current();
         let gl: Rc<dyn gleam::gl::Gl> = Rc::new(ctx);
         let video = VideoTextures::default();
+        let published = notifier.published.clone();
         let opts = webrender::WebRenderOptions {
             blob_image_handler: Some(Box::new(BlobReplay(tiles))),
             clear_caches_with_quads: false,
@@ -563,6 +613,7 @@ impl DocRenderer {
             fb_size: DeviceIntSize::zero(),
             video,
             video_unused: Vec::new(),
+            published,
         }
     }
 
@@ -625,7 +676,16 @@ impl DocRenderer {
 
     fn render(&mut self, size: DeviceIntSize) -> Frame {
         self.ctx.make_current();
+        // Partial present only redraws what changed between the last two
+        // frames. A frame replaced before it was rendered (frames came faster
+        // than we draw, or the document was not shown) takes its changes
+        // with it, so then the whole window is drawn. Counted before
+        // update(): every frame counted here is consumed by it; one published
+        // in between is counted next time, which redraws everything then.
+        let frames = self.published.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let mut full = frames != 1;
         if size != self.fb_size {
+            full = true;
             self.fb = vec![0u32; size.area() as usize];
             self.fb_size = size;
             self.ctx.init_default_framebuffer(0, 0, size.width, size.height, size.width * 4, self.fb.as_mut_ptr() as *mut _);
@@ -633,6 +693,9 @@ impl DocRenderer {
         let t0 = std::time::Instant::now();
         let renderer = self.renderer.as_mut().unwrap();
         renderer.update();
+        if full {
+            renderer.force_redraw();
+        }
         let t1 = std::time::Instant::now();
         let results = renderer.render(size, 0);
         if let Err(e) = &results {
@@ -745,7 +808,7 @@ impl Session {
         if !self.docs.contains_key(&server_doc) {
             let size = self.views.get(&server_doc).map_or(DeviceIntSize::new(1920, 1080), |r| r.size());
             if std::env::var_os("NVR_DEBUG").is_some() { eprintln!("nvr: new document {}:{} {}x{}", server_doc.namespace_id.0, server_doc.id, size.width, size.height); }
-            let notifier = Notifier { tx: self.tx.clone(), doc: server_doc };
+            let notifier = Notifier { tx: self.tx.clone(), doc: server_doc, published: Default::default() };
             self.docs.insert(server_doc, DocRenderer::new(size, notifier, self.decoder.tiles.clone()));
         }
         let txn = self.decoder.transaction(rec);
@@ -787,6 +850,20 @@ impl Session {
             let wr_doc = d.doc;
             d.api.send_transaction(wr_doc, txn);
         }
+    }
+
+    /// Pixels for an image of the next record (see `EngineMsg::Image`).
+    pub fn image(&mut self, key: u64, px: Arc<Vec<u8>>) {
+        self.decoder.images.insert(key, px);
+    }
+
+    /// A font file the next records refer to by `id`.
+    pub fn font(&mut self, id: u64, data: Arc<Vec<u8>>) {
+        self.decoder.fonts.insert(id, data);
+    }
+
+    pub fn docs(&self) -> Vec<DocumentId> {
+        self.docs.keys().copied().collect()
     }
 
     /// The browser window: the document with the largest view.

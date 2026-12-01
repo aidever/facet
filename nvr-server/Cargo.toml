@@ -16,3 +16,9 @@ base64 = "0.22"
 opus = "0.3"
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
 nvr-proto = { path = "../nvr-proto" }
+webrender = { path = "../wr/webrender", features = ["capture", "replay"] }
+bincode = "1.0"
+libwebp-sys = "0.14"
+
+[dev-dependencies]
+image-webp = "0.2"

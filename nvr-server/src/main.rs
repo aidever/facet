@@ -17,12 +17,14 @@
 
 mod audio;
 mod browser;
+mod compact;
+mod images;
 mod files;
 mod hub;
 mod tls;
 mod video;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -32,10 +34,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nvr_proto::{frame, Link, KIND_EVENT, PROTOCOL};
+use nvr_proto::{frame, Link, KIND_EVENT, KIND_FONT, PROTOCOL};
 
 use browser::{Browser, MAGIC};
-use hub::{Out, Shared, Viewer};
+use hub::{Frame, Out, Shared, Viewer};
 
 /// A viewer that has received nothing for this long gets a ping, so NAT
 /// routers keep the connection and the client knows the server is alive.
@@ -55,6 +57,18 @@ fn random_token() -> String {
     let mut b = [0u8; 18];
     File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("read /dev/urandom");
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 64 hex digits.
+fn parse_hash(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut h = [0u8; 32];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(h)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -111,7 +125,7 @@ impl Server {
         tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
         let conn = rustls::ServerConnection::new(self.tls.clone()).map_err(std::io::Error::other)?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
-        let hello: serde_json::Value = serde_json::from_str(&read_line(&mut tls, 4096)?).unwrap_or_default();
+        let hello: serde_json::Value = serde_json::from_str(&read_line(&mut tls, 64 << 10)?).unwrap_or_default();
         if !ct_eq(hello["token"].as_str().unwrap_or("").as_bytes(), self.token.as_bytes()) {
             eprintln!("nvr-server: {peer}: bad token");
             return Ok(());
@@ -121,7 +135,14 @@ impl Server {
             Some("view") if version == PROTOCOL => {
                 eprintln!("nvr-server: {peer}: viewer connected ({})", hello["client"].as_str().unwrap_or("?"));
                 tls.sock.set_read_timeout(None)?;
-                let r = self.serve_view(tls);
+                // Font files the client has cached (see KIND_FONT_DATA).
+                let have: HashSet<[u8; 32]> = hello["fonts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| parse_hash(h.as_str()?))
+                    .collect();
+                let r = self.serve_view(tls, have);
                 eprintln!("nvr-server: {peer}: viewer disconnected");
                 r
             }
@@ -148,7 +169,7 @@ impl Server {
         }
     }
 
-    fn serve_view(&self, tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>) -> std::io::Result<()> {
+    fn serve_view(&self, tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, mut sent_fonts: HashSet<[u8; 32]>) -> std::io::Result<()> {
         let shared = &self.browser.shared;
         let mut hub = shared.lock();
         if hub.truncated {
@@ -167,6 +188,14 @@ impl Server {
         let id = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
         let mut next = hub.base;
         hub.viewers.insert(id, Viewer { next, ..Default::default() });
+        // The font files of the log so far; later ones go out with the
+        // KIND_FONT frame that announces them.
+        let mut font_data: Vec<Frame> = Vec::new();
+        for (h, f) in &hub.fonts {
+            if sent_fonts.insert(*h) {
+                font_data.push(f.clone());
+            }
+        }
         // A new viewer needs a keyframe (and the current picture) of each video.
         shared.want_keyframe.store(true, Ordering::Relaxed);
         let generation = hub.generation;
@@ -175,8 +204,15 @@ impl Server {
         let result = (|| -> std::io::Result<()> {
             let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?;
             w.raw(MAGIC)?;
+            // The client renders nothing between "replay" and "live": the
+            // first batch below is the whole stored log, i.e. the past.
+            w.raw(&frame(KIND_EVENT, br#"{"t":"replay"}"#))?;
+            for f in font_data.drain(..) {
+                w.raw(&f)?;
+            }
             w.flush()?;
             let ping = Arc::new(frame(KIND_EVENT, br#"{"t":"ping"}"#));
+            let mut live_sent = false;
             loop {
                 let mut out: Vec<Out> = Vec::new();
                 {
@@ -186,12 +222,26 @@ impl Server {
                         if hub.generation != generation {
                             return Ok(()); // the browser restarted; the client reconnects
                         }
-                        match hub.read_from(next, &mut out) {
+                        let mut log = Vec::new();
+                        match hub.read_from(next, &mut log) {
                             Some(end) => next = end,
                             None => {
                                 eprintln!("nvr-server: viewer {id} fell behind the replay log; disconnecting");
                                 return Ok(());
                             }
+                        }
+                        for o in log {
+                            if let Out::Raw(f) = &o {
+                                if f[0] == KIND_FONT && f.len() >= 45 {
+                                    let h: [u8; 32] = f[13..45].try_into().unwrap();
+                                    if sent_fonts.insert(h) {
+                                        if let Some(d) = hub.fonts.get(&h) {
+                                            out.push(Out::Raw(d.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(o);
                         }
                         if let Some(v) = hub.viewers.get_mut(&id) {
                             v.next = next;
@@ -214,6 +264,10 @@ impl Server {
                         Out::Raw(f) => w.raw(f)?,
                         Out::Sealed(z) => w.sealed(z)?,
                     }
+                }
+                if !live_sent {
+                    live_sent = true;
+                    w.raw(&frame(KIND_EVENT, br#"{"t":"live"}"#))?;
                 }
                 w.flush()?;
                 // Viewers' queues shrank: a waiting file transfer may go on.

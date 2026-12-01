@@ -24,6 +24,7 @@ mod audio;
 mod config;
 mod diag;
 mod files;
+mod fontcache;
 mod net;
 mod video;
 
@@ -41,7 +42,7 @@ use diag::log;
 use net::Outbox;
 use nvr::webrender::api::DocumentId;
 use nvr::{EngineMsg, Frame, Session};
-use nvr_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_RECORD, KIND_VIDEO};
+use nvr_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_RECORD, KIND_VIDEO};
 use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -62,6 +63,8 @@ enum UserEvent {
     Frame,
     Title(String),
     Connected,
+    /// The server is replaying the session's past (true) or has caught up.
+    Loading(bool),
     Disconnected(String),
     Fatal(String),
     Clip(String),
@@ -151,7 +154,8 @@ fn session(
         }
     };
     log(&format!("connecting to {}", link.server));
-    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT)) {
+    let mut fonts = fontcache::FontCache::open();
+    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed()) {
         Ok(v) => v,
         Err(e) => return classify(e),
     };
@@ -170,7 +174,7 @@ fn session(
             _ => classify(e),
         };
     }
-    let input = match net::connect(link, "input", None) {
+    let input = match net::connect(link, "input", None, &[]) {
         Ok(i) => i,
         Err(e) => return classify(e),
     };
@@ -233,10 +237,36 @@ fn session(
                         let Some(payload) = nvr::read_chunk(&mut z)? else { return Ok(()) };
                         let msg = match kind[0] {
                             KIND_RECORD => EngineMsg::Record(nvr::decode_record(&payload)?),
+                            KIND_IMAGE if payload.len() > 8 => {
+                                let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                match nvr::decode_webp_bgra(&payload[8..]) {
+                                    Some(px) => EngineMsg::Image(key, Arc::new(px)),
+                                    None => {
+                                        log(&format!("image {key:x}: undecodable WebP"));
+                                        continue;
+                                    }
+                                }
+                            }
+                            KIND_FONT_DATA if payload.len() > 32 => {
+                                let hash: [u8; 32] = payload[..32].try_into().unwrap();
+                                fonts.store(hash, payload[32..].to_vec());
+                                continue;
+                            }
+                            KIND_FONT if payload.len() >= 40 => {
+                                let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                let hash: [u8; 32] = payload[8..40].try_into().unwrap();
+                                match fonts.get(&hash) {
+                                    Some(data) => EngineMsg::Font(id, data),
+                                    None => {
+                                        log(&format!("font {id}: not cached and not sent by the server"));
+                                        continue;
+                                    }
+                                }
+                            }
                             KIND_EVENT => {
                                 let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
                                 let ev = match v["t"].as_str().unwrap_or("") {
-                                    "title" | "popups" | "log" => {
+                                    "title" | "popups" | "log" | "replay" | "live" => {
                                         EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
                                     }
                                     "clip" => {
@@ -320,6 +350,10 @@ fn engine(
     let mut popups: Vec<(i32, i32, i32, i32)> = Vec::new();
     let mut popup_docs: Vec<Option<DocumentId>> = Vec::new();
     let mut frames: HashMap<DocumentId, Frame> = HashMap::new();
+    // Between the server's "replay" and "live": the records are the session's
+    // past. They are applied but not drawn, so the client gets to the present
+    // as fast as the data arrives and shows no outdated pictures.
+    let mut catching_up = false;
     // Video statistics, logged every 10 s while video plays.
     let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
     loop {
@@ -343,6 +377,8 @@ fn engine(
                         dirty.push(doc);
                     }
                 }
+                EngineMsg::Image(key, px) => session.image(key, px),
+                EngineMsg::Font(id, data) => session.font(id, data),
                 EngineMsg::Video(planes) => {
                     video_in += 1;
                     session.video(planes)
@@ -354,6 +390,22 @@ fn engine(
                             let _ = proxy.send_event(UserEvent::Title(v["s"].as_str().unwrap_or("").to_owned()));
                         }
                         Some("log") => log(&format!("browser: {}", v["s"].as_str().unwrap_or(""))),
+                        Some("replay") => {
+                            catching_up = true;
+                            let _ = proxy.send_event(UserEvent::Loading(true));
+                        }
+                        Some("live") => {
+                            catching_up = false;
+                            log(&format!("caught up after {records} records"));
+                            let _ = proxy.send_event(UserEvent::Loading(false));
+                            // Draw every document's current frame now.
+                            for doc in session.docs() {
+                                if !dirty.contains(&doc) {
+                                    dirty.push(doc);
+                                }
+                            }
+                            changed = true;
+                        }
                         Some("popups") => {
                             let n = |p: &serde_json::Value, k: &str| p[k].as_f64().unwrap_or(0.0) as i32;
                             popups = v["list"]
@@ -398,7 +450,7 @@ fn engine(
             changed = true;
         }
         for doc in dirty.drain(..) {
-            let wanted = Some(doc) == main || popup_docs.contains(&Some(doc));
+            let wanted = !catching_up && (Some(doc) == main || popup_docs.contains(&Some(doc)));
             if let Some(frame) = session.frame_ready(doc, wanted) {
                 frames.insert(doc, frame);
                 changed = true;
@@ -755,6 +807,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if window.has_focus() {
                     self.push_clipboard();
                 }
+            }
+            UserEvent::Loading(on) => {
+                self.status = on.then(|| "loading…".to_owned());
+                self.update_title();
             }
             UserEvent::Disconnected(why) => {
                 self.status = Some(format!("reconnecting… ({why})"));
