@@ -15,6 +15,7 @@
 //!   only to the clients connected at the time.
 //! - **input**: the client sends one JSON object per line (mouse, keys, text,
 //!   resize, clipboard, uploads, pings). The server never writes to it.
+//! - **control**: monitoring and management, see [`control`].
 
 /// Bumped on any incompatible change of the hello, frames or events.
 pub const PROTOCOL: u64 = 2;
@@ -44,6 +45,36 @@ pub const KIND_FONT: u8 = 6;
 pub const KIND_FONT_DATA: u8 = 7;
 
 pub mod video;
+
+/// The control connection (`"role": "control"`, any `"v"`): requests and
+/// replies, one JSON object per line each way, on the same TLS port.
+///
+/// A request is `{"t": COMMAND, "id": ANY, ...}`; its reply repeats `"id"`
+/// and has `"ok": true` plus the fields below, or `"ok": false, "error":
+/// "..."`. Requests are handled concurrently, so replies can come in another
+/// order. Send something at least every two minutes (`ping`).
+///
+/// | `t` | request fields | reply fields |
+/// |---|---|---|
+/// | `ping` | | |
+/// | `info` | | `version`, `protocol`, `control`, `hostname`, `os`, `kernel`, `cpu_model`, `cores`, `generator` (bool: can make fingerprints), `server_uptime`, `browser` |
+/// | `stats` | | `t` (Unix ms), `cpu`, `browser_cpu` (% of the machine), `mem_used`, `mem_total`, `browser_rss`, `net_rx`, `net_tx` (bytes/s), `disk_used`, `disk_total`, `load` [3], `cores`, `uptime`, `server_uptime`, `browser` |
+/// | `history` | `since` (Unix ms) | `samples`: the 1 s samples of the last 10 minutes (fields as `stats`, without the totals) |
+/// | `launch` | `profile`: `{"id", "name", "fingerprint": {"env", "prefs"}, "proxy", "url"}` | — the browser restarts as that profile (own profile directory per id; `"id": "default"` is the server's command-line profile) |
+/// | `stop` / `start` / `restart` | | |
+/// | `generate` | `os` (windows, macos, linux), `proxy`, `geoip` (bool), `locale` | `fingerprint` |
+/// | `check_proxy` | `proxy` (empty: none) | `ip`, `country`, `region`, `city`, `org`, `timezone`, `loc`, `latency_ms` |
+/// | `profiles` | | `profiles`: `[{"id", "size", "modified", "active"}]`, the profile directories on the server |
+/// | `delete_profile` | `profile` (its id) | |
+/// | `logs` | `n` | `lines`: `[[unix ms, text], ...]` |
+/// | `open_url` | `url` | |
+///
+/// `browser` is `{"state": "running" | "starting" | "stopped", "pid", "uptime", "generation", "viewers", "log_bytes", "profile": {"id", "name"}, "screen": [w, h]}`.
+pub mod control {}
+
+/// Version of the control commands; servers without the control role close
+/// the connection after the hello.
+pub const CONTROL_VERSION: u64 = 1;
 
 /// `data` is JSON `{"name": "...", "size": n}`.
 pub const FILE_BEGIN: u8 = 0;

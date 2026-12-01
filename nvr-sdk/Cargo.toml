@@ -1,0 +1,22 @@
+[package]
+name = "nvr-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Client library for nvr-server: control and monitor the remote browser, keep fingerprint profiles locally, open viewer windows; optional Clash-style local HTTP API."
+
+[features]
+default = []
+# The local HTTP API (`nvr-client core`, `controller::serve`).
+controller = ["dep:tiny_http"]
+
+[dependencies]
+nvr-proto = { path = "../nvr-proto" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ring = "0.17"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+tiny_http = { version = "0.12", optional = true }

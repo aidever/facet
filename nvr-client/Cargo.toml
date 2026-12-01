@@ -28,6 +28,7 @@ zstd = "0.13"
 winit = "0.30"
 softbuffer = "0.4"
 nvr-proto = { path = "../nvr-proto" }
+nvr-sdk = { path = "../nvr-sdk", features = ["controller"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 sha2 = "0.10"
 base64 = "0.22"
@@ -43,4 +44,4 @@ image-webp = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 dwrote = "0.11"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

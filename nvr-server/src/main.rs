@@ -18,9 +18,13 @@
 mod audio;
 mod browser;
 mod compact;
-mod images;
+mod control;
 mod files;
 mod hub;
+mod images;
+mod logbuf;
+mod profile;
+mod sysstats;
 mod tls;
 mod video;
 
@@ -53,7 +57,46 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)
 }
 
-fn random_token() -> String {
+/// The process ends when this server does, even if it is killed (SIGKILL).
+pub fn die_with_server(c: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        c.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        })
+    }
+}
+
+static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_terminate(_: libc::c_int) {
+    TERMINATE.store(true, Ordering::SeqCst);
+}
+
+/// SIGTERM / SIGINT (systemctl stop, docker stop, Ctrl+C): the browser
+/// quits first (saving its session), then the server.
+fn exit_on_signal(browser: Arc<Browser>) {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_terminate as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_terminate as *const () as libc::sighandler_t);
+    }
+    thread::spawn(move || {
+        while !TERMINATE.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("nvr-server: stopping");
+        browser.pause();
+        let end = Instant::now() + Duration::from_secs(15);
+        thread::sleep(Duration::from_millis(500));
+        while browser.pid().is_some() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100));
+        }
+        std::process::exit(0);
+    });
+}
+
+pub fn random_token() -> String {
     let mut b = [0u8; 18];
     File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("read /dev/urandom");
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -73,20 +116,6 @@ fn parse_hash(s: &str) -> Option<[u8; 32]> {
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// `screen.width` / `screen.height` from Camoufox's config, which is split
-/// over `CAMOU_CONFIG_1`, `CAMOU_CONFIG_2`, ...
-fn fingerprint_screen(env: &HashMap<String, String>) -> Option<(u32, u32)> {
-    let mut json = String::new();
-    for i in 1.. {
-        match env.get(&format!("CAMOU_CONFIG_{i}")) {
-            Some(part) => json.push_str(part),
-            None => break,
-        }
-    }
-    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
-    Some((v["screen.width"].as_u64()? as u32, v["screen.height"].as_u64()? as u32))
 }
 
 /// The address other machines most likely reach this one at: the source
@@ -113,6 +142,7 @@ fn read_line(r: &mut impl Read, max: usize) -> std::io::Result<String> {
 
 struct Server {
     browser: Arc<Browser>,
+    control: Arc<control::Control>,
     uploads: files::Uploads,
     token: String,
     tls: Arc<rustls::ServerConfig>,
@@ -156,6 +186,12 @@ impl Server {
                 z.write_all(MAGIC)?;
                 z.write_all(&frame(KIND_EVENT, serde_json::json!({"t": "error", "s": msg}).to_string().as_bytes()))?;
                 z.finish()?.flush()
+            }
+            Some("control") => {
+                eprintln!("nvr-server: {peer}: control connection ({})", hello["client"].as_str().unwrap_or("?"));
+                let r = self.control.serve(tls);
+                eprintln!("nvr-server: {peer}: control connection closed");
+                r
             }
             Some("input") if version == PROTOCOL => {
                 tls.sock.set_read_timeout(Some(INPUT_TIMEOUT))?;
@@ -310,6 +346,7 @@ struct Args {
     listen: String,
     state: PathBuf,
     public_host: Option<String>,
+    public_port: Option<u16>,
     token: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -320,7 +357,7 @@ struct Args {
 }
 
 const USAGE: &str = "usage: nvr-server --browser <camoufox-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
-                  [--state /var/lib/nvr] [--public-host HOST] [--token T]
+                  [--state /var/lib/nvr] [--public-host HOST] [--public-port P] [--token T]
                   [--width W --height H] [--max-log-mb 512] [--no-audio] [--profile DIR] [URL]
        nvr-server link [--state DIR]";
 
@@ -336,6 +373,7 @@ fn parse_args() -> (Option<String>, Args) {
         listen: format!("0.0.0.0:{}", nvr_proto::DEFAULT_PORT),
         state: PathBuf::from("/var/lib/nvr"),
         public_host: None,
+        public_port: None,
         token: std::env::var("NVR_TOKEN").ok().filter(|t| !t.is_empty()),
         width: None,
         height: None,
@@ -352,6 +390,7 @@ fn parse_args() -> (Option<String>, Args) {
             "--listen" => a.listen = val(),
             "--state" => a.state = val().into(),
             "--public-host" => a.public_host = Some(val()),
+            "--public-port" => a.public_port = Some(val().parse().unwrap_or_else(|_| die("--public-port"))),
             "--token" => a.token = Some(val()),
             "--width" => a.width = Some(val().parse().unwrap_or_else(|_| die("--width"))),
             "--height" => a.height = Some(val().parse().unwrap_or_else(|_| die("--height"))),
@@ -378,24 +417,11 @@ fn die(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-/// The fingerprint file: `{"env": {...}, "prefs": {...}}` as written by
-/// `nvr-fingerprint`, or a plain object of environment variables.
-fn read_fingerprint(path: &Path) -> (HashMap<String, String>, serde_json::Map<String, serde_json::Value>) {
-    let v: serde_json::Value = File::open(path)
-        .map_err(|e| e.to_string())
-        .and_then(|f| serde_json::from_reader(f).map_err(|e| e.to_string()))
-        .unwrap_or_else(|e| die(&format!("fingerprint {}: {e}", path.display())));
-    let env_obj = v.get("env").unwrap_or(&v).as_object().cloned().unwrap_or_default();
-    let env = env_obj
-        .into_iter()
-        .map(|(k, v)| (k, v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
-        .collect();
-    let prefs = v.get("prefs").and_then(|p| p.as_object()).cloned().unwrap_or_default();
-    (env, prefs)
-}
-
 fn main() {
     let (command, args) = parse_args();
+    if command.is_none() {
+        logbuf::capture();
+    }
     if command.as_deref() == Some("link") {
         match std::fs::read_to_string(args.state.join("link.txt")) {
             Ok(l) => println!("{}", l.trim()),
@@ -419,16 +445,16 @@ fn main() {
     });
     let identity = tls::load_or_create(&args.state.join("tls")).unwrap_or_else(|e| die(&e.to_string()));
 
-    let (env, prefs) = match &args.fingerprint {
-        Some(p) => read_fingerprint(p),
+    let fp = match &args.fingerprint {
+        Some(p) => profile::read_file(p).unwrap_or_else(|e| die(&format!("fingerprint {}: {e}", p.display()))),
         None => {
             eprintln!("nvr-server: no --fingerprint given; the browser runs with its default (Linux) identity");
-            (HashMap::new(), serde_json::Map::new())
+            profile::Fingerprint { env: HashMap::new(), prefs: serde_json::Map::new() }
         }
     };
     // The headless screen is the fingerprint's screen: popups are kept
     // inside it, and pages compare it with the window size.
-    let fp_screen = fingerprint_screen(&env);
+    let fp_screen = profile::screen(&fp.env);
     let screen = (
         args.width.or(fp_screen.map(|s| s.0)).unwrap_or(1920),
         args.height.or(fp_screen.map(|s| s.1)).unwrap_or(1080),
@@ -446,25 +472,49 @@ fn main() {
         }
         _ => b.shared.broadcast(Arc::new(frame(KIND_EVENT, v.to_string().as_bytes())), false),
     });
-    let browser = Arc::new(Browser::new(shared.clone(), screen, on_event));
-    let cfg = browser::Config {
-        binary,
+    let default_cfg = browser::Config {
+        binary: binary.clone(),
         profile: args.profile.clone().unwrap_or_else(|| args.state.join("profile")),
         run_dir: args.state.join("run"),
         downloads,
-        env,
-        prefs,
+        env: fp.env,
+        prefs: fp.prefs,
         screen,
         start_url: args.url.clone(),
         pulse_server: pulse.map(|p| p.server),
+        profile_id: profile::DEFAULT_ID.into(),
+        profile_name: "default".into(),
     };
+    let generator = profile::Generator::new(&args.state, &binary);
+    // The profile a client launched last, unless it no longer works.
+    let cfg = match profile::load_active(&args.state) {
+        Some(p) => match profile::config_for(&default_cfg, &args.state, &generator, &p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("nvr-server: the last launched profile cannot start ({e}); using the default");
+                default_cfg.clone()
+            }
+        },
+        None => default_cfg.clone(),
+    };
+    let browser = Arc::new(Browser::new(shared.clone(), cfg, on_event));
     {
         let b = browser.clone();
-        thread::Builder::new().name("browser".into()).spawn(move || browser::supervise(b, cfg)).unwrap();
+        thread::Builder::new().name("browser".into()).spawn(move || browser::supervise(b)).unwrap();
     }
+    exit_on_signal(browser.clone());
+    let control = Arc::new(control::Control {
+        browser: browser.clone(),
+        stats: sysstats::Stats::start(browser.clone(), &args.state),
+        state: args.state.clone(),
+        default_cfg,
+        generator,
+        started: Instant::now(),
+    });
 
     let listener = TcpListener::bind(&args.listen).unwrap_or_else(|e| die(&format!("listen on {}: {e}", args.listen)));
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(nvr_proto::DEFAULT_PORT);
+    // The port clients reach (differs behind NAT or a Docker port mapping).
+    let port = args.public_port.or(listener.local_addr().ok().map(|a| a.port())).unwrap_or(nvr_proto::DEFAULT_PORT);
     let host = args.public_host.clone().or_else(guess_public_host).unwrap_or_else(|| "SERVER-IP".into());
     let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
     let link = Link { token: token.clone(), server: format!("{host}:{port}"), cert: identity.fingerprint.clone() };
@@ -473,7 +523,7 @@ fn main() {
     eprintln!("nvr-server: client link (keep it secret, it grants control of the browser):");
     eprintln!("    {}", link.to_url());
 
-    let server = Arc::new(Server { browser, uploads: files::Uploads::new(args.state.join("uploads")), token, tls: identity.config });
+    let server = Arc::new(Server { browser, control, uploads: files::Uploads::new(args.state.join("uploads")), token, tls: identity.config });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let s = server.clone();

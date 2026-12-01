@@ -1,0 +1,65 @@
+name: docker
+
+# The image is built from the release's server tarball (browser + server +
+# fingerprint generator), so it runs exactly what the release ships.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.3.0)
+        required: true
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/nvr-browser
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Server tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=${TAG#v}
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "nvr-server-$V-linux-x86_64.tar.gz" -O docker/nvr-server.tar.gz
+          ls -l docker/nvr-server.tar.gz
+          echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
+          echo "V=$V" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          load: true
+          tags: nvr-browser:test
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.V }}
+      - name: Smoke test
+        run: |
+          docker run -d --name t --shm-size 2g -e NVR_PUBLIC_HOST=127.0.0.1 -e NVR_GEOIP=0 -p 7878:7878 nvr-browser:test
+          for i in $(seq 1 90); do
+            docker logs t 2>&1 | grep -q "browser is streaming" && break
+            sleep 2
+          done
+          docker logs t 2>&1 | tail -30
+          docker logs t 2>&1 | grep -q "browser is streaming"
+          docker exec t nvr-entrypoint link | grep -q '^nvr://'
+          docker rm -f t
+      - name: Push
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for t in "$V" latest; do
+            docker tag nvr-browser:test "$IMAGE:$t"
+            docker push "$IMAGE:$t"
+          done

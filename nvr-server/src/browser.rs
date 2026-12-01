@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ const VIDEO_FLAG: u32 = 0x8000_0000;
 
 pub const MAGIC: &[u8; 8] = b"WRNVR\0\0\x03";
 
+#[derive(Clone)]
 pub struct Config {
     pub binary: PathBuf,
     pub profile: PathBuf,
@@ -38,6 +39,10 @@ pub struct Config {
     pub screen: (u32, u32),
     pub start_url: Option<String>,
     pub pulse_server: Option<String>,
+    /// The profile (fingerprint) this browser runs as: `default` for the
+    /// one given on the command line, else the id a client launched.
+    pub profile_id: String,
+    pub profile_name: String,
 }
 
 /// The current browser run, as far as clients are concerned.
@@ -46,21 +51,76 @@ pub struct Browser {
     /// Line-oriented link to the input server inside the browser.
     input: Mutex<Option<TcpStream>>,
     restart: AtomicBool,
+    /// Stopped by a client: no browser runs until the next launch.
+    paused: AtomicBool,
+    /// Process id of the running browser, 0 if none.
+    pid: AtomicU32,
+    run_started: Mutex<Option<Instant>>,
+    /// What the next run starts with.
+    cfg: Mutex<Config>,
     /// Called with every event the browser sends that is not part of the
     /// replayed state (downloads, clipboard, file picker, cursor).
     on_event: Box<dyn Fn(&Browser, serde_json::Value) + Send + Sync>,
-    pub screen: (u32, u32),
     video: Arc<crate::video::Video>,
 }
 
 impl Browser {
     pub fn new(
         shared: Arc<Shared>,
-        screen: (u32, u32),
+        cfg: Config,
         on_event: Box<dyn Fn(&Browser, serde_json::Value) + Send + Sync>,
     ) -> Self {
         let video = crate::video::Video::new(shared.clone());
-        Browser { shared, input: Mutex::new(None), restart: AtomicBool::new(false), on_event, screen, video }
+        Browser {
+            shared,
+            input: Mutex::new(None),
+            restart: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            pid: AtomicU32::new(0),
+            run_started: Mutex::new(None),
+            cfg: Mutex::new(cfg),
+            on_event,
+            video,
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg.lock().unwrap().clone()
+    }
+
+    /// Starts a new run with `cfg` (another profile or fingerprint).
+    pub fn reconfigure(&self, cfg: Config) {
+        *self.cfg.lock().unwrap() = cfg;
+        self.paused.store(false, Ordering::SeqCst);
+        self.request_restart();
+    }
+
+    /// Stops the browser until the next `reconfigure` or `resume`.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        self.request_restart();
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// The running browser's process id.
+    pub fn pid(&self) -> Option<u32> {
+        Some(self.pid.load(Ordering::SeqCst)).filter(|&p| p != 0)
+    }
+
+    /// How long the current run has been going.
+    pub fn run_time(&self) -> Option<Duration> {
+        self.run_started.lock().unwrap().map(|t| t.elapsed())
+    }
+
+    pub fn screen(&self) -> (u32, u32) {
+        self.cfg.lock().unwrap().screen
     }
 
     pub fn send_input(&self, v: &serde_json::Value) {
@@ -82,7 +142,8 @@ impl Browser {
     /// Window size a client asked for, kept between a usable minimum and the
     /// (fingerprint) screen: a real window is never larger than its screen.
     pub fn clamp_size(&self, w: u64, h: u64) -> (u64, u64) {
-        let (sw, sh) = (self.screen.0 as u64, self.screen.1 as u64);
+        let (sw, sh) = self.screen();
+        let (sw, sh) = (sw as u64, sh as u64);
         (w.clamp(400.min(sw), sw), h.clamp(300.min(sh), sh))
     }
 }
@@ -162,6 +223,7 @@ fn start(cfg: &Config, fifo: &Path, input_port: u16, input_token: &str) -> std::
     std::fs::create_dir_all(&cfg.downloads)?;
     write_user_js(cfg)?;
     let mut cmd = Command::new(&cfg.binary);
+    crate::die_with_server(&mut cmd);
     cmd.arg("--headless").arg("--no-remote").arg("-profile").arg(&cfg.profile);
     // The start page only for a new profile; afterwards the session is restored.
     if let Some(u) = &cfg.start_url {
@@ -187,10 +249,21 @@ fn start(cfg: &Config, fifo: &Path, input_port: u16, input_token: &str) -> std::
 
 /// Runs the browser forever: restarts it when it exits (with back-off when
 /// it keeps crashing) or when a restart is requested.
-pub fn supervise(browser: Arc<Browser>, cfg: Config) -> ! {
+pub fn supervise(browser: Arc<Browser>) -> ! {
     let mut generation = 0u64;
     let mut delay = Duration::from_secs(1);
     loop {
+        if browser.paused() {
+            // Viewers of the stopped run reconnect and wait for the next.
+            generation += 1;
+            browser.shared.new_generation(generation);
+            *browser.input.lock().unwrap() = None;
+            eprintln!("nvr-server: browser stopped");
+            while browser.paused() {
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+        let cfg = browser.config();
         generation += 1;
         browser.restart.store(false, Ordering::SeqCst);
         browser.shared.new_generation(generation);
@@ -209,12 +282,19 @@ pub fn supervise(browser: Arc<Browser>, cfg: Config) -> ! {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("nvr-server: cannot start the browser {}: {e}", cfg.binary.display());
-                thread::sleep(delay);
+                backoff(&browser, delay);
                 delay = (delay * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
-        eprintln!("nvr-server: browser run {generation} started (pid {})", child.id());
+        eprintln!(
+            "nvr-server: browser run {generation} started (pid {}, profile {} \"{}\")",
+            child.id(),
+            cfg.profile_id,
+            cfg.profile_name
+        );
+        browser.pid.store(child.id(), Ordering::SeqCst);
+        *browser.run_started.lock().unwrap() = Some(started);
         {
             let b = browser.clone();
             let f = fifo.clone();
@@ -235,19 +315,30 @@ pub fn supervise(browser: Arc<Browser>, cfg: Config) -> ! {
         match status {
             Some(s) => eprintln!("nvr-server: browser exited ({s})"),
             None => {
-                eprintln!("nvr-server: restarting the browser");
+                eprintln!("nvr-server: {} the browser", if browser.paused() { "stopping" } else { "restarting" });
                 stop(&mut child);
             }
         }
+        browser.pid.store(0, Ordering::SeqCst);
+        *browser.run_started.lock().unwrap() = None;
         // A reader still blocked opening the FIFO (browser died before its
         // first frame) is released by opening the write end once.
         let _ = std::fs::OpenOptions::new().write(true).custom_flags_nonblock().open(&fifo);
         if status.is_some() && started.elapsed() < Duration::from_secs(30) {
-            thread::sleep(delay);
+            backoff(&browser, delay);
             delay = (delay * 2).min(Duration::from_secs(60));
         } else {
             delay = Duration::from_secs(1);
         }
+    }
+}
+
+/// Waits before starting again after a failure; a restart request (e.g. a
+/// client launching another profile) ends the wait.
+fn backoff(browser: &Browser, delay: Duration) {
+    let end = Instant::now() + delay;
+    while Instant::now() < end && !browser.restart.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(200));
     }
 }
 

@@ -59,7 +59,7 @@ pub fn start(dir: &Path, shared: Arc<Shared>) -> Option<Audio> {
 
 fn spawn_daemon(dir: &Path, script: &Path) -> std::io::Result<Child> {
     let _ = std::fs::remove_file(dir.join("pulse.sock"));
-    Command::new("pulseaudio")
+    crate::die_with_server(&mut Command::new("pulseaudio"))
         .args(["-n", "--daemonize=no", "--exit-idle-time=-1", "--disallow-exit", "--system=false"])
         .args(["--log-target=stderr", "--log-level=error"])
         .arg("-F")
@@ -103,7 +103,7 @@ fn supervise(dir: PathBuf, script: PathBuf, server: String, shared: Arc<Shared>)
 }
 
 fn capture(server: &str, shared: &Shared) -> std::io::Result<()> {
-    let mut parec = Command::new("parec")
+    let mut parec = crate::die_with_server(&mut Command::new("parec"))
         .args(["-d", "nvr.monitor", "--format=s16le", "--latency-msec=20"])
         .arg(format!("--rate={AUDIO_RATE}"))
         .arg(format!("--channels={AUDIO_CHANNELS}"))

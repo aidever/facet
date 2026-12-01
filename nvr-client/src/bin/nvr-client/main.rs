@@ -5,7 +5,8 @@
 //! nvr-client: shows a remote Camoufox served by nvr-server.
 //!
 //! ```text
-//! nvr-client [nvr://TOKEN@HOST:PORT?cert=...] [--width W --height H]
+//! nvr-client [nvr://TOKEN@HOST:PORT?cert=...] [--width W --height H] [--title LABEL] [--set KEY=VALUE]
+//! nvr-client core [--dir DIR] [--controller ADDR] [--secret S]     local HTTP API, see `headless`
 //! ```
 //!
 //! Without a link on the command line the link comes from `nvr-client.ini`
@@ -25,6 +26,7 @@ mod config;
 mod diag;
 mod files;
 mod fontcache;
+mod headless;
 mod net;
 mod video;
 
@@ -52,6 +54,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId};
 
 const APP: &str = "NVR browser";
+/// `--title`: shown after the page title (e.g. the server's name).
+static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// macOS: Command acts as Control in the (Windows-identity) browser, so the
 /// usual shortcuts (Cmd+C, Cmd+T, ...) do what a Mac user expects.
 const MAC: bool = cfg!(target_os = "macos");
@@ -707,6 +711,14 @@ impl App {
     fn update_title(&self) {
         let Some(w) = &self.window else { return };
         let page = if self.page_title.is_empty() { APP } else { &self.page_title };
+        let labelled;
+        let page = match LABEL.get() {
+            Some(l) => {
+                labelled = format!("{page} · {l}");
+                labelled.as_str()
+            }
+            None => page,
+        };
         match &self.status {
             Some(s) => w.set_title(&format!("{page} — {s}")),
             None => w.set_title(page),
@@ -1149,11 +1161,24 @@ impl App {
     }
 }
 
+pub const USAGE: &str = "usage: nvr-client [nvr://TOKEN@HOST:PORT?cert=...] [--width W --height H]
+                  [--title LABEL] [--set KEY=VALUE ...]
+       nvr-client core [--dir DIR] [--controller 127.0.0.1:9095] [--secret SECRET]
+
+The link can also come from $NVR_LINK or nvr-client.ini. --set overrides a
+setting of nvr-client.ini (fullscreen, cleartype, clipboard, audio, hidpi).
+core runs the local HTTP API (no window) for other programs, see README.";
+
 fn main() {
     diag::init();
     nvr::set_logger(|s| log(s));
-    let mut args = std::env::args().skip(1);
-    let mut link_arg = None;
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("core") {
+        args.next();
+        return headless::run(args.collect());
+    }
+    let mut link_arg = std::env::var("NVR_LINK").ok().filter(|l| !l.is_empty());
+    let mut overrides: Vec<(String, String)> = Vec::new();
     let (mut width, mut height) = (1280u32, 800u32);
     let mut sized = false;
     while let Some(a) = args.next() {
@@ -1161,12 +1186,20 @@ fn main() {
         match a.as_str() {
             "--width" => (width, sized) = (val().parse().unwrap_or_else(|_| fail("--width".into())), true),
             "--height" => (height, sized) = (val().parse().unwrap_or_else(|_| fail("--height".into())), true),
+            "--title" => {
+                let _ = LABEL.set(val());
+            }
+            "--set" => {
+                let kv = val();
+                let (k, v) = kv.split_once('=').unwrap_or_else(|| fail(format!("--set needs KEY=VALUE: {kv}")));
+                overrides.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
             "-V" | "--version" => {
                 println!("nvr-client {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "-h" | "--help" => {
-                println!("usage: nvr-client [nvr://TOKEN@HOST:PORT?cert=...] [--width W --height H]");
+                println!("{}", USAGE);
                 return;
             }
             _ if a.starts_with("nvr://") => link_arg = Some(a),
@@ -1176,6 +1209,8 @@ fn main() {
         }
     }
     let mut cfg = config::Config::load();
+    // Command-line settings win over the file (not saved).
+    cfg.values.extend(overrides);
     let link = match link_arg {
         Some(l) => Link::parse(&l).unwrap_or_else(|| fail(format!("not a valid link: {l}"))),
         None => match cfg.link() {
