@@ -13,6 +13,7 @@
 //! clipboard = yes                          ; share the clipboard with the browser
 //! audio = yes                              ; play the browser's sound
 //! hidpi = yes                              ; render at the display's scale factor
+//! latency = yes                            ; show the latency to the server in the title
 //! ```
 
 use std::collections::HashMap;

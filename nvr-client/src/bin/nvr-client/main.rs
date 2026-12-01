@@ -30,11 +30,11 @@ mod headless;
 mod net;
 mod video;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -61,7 +61,9 @@ static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const MAC: bool = cfg!(target_os = "macos");
 /// The server pings every 15 s; this much silence means the link is dead.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(45);
-const PING_EVERY: Duration = Duration::from_secs(15);
+/// Input pings carry an id the server answers on the view stream (servers
+/// before 1.3.1 do not), measuring the latency shown in the title.
+const PING_EVERY: Duration = Duration::from_secs(2);
 
 enum UserEvent {
     Frame,
@@ -76,6 +78,9 @@ enum UserEvent {
     Pick(serde_json::Value),
     Fullscreen(bool),
     Downloaded(PathBuf),
+    /// Measured round trip (input -> server -> view stream), or None when
+    /// unknown (disconnected).
+    Latency(Option<Duration>),
     /// A temporary title status (download finished) expired.
     ClearStatus(String),
 }
@@ -139,6 +144,55 @@ fn connection(link: Link, outbox: Arc<Outbox>, proxy: EventLoopProxy<UserEvent>,
     }
 }
 
+/// Latency probes in flight: ids unique to this process (pongs go to every
+/// viewer of the server), sent times.
+struct Pings {
+    base: u64,
+    sent: Mutex<VecDeque<(u64, Instant)>>,
+    next: AtomicU64,
+    /// The server answers probes (1.3.1 and later).
+    answers: AtomicBool,
+}
+
+impl Default for Pings {
+    fn default() -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        // Below 2^53, so the ids survive JSON tools that use doubles.
+        let base = (((nanos as u64) ^ ((std::process::id() as u64) << 7)) & 0xF_FFFF) << 32;
+        Pings { base, sent: Mutex::new(VecDeque::new()), next: AtomicU64::new(0), answers: AtomicBool::new(false) }
+    }
+}
+
+impl Pings {
+    fn start(&self) -> u64 {
+        let id = self.base | (self.next.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF);
+        let mut q = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back((id, Instant::now()));
+        id
+    }
+
+    fn answered(&self, id: u64) -> Option<Duration> {
+        let mut q = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let i = q.iter().position(|&(x, _)| x == id)?;
+        let at = q[i].1;
+        q.drain(..=i);
+        self.answers.store(true, Ordering::Relaxed);
+        Some(at.elapsed())
+    }
+
+    /// How long the oldest unanswered probe has waited, if the server
+    /// answers probes.
+    fn overdue(&self) -> Option<Duration> {
+        if !self.answers.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.sent.lock().unwrap_or_else(|e| e.into_inner()).front().map(|&(_, at)| at.elapsed())
+    }
+}
+
 fn session(
     link: &Link,
     outbox: &Arc<Outbox>,
@@ -191,6 +245,7 @@ fn session(
     // Pings keep NAT mappings and show the server this client is alive; a
     // broken input link also ends the view, so both reconnect.
     let alive = Arc::new(AtomicBool::new(true));
+    let pings = Arc::new(Pings::default());
     {
         let (alive1, outbox1) = (alive.clone(), outbox.clone());
         let sock = view_sock.try_clone().ok();
@@ -206,16 +261,21 @@ fn session(
                 }
             }
         });
-        let (alive2, outbox2) = (alive.clone(), outbox.clone());
+        let (alive2, outbox2, pings2, proxy2) = (alive.clone(), outbox.clone(), pings.clone(), proxy.clone());
         thread::spawn(move || {
-            let (alive, outbox) = (alive2, outbox2);
-            let mut next = Instant::now() + PING_EVERY;
+            let (alive, outbox, pings) = (alive2, outbox2, pings2);
+            let mut next = Instant::now();
             while alive.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(500));
                 if Instant::now() >= next {
                     next = Instant::now() + PING_EVERY;
-                    outbox.send(&json!({"t": "ping"}));
+                    // A stalled link shows as a growing latency.
+                    if let Some(d) = pings.overdue().filter(|d| *d > PING_EVERY) {
+                        let _ = proxy2.send_event(UserEvent::Latency(Some(d)));
+                    }
+                    let id = pings.start();
+                    outbox.send(&json!({"t": "ping", "id": id}));
                 }
+                thread::sleep(Duration::from_millis(100));
             }
         });
     }
@@ -223,7 +283,7 @@ fn session(
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
     {
-        let (tx, proxy, fatal, outbox) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone());
+        let (tx, proxy, fatal, outbox, pings) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
         thread::Builder::new()
             .name("net".into())
             .spawn(move || {
@@ -287,6 +347,12 @@ fn session(
                                     }
                                     "fullscreen" => {
                                         let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
+                                        continue;
+                                    }
+                                    "pong" => {
+                                        if let Some(rtt) = v["id"].as_u64().and_then(|id| pings.answered(id)) {
+                                            let _ = proxy.send_event(UserEvent::Latency(Some(rtt)));
+                                        }
                                         continue;
                                     }
                                     "error" => {
@@ -669,6 +735,45 @@ struct App {
     page_fullscreen: bool,
     page_title: String,
     status: Option<String>,
+    /// Show the latency in the title (`latency = no` turns it off).
+    show_latency: bool,
+    latency: Option<Duration>,
+    latency_log: LatencyLog,
+}
+
+fn fmt_latency(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms >= 1000 {
+        format!("{:.1} s", d.as_secs_f64())
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// Logs a summary of the measured latencies once a minute.
+#[derive(Default)]
+struct LatencyLog {
+    ms: Vec<u32>,
+    since: Option<Instant>,
+}
+
+impl LatencyLog {
+    fn add(&mut self, d: Duration) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.ms.push(d.as_millis().min(u32::MAX as u128) as u32);
+        if since.elapsed() >= Duration::from_secs(60) {
+            self.ms.sort_unstable();
+            let n = self.ms.len();
+            log(&format!(
+                "latency over {n} probes: min {} ms, median {} ms, max {} ms",
+                self.ms[0],
+                self.ms[n / 2],
+                self.ms[n - 1]
+            ));
+            self.ms.clear();
+            self.since = Some(Instant::now());
+        }
+    }
 }
 
 /// How long the window size must settle before the browser follows it.
@@ -716,6 +821,14 @@ impl App {
             Some(l) => {
                 labelled = format!("{page} · {l}");
                 labelled.as_str()
+            }
+            None => page,
+        };
+        let ms;
+        let page = match self.latency.filter(|_| self.show_latency) {
+            Some(d) => {
+                ms = format!("{page} · {}", fmt_latency(d));
+                ms.as_str()
             }
             None => page,
         };
@@ -824,7 +937,20 @@ impl ApplicationHandler<UserEvent> for App {
                 self.status = on.then(|| "loading…".to_owned());
                 self.update_title();
             }
+            UserEvent::Latency(d) => {
+                // Round to what is shown, so the title changes only when
+                // the text does.
+                let shown = |d: Option<Duration>| d.map(fmt_latency);
+                if shown(d) != shown(self.latency) {
+                    self.latency = d;
+                    self.update_title();
+                }
+                if let Some(d) = d {
+                    self.latency_log.add(d);
+                }
+            }
             UserEvent::Disconnected(why) => {
+                self.latency = None;
                 self.status = Some(format!("reconnecting… ({why})"));
                 self.update_title();
                 self.input.held.clear();
@@ -1230,9 +1356,10 @@ fn main() {
     let share_clipboard = cfg.flag("clipboard", true);
     let hidpi = cfg.flag("hidpi", true);
     let audio = cfg.flag("audio", true);
+    let show_latency = cfg.flag("latency", true);
     nvr::set_subpixel_text(cleartype);
     log(&format!(
-        "settings: fullscreen {start_fullscreen}, cleartype {cleartype}, clipboard {share_clipboard}, hidpi {hidpi}, audio {audio}"
+        "settings: fullscreen {start_fullscreen}, cleartype {cleartype}, clipboard {share_clipboard}, hidpi {hidpi}, audio {audio}, latency {show_latency}"
     ));
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap_or_else(|e| fail(format!("event loop: {e}")));
@@ -1272,6 +1399,9 @@ fn main() {
         page_fullscreen: false,
         page_title: String::new(),
         status: None,
+        show_latency,
+        latency: None,
+        latency_log: LatencyLog::default(),
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.

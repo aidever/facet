@@ -306,7 +306,8 @@ async function renderServerDetail() {
   const charts = h("div", { class: "charts" },
     chartBox("CPU", "cpu-chart", [["整机", "--c1"], ["浏览器", "--c2"]]),
     chartBox("内存", "mem-chart", [["整机", "--c1"], ["浏览器", "--c2"]]),
-    chartBox("网络", "net-chart", [["下行", "--c1"], ["上行", "--c2"]]));
+    chartBox("网络", "net-chart", [["下行", "--c1"], ["上行", "--c2"]]),
+    chartBox("延迟", "rtt-chart", [["往返", "--c1"]]));
   const host = h("div", { class: "panel" }, h("h3", null, "主机"), kv(
     "主机名", info.hostname, "系统", `${info.os} (${info.kernel})`, "CPU", `${info.cpu_model} × ${info.cores}`,
     "服务端", `v${info.version}（运行 ${duration(info.server_uptime)}）`, "指纹生成", info.generator ? "可用" : "不可用（服务器未安装生成器）"));
@@ -368,11 +369,18 @@ function drawCharts() {
     { color: "--c1", fill: true, value: x => x.net_rx },
     { color: "--c2", value: x => x.net_tx },
   ] });
+  Charts.draw($("#rtt-chart"), s, { window: W, max: null, fmt: v => fmtMs(v), series: [
+    { color: "--c1", fill: true, value: x => x.rtt_ms },
+  ] });
 }
 window.addEventListener("resize", () => state.page === "servers" && drawCharts());
 
 function tile(k, v, s, frac) {
   return h("div", { class: "tile" }, h("div", { class: "k" }, k), h("div", { class: "v", title: v }, v), s != null ? h("div", { class: "s", title: s }, s) : null, frac != null ? meter(frac) : null);
+}
+
+function fmtMs(ms) {
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms) + " ms";
 }
 
 function renderTiles(box, st, info) {
@@ -383,6 +391,7 @@ function renderTiles(box, st, info) {
     tile("内存", bytes(st.mem_used), `共 ${bytes(st.mem_total)} · 浏览器 ${bytes(st.browser_rss)}`, st.mem_used / st.mem_total),
     tile("磁盘", bytes(st.disk_used), `共 ${bytes(st.disk_total)}`, st.disk_used / st.disk_total),
     tile("网络", "↓ " + rate(st.net_rx), "↑ " + rate(st.net_tx)),
+    tile("延迟", st.rtt_ms != null ? fmtMs(st.rtt_ms) : "—", "本机到服务器的往返时间", st.rtt_ms != null ? Math.min(st.rtt_ms / 300, 1) : null),
     tile("浏览器", stateName, `${profName(b.profile)} · 已运行 ${duration(b.uptime)}`),
     tile("连接的窗口", String(b.viewers ?? "—"), `第 ${b.generation ?? "—"} 次启动 · 回放 ${bytes(b.log_bytes)}`),
   );
@@ -695,7 +704,7 @@ function newProfile() {
     h("div", { class: "grid2" }, field("分组", group), field("标签", tags)),
     field("启动页", url),
     groupList(),
-    h("div", { class: "muted small" }, "指纹由服务器上的 Camoufox 指纹库生成（真实设备的数据分布），保存在本机。"),
+    h("div", { class: "muted small" }, "指纹由服务器上的指纹库生成（真实设备的数据分布），保存在本机。"),
   ], [
     { label: "取消" },
     { label: "生成", class: "primary", run: async () => {

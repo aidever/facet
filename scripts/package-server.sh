@@ -33,6 +33,8 @@ fi
 [ -x "$stage/browser/camoufox-bin" ] || { echo "no camoufox-bin in $browser" >&2; exit 1; }
 [ -d "$stage/browser/fontconfig" ] || { echo "the browser package has no fontconfig/ (package it with Camoufox's package.py)" >&2; exit 1; }
 gecko/install-cfg.sh "$stage/browser" gecko/nvr-input.cfg.js
+# The name the browser's own pages and dialogs show.
+python3 scripts/rebrand.py "$stage/browser" --name "${NVR_BRAND:-NVR Browser}"
 
 mkdir -p "$stage/camoufox-python"
 (cd "$pylib" && tar cf - --exclude=tests --exclude=__pycache__ --exclude='*.egg-info' --exclude=.pytest_cache .) | tar xf - -C "$stage/camoufox-python"

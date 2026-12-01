@@ -15,7 +15,8 @@
 //! | `PATCH /servers/ID` | `{"name"?, "link"?, "notes"?}` | the server |
 //! | `DELETE /servers/ID` | | |
 //! | `GET /servers/ID/info` | | server and browser info |
-//! | `GET /servers/ID/stats` | | CPU, memory, disk, network, browser |
+//! | `GET /servers/ID/stats` | | CPU, memory, disk, network, browser, `rtt_ms` (round trip of this request) |
+//! | `GET /servers/ID/ping` | | `{"rtt_ms"}` |
 //! | `GET /servers/ID/history` | `?since=UNIX_MS` | 1 s samples, last 10 min |
 //! | `GET /servers/ID/logs` | `?n=200` | log lines |
 //! | `POST /servers/ID/restart`, `/stop`, `/start` | | |
@@ -278,6 +279,7 @@ fn route(m: &Manager, method: &Method, seg: &[&str], body: &Value, q: &dyn Fn(&s
         (Delete, ["servers", id]) => m.remove_server(id).map(|_| json!({})),
         (Get, ["servers", id, "info"]) => to(m.control(id)?.info()?),
         (Get, ["servers", id, "stats"]) => to(m.control(id)?.stats()?),
+        (Get, ["servers", id, "ping"]) => Ok(json!({"rtt_ms": m.control(id)?.ping()?.as_secs_f64() * 1000.0})),
         (Get, ["servers", id, "history"]) => {
             to(m.control(id)?.history(q("since").and_then(|v| v.parse().ok()).unwrap_or(0))?)
         }

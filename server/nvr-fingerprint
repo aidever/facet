@@ -73,7 +73,7 @@ def main():
     try:
         from camoufox.utils import launch_options
     except ImportError as e:
-        sys.exit(f"nvr-fingerprint: the camoufox Python package is missing ({e}); run install.sh again")
+        sys.exit(f"nvr-fingerprint: the fingerprint generator (Python package) is missing ({e}); run install.sh again")
 
     kwargs = dict(os=a.os, executable_path=a.browser, headless=True, i_know_what_im_doing=True)
     prefs = {}

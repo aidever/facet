@@ -51,6 +51,7 @@ pub fn spawn(binary: &std::path::Path, link: &Link, opts: &ViewerOptions, title:
         .args(["--set", &format!("audio={}", yn(opts.audio))])
         .args(["--set", &format!("clipboard={}", yn(opts.clipboard))])
         .args(["--set", &format!("fullscreen={}", yn(opts.fullscreen))])
+        .args(["--set", &format!("latency={}", yn(opts.latency))])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

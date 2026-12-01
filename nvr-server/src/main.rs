@@ -7,7 +7,7 @@
 //! over TLS, together with the browser's sound, downloads and clipboard.
 //!
 //! ```text
-//! nvr-server --browser <camoufox-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
+//! nvr-server --browser <browser-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
 //!            [--state /var/lib/nvr] [--public-host HOST] [--token T | $NVR_TOKEN]
 //!            [--width W --height H] [--max-log-mb N] [--no-audio] [URL]
 //! nvr-server link [--state DIR]        print the client link of an installed server
@@ -322,7 +322,16 @@ impl Server {
             let Ok(line) = line else { break };
             let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
             match v["t"].as_str() {
-                None | Some("ping") => {}
+                None => {}
+                Some("ping") => {
+                    // Latency probe: answered on the view stream, behind
+                    // whatever the viewers still have to receive, so the
+                    // client measures input -> picture, not just the network.
+                    if let Some(id) = v["id"].as_u64() {
+                        let pong = serde_json::json!({"t": "pong", "id": id}).to_string();
+                        self.browser.shared.broadcast(Arc::new(frame(KIND_EVENT, pong.as_bytes())), false);
+                    }
+                }
                 Some("keyframe") => self.browser.shared.want_keyframe.store(true, Ordering::Relaxed),
                 Some("resize") => {
                     let (w, h) = self.browser.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
@@ -356,7 +365,7 @@ struct Args {
     url: Option<String>,
 }
 
-const USAGE: &str = "usage: nvr-server --browser <camoufox-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
+const USAGE: &str = "usage: nvr-server --browser <browser-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
                   [--state /var/lib/nvr] [--public-host HOST] [--public-port P] [--token T]
                   [--width W --height H] [--max-log-mb 512] [--no-audio] [--profile DIR] [URL]
        nvr-server link [--state DIR]";

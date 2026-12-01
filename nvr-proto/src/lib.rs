@@ -14,7 +14,10 @@
 //!   late gets the same picture; audio, files and one-off events are sent
 //!   only to the clients connected at the time.
 //! - **input**: the client sends one JSON object per line (mouse, keys, text,
-//!   resize, clipboard, uploads, pings). The server never writes to it.
+//!   resize, clipboard, uploads, pings). The server never writes to it; a
+//!   ping with an `"id"` is answered on the view stream with the event
+//!   `{"t":"pong","id":...}` (to every viewer, after what they have queued),
+//!   which clients use to show the latency.
 //! - **control**: monitoring and management, see [`control`].
 
 /// Bumped on any incompatible change of the hello, frames or events.

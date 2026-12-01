@@ -94,11 +94,13 @@ pub struct ViewerOptions {
     pub audio: bool,
     pub clipboard: bool,
     pub fullscreen: bool,
+    /// Show the latency (input -> server -> picture) in the window title.
+    pub latency: bool,
 }
 
 impl Default for ViewerOptions {
     fn default() -> Self {
-        ViewerOptions { hidpi: true, cleartype: cfg!(windows), audio: true, clipboard: true, fullscreen: false }
+        ViewerOptions { hidpi: true, cleartype: cfg!(windows), audio: true, clipboard: true, fullscreen: false, latency: true }
     }
 }
 

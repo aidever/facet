@@ -33,6 +33,8 @@ use crate::fingerprint::Fingerprint;
 use crate::{Error, Result};
 
 const PING_EVERY: Duration = Duration::from_secs(30);
+/// Added to `stats` and `ping` replies: their round trip in ms.
+const RTT_FIELD: &str = "rtt_ms";
 /// Default time a request may take (fingerprint generation: longer).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -112,6 +114,8 @@ pub struct Stats {
     pub uptime: u64,
     pub server_uptime: u64,
     pub browser: Option<BrowserState>,
+    /// Round trip of this request, ms (measured by the SDK, `stats` only).
+    pub rtt_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -231,8 +235,18 @@ impl Control {
         if let Value::Object(m) = &mut v {
             m.remove("id");
             m.remove("ok");
+            if t != "stats" && t != "ping" {
+                m.remove(RTT_FIELD);
+            }
         }
         Ok(v)
+    }
+
+    /// Round trip to the server over this connection (network and TLS,
+    /// excluding the browser).
+    pub fn ping(&self) -> Result<Duration> {
+        let v = self.request("ping", json!({}), TIMEOUT)?;
+        Ok(Duration::from_secs_f64(v[RTT_FIELD].as_f64().unwrap_or(0.0) / 1000.0))
     }
 
     pub fn info(&self) -> Result<ServerInfo> {
@@ -318,7 +332,8 @@ impl Drop for Control {
 /// Owns the TLS stream (rustls streams cannot be read and written from two
 /// threads): short read timeouts, writes in between.
 fn io_loop(mut tls: conn::Tls, rx: Receiver<(String, u64, Reply)>, alive: Arc<AtomicBool>) {
-    let mut pending: HashMap<u64, Reply> = HashMap::new();
+    // Replies waiting, with when their request went out.
+    let mut pending: HashMap<u64, (Reply, Instant)> = HashMap::new();
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 << 10];
     let mut last_write = Instant::now();
@@ -331,7 +346,7 @@ fn io_loop(mut tls: conn::Tls, rx: Receiver<(String, u64, Reply)>, alive: Arc<At
             loop {
                 match rx.try_recv() {
                     Ok((line, id, reply)) => {
-                        pending.insert(id, reply);
+                        pending.insert(id, (reply, Instant::now()));
                         tls.write_all(line.as_bytes())?;
                         tls.write_all(b"\n")?;
                         wrote = true;
@@ -356,7 +371,9 @@ fn io_loop(mut tls: conn::Tls, rx: Receiver<(String, u64, Reply)>, alive: Arc<At
                     while let Some(i) = buf.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = buf.drain(..=i).collect();
                         let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-                        if let Some(reply) = v["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                        if let Some((reply, sent)) = v["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                            let mut v = v;
+                            v[RTT_FIELD] = (sent.elapsed().as_secs_f64() * 1000.0).into();
                             let _ = reply.send(Ok(v));
                         }
                     }
@@ -371,7 +388,7 @@ fn io_loop(mut tls: conn::Tls, rx: Receiver<(String, u64, Reply)>, alive: Arc<At
         Err(e) if e.to_string().contains(conn::CERT_MISMATCH) => Some(e),
         _ => None,
     };
-    for (_, reply) in pending {
+    for (_, (reply, _)) in pending {
         let _ = reply.send(Err(match &err {
             Some(e) => Error::Io(std::io::Error::other(e.to_string())),
             None => Error::Disconnected,
