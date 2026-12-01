@@ -193,6 +193,26 @@ pub struct Decoder {
     fonts_ok: usize,
     fonts_failed: usize,
     logged_flags: bool,
+    /// Video plane images (by `image_key_u64`) backed by a texture
+    /// (`VideoTextures`), with the size and format of that texture. Records
+    /// only carry placeholders for them, which are replaced by the texture.
+    video: HashMap<u64, (DeviceIntSize, ImageFormat)>,
+    /// Of those, the ones WebRender currently has as external images.
+    external: std::collections::HashSet<u64>,
+}
+
+fn video_external(key: u64) -> ImageData {
+    ImageData::External(ExternalImageData {
+        id: ExternalImageId(key),
+        channel_index: 0,
+        image_type: ExternalImageType::TextureHandle(ImageBufferKind::TextureRect),
+        normalized_uvs: false,
+    })
+}
+
+/// An image key as one number (`namespace << 32 | key`), as in video frames.
+pub fn image_key_u64(k: ImageKey) -> u64 {
+    (k.0 .0 as u64) << 32 | k.1 as u64
 }
 
 /// Font instance flags as the local glyph rasterizer should see them. The
@@ -238,6 +258,20 @@ fn font_loads(_bytes: &Arc<Vec<u8>>, _index: u32) -> bool {
 }
 
 impl Decoder {
+    /// `data` for image `key`, or its video texture in place of the
+    /// placeholder the record carries.
+    fn video_or(&mut self, key: ImageKey, d: &mut ImageDescriptor, data: ImageData) -> ImageData {
+        let k = image_key_u64(key);
+        if self.video.get(&k) == Some(&(d.size, d.format)) {
+            d.stride = None;
+            d.offset = 0;
+            self.external.insert(k);
+            return video_external(k);
+        }
+        self.external.remove(&k);
+        image_data(d, data)
+    }
+
     pub fn transaction(&mut self, rec: Record) -> Transaction {
         for (id, bytes) in rec.font_blobs {
             self.fonts.insert(id, Arc::new(bytes));
@@ -312,12 +346,17 @@ impl Decoder {
                     // The browser could not read these (video, canvas, ...):
                     // a flat stand-in keeps key lifetimes consistent.
                     ResourceUpdate::AddImage(mut a) => {
-                        a.data = image_data(&mut a.descriptor, a.data);
+                        a.data = self.video_or(a.key, &mut a.descriptor, a.data);
                         ResourceUpdate::AddImage(a)
                     }
                     ResourceUpdate::UpdateImage(mut a) => {
-                        a.data = image_data(&mut a.descriptor, a.data);
+                        a.data = self.video_or(a.key, &mut a.descriptor, a.data);
                         ResourceUpdate::UpdateImage(a)
+                    }
+                    ResourceUpdate::DeleteImage(k) => {
+                        self.video.remove(&image_key_u64(k));
+                        self.external.remove(&image_key_u64(k));
+                        ResourceUpdate::DeleteImage(k)
                     }
                     u => u,
                 })
@@ -355,6 +394,10 @@ impl Decoder {
         }
         txn
     }
+}
+
+fn plane_len(d: &ImageDescriptor) -> usize {
+    d.size.width.max(0) as usize * d.size.height.max(0) as usize * d.format.bytes_per_pixel() as usize
 }
 
 /// Image data WebRender can upload for `d`. External images the browser could
@@ -404,6 +447,8 @@ fn image_data(d: &mut ImageDescriptor, data: ImageData) -> ImageData {
 /// Messages to the thread that owns the renderers.
 pub enum EngineMsg {
     Record(Record),
+    /// Decoded video planes: (image key as `image_key_u64`, tight pixels).
+    Video(Vec<(u64, Arc<Vec<u8>>)>),
     Event(String),
     /// A browser document (server-side id) has a frame ready to render.
     FrameReady(DocumentId),
@@ -433,6 +478,33 @@ pub struct Frame {
     pub pixels: Vec<u32>,
 }
 
+/// Video planes as SWGL rectangle textures, by `image_key_u64`. Handing them
+/// to WebRender as external images lets SWGL use its fast YUV paths (as for
+/// video in Firefox); as ordinary images they take a generic per-pixel path
+/// that costs ~40 ms for a 720p frame.
+#[derive(Default, Clone)]
+struct VideoTextures(Arc<Mutex<HashMap<u64, VideoTexture>>>);
+
+#[derive(Clone, Copy)]
+struct VideoTexture {
+    id: u32,
+    size: DeviceIntSize,
+    format: ImageFormat,
+}
+
+impl ExternalImageHandler for VideoTextures {
+    fn lock(&mut self, key: ExternalImageId, _channel: u8, _composited: bool) -> ExternalImage<'_> {
+        match self.0.lock().unwrap().get(&key.0) {
+            Some(t) => ExternalImage {
+                uv: TexelRect::new(0.0, 0.0, t.size.width as f32, t.size.height as f32),
+                source: ExternalImageSource::NativeTexture(ExternalTextureHandle(t.id as u64)),
+            },
+            None => ExternalImage { uv: TexelRect::new(0.0, 0.0, 0.0, 0.0), source: ExternalImageSource::Invalid },
+        }
+    }
+    fn unlock(&mut self, _key: ExternalImageId, _channel: u8) {}
+}
+
 /// One browser document mirrored by a WebRender instance on SWGL.
 struct DocRenderer {
     ctx: swgl::Context,
@@ -442,6 +514,9 @@ struct DocRenderer {
     doc: DocumentId,
     fb: Vec<u32>,
     fb_size: DeviceIntSize,
+    video: VideoTextures,
+    /// Video textures whose images were deleted; freed after the next render.
+    video_unused: Vec<u64>,
 }
 
 impl DocRenderer {
@@ -449,6 +524,7 @@ impl DocRenderer {
         let ctx = swgl::Context::create();
         ctx.make_current();
         let gl: Rc<dyn gleam::gl::Gl> = Rc::new(ctx);
+        let video = VideoTextures::default();
         let opts = webrender::WebRenderOptions {
             blob_image_handler: Some(Box::new(BlobReplay(tiles))),
             clear_caches_with_quads: false,
@@ -456,6 +532,14 @@ impl DocRenderer {
             surface_origin_is_top_left: true,
             clear_color: ColorF::WHITE,
             enable_subpixel_aa: subpixel_text(),
+            // Only the changed part of the window is composited again: the
+            // framebuffer keeps the previous frame. Compositing the whole
+            // window costs ~25 ms at 1500x950, too much next to video.
+            compositor_config: webrender::CompositorConfig::Draw {
+                max_partial_present_rects: 1,
+                draw_previous_partial_present_regions: false,
+                partial_present: None,
+            },
             ..Default::default()
         };
         let (renderer, sender) = webrender::create_webrender_instance(
@@ -467,7 +551,71 @@ impl DocRenderer {
         .expect("create WebRender instance");
         let api = sender.create_api();
         let doc = api.add_document(size);
-        DocRenderer { ctx, gl, renderer: Some(renderer), api, doc, fb: Vec::new(), fb_size: DeviceIntSize::zero() }
+        let mut renderer = renderer;
+        renderer.set_external_image_handler(Box::new(video.clone()));
+        DocRenderer {
+            ctx,
+            gl,
+            renderer: Some(renderer),
+            api,
+            doc,
+            fb: Vec::new(),
+            fb_size: DeviceIntSize::zero(),
+            video,
+            video_unused: Vec::new(),
+        }
+    }
+
+    /// Uploads a video plane into its texture (made or remade as needed).
+    fn upload_video(&mut self, key: u64, size: DeviceIntSize, format: ImageFormat, px: &[u8]) -> bool {
+        use gleam::gl;
+        let (internal, fmt, ty) = match format {
+            ImageFormat::R8 => (gl::R8, gl::RED, gl::UNSIGNED_BYTE),
+            ImageFormat::R16 => (gl::R16, gl::RED, gl::UNSIGNED_SHORT),
+            ImageFormat::RG8 => (gl::RG8, gl::RG, gl::UNSIGNED_BYTE),
+            ImageFormat::RG16 => (gl::RG16, gl::RG, gl::UNSIGNED_SHORT),
+            _ => return false,
+        };
+        self.ctx.make_current();
+        let mut map = self.video.0.lock().unwrap();
+        let id = match map.get(&key) {
+            Some(t) if t.size == size && t.format == format => t.id,
+            old => {
+                if let Some(t) = old {
+                    self.gl.delete_textures(&[t.id]);
+                }
+                let id = self.gl.gen_textures(1)[0];
+                self.gl.bind_texture(gl::TEXTURE_RECTANGLE, id);
+                self.gl.tex_parameter_i(gl::TEXTURE_RECTANGLE, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+                self.gl.tex_parameter_i(gl::TEXTURE_RECTANGLE, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                self.gl.tex_image_2d(gl::TEXTURE_RECTANGLE, 0, internal as i32, size.width, size.height, 0, fmt, ty, None);
+                map.insert(key, VideoTexture { id, size, format });
+                id
+            }
+        };
+        drop(map);
+        self.gl.bind_texture(gl::TEXTURE_RECTANGLE, id);
+        self.gl.tex_sub_image_2d(gl::TEXTURE_RECTANGLE, 0, 0, 0, size.width, size.height, fmt, ty, px);
+        self.gl.bind_texture(gl::TEXTURE_RECTANGLE, 0);
+        true
+    }
+
+    fn free_unused_video(&mut self) {
+        if self.video_unused.is_empty() {
+            return;
+        }
+        let mut map = self.video.0.lock().unwrap();
+        let ids: Vec<u32> = self
+            .video_unused
+            .drain(..)
+            .filter_map(|k| map.remove(&k))
+            .map(|t| t.id)
+            .collect();
+        drop(map);
+        if !ids.is_empty() {
+            self.ctx.make_current();
+            self.gl.delete_textures(&ids);
+        }
     }
 
     fn update(&mut self) {
@@ -482,12 +630,37 @@ impl DocRenderer {
             self.fb_size = size;
             self.ctx.init_default_framebuffer(0, 0, size.width, size.height, size.width * 4, self.fb.as_mut_ptr() as *mut _);
         }
+        let t0 = std::time::Instant::now();
         let renderer = self.renderer.as_mut().unwrap();
         renderer.update();
-        if let Err(e) = renderer.render(size, 0) {
+        let t1 = std::time::Instant::now();
+        let results = renderer.render(size, 0);
+        if let Err(e) = &results {
             eprintln!("render error: {e:?}");
         }
         self.gl.finish();
+        self.free_unused_video();
+        if std::env::var_os("NVR_PROFILE").is_some() {
+            if let Ok(r) = &results {
+                eprintln!(
+                    "nvr: update {:.1} ms render {:.1} ms, {} draw calls, {} color targets, upload {:.2} MB, dirty {:?}",
+                    (t1 - t0).as_secs_f64() * 1e3,
+                    t1.elapsed().as_secs_f64() * 1e3,
+                    r.stats.total_draw_calls,
+                    r.stats.color_target_count,
+                    r.stats.texture_upload_mb,
+                    r.dirty_rects
+                );
+            }
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static US: AtomicU64 = AtomicU64::new(0);
+            let us = US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed) + t0.elapsed().as_micros() as u64;
+            if N.fetch_add(1, Relaxed) % 60 == 59 {
+                eprintln!("nvr: render avg {} ms ({}x{})", us / 60 / 1000, size.width, size.height);
+                US.store(0, Relaxed);
+            }
+        }
         // SWGL writes BGRA8, i.e. 0xAARRGGBB little-endian words.
         Frame {
             width: size.width as u32,
@@ -520,6 +693,10 @@ pub struct Session {
     activity: HashMap<DocumentId, u64>,
     tx: Sender<EngineMsg>,
     pub records: u64,
+    /// Image keys (`image_key_u64`): owning document and latest descriptor.
+    images: HashMap<u64, (DocumentId, ImageDescriptor)>,
+    /// Latest record sequence number per document.
+    seqs: HashMap<DocumentId, u64>,
 }
 
 impl Session {
@@ -532,6 +709,8 @@ impl Session {
             activity: HashMap::new(),
             tx,
             records: 0,
+            images: HashMap::new(),
+            seqs: HashMap::new(),
         }
     }
 
@@ -539,6 +718,25 @@ impl Session {
         self.records += 1;
         let server_doc = rec.document_id;
         self.activity.insert(server_doc, self.records);
+        self.seqs.insert(server_doc, rec.seq);
+        for u in &rec.resource_updates {
+            match u {
+                ResourceUpdate::AddImage(a) => {
+                    self.images.insert(image_key_u64(a.key), (server_doc, a.descriptor));
+                }
+                ResourceUpdate::UpdateImage(a) => {
+                    self.images.insert(image_key_u64(a.key), (server_doc, a.descriptor));
+                }
+                ResourceUpdate::DeleteImage(k) => {
+                    if let Some((doc, _)) = self.images.remove(&image_key_u64(*k)) {
+                        if let Some(d) = self.docs.get_mut(&doc) {
+                            d.video_unused.push(image_key_u64(*k));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         for op in &rec.scene_ops {
             if let SceneOp::SetDocumentView { device_rect } = op {
                 self.views.insert(server_doc, *device_rect);
@@ -554,6 +752,41 @@ impl Session {
         let d = self.docs.get_mut(&server_doc).unwrap();
         let doc = d.doc;
         d.api.send_transaction(doc, txn);
+    }
+
+    /// Shows decoded video planes: updates their images in the documents
+    /// that own them and renders those documents again. Planes whose image
+    /// is gone or has another size are skipped.
+    pub fn video(&mut self, planes: Vec<(u64, Arc<Vec<u8>>)>) {
+        let mut txns: HashMap<DocumentId, Transaction> = HashMap::new();
+        for (key, px) in planes {
+            let Some(&(doc, mut descriptor)) = self.images.get(&key) else { continue };
+            let Some(d) = self.docs.get_mut(&doc) else { continue };
+            if px.len() != plane_len(&descriptor) || !d.upload_video(key, descriptor.size, descriptor.format, &px) {
+                if std::env::var_os("NVR_DEBUG").is_some() {
+                    eprintln!("nvr: video plane {key:x}: {} bytes for {:?}", px.len(), descriptor);
+                }
+                continue;
+            }
+            descriptor.stride = None;
+            descriptor.offset = 0;
+            self.decoder.video.insert(key, (descriptor.size, descriptor.format));
+            let image_key = ImageKey(IdNamespace((key >> 32) as u32), key as u32);
+            let txn = txns.entry(doc).or_insert_with(Transaction::new);
+            if self.decoder.external.insert(key) {
+                // WebRender has it as an ordinary image: make it external.
+                txn.delete_image(image_key);
+                txn.add_image(image_key, descriptor, video_external(key), None);
+            } else {
+                txn.update_image(image_key, descriptor, video_external(key), &DirtyRect::All);
+            }
+        }
+        for (doc, mut txn) in txns {
+            let Some(d) = self.docs.get_mut(&doc) else { continue };
+            txn.generate_frame(self.seqs.get(&doc).copied().unwrap_or(0), true, false, RenderReasons::TESTING);
+            let wr_doc = d.doc;
+            d.api.send_transaction(wr_doc, txn);
+        }
     }
 
     /// The browser window: the document with the largest view.

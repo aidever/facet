@@ -22,7 +22,11 @@ use crate::hub::Shared;
 
 /// Recorder stream header (`webrender::nvr::MAGIC`); bumped by the gecko
 /// patch whenever the record format changes.
-pub const MAGIC: &[u8; 8] = b"WRNVR\0\0\x02";
+/// Set in a record's length word: a video plane follows instead of a record
+/// (`webrender::nvr::VIDEO_FLAG`).
+const VIDEO_FLAG: u32 = 0x8000_0000;
+
+pub const MAGIC: &[u8; 8] = b"WRNVR\0\0\x03";
 
 pub struct Config {
     pub binary: PathBuf,
@@ -46,6 +50,7 @@ pub struct Browser {
     /// replayed state (downloads, clipboard, file picker, cursor).
     on_event: Box<dyn Fn(&Browser, serde_json::Value) + Send + Sync>,
     pub screen: (u32, u32),
+    video: Arc<crate::video::Video>,
 }
 
 impl Browser {
@@ -54,7 +59,8 @@ impl Browser {
         screen: (u32, u32),
         on_event: Box<dyn Fn(&Browser, serde_json::Value) + Send + Sync>,
     ) -> Self {
-        Browser { shared, input: Mutex::new(None), restart: AtomicBool::new(false), on_event, screen }
+        let video = crate::video::Video::new(shared.clone());
+        Browser { shared, input: Mutex::new(None), restart: AtomicBool::new(false), on_event, screen, video }
     }
 
     pub fn send_input(&self, v: &serde_json::Value) {
@@ -303,9 +309,14 @@ fn record_reader(browser: Arc<Browser>, generation: u64, fifo: PathBuf) {
         if r.read_exact(&mut len).is_err() {
             break;
         }
-        let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+        let word = u32::from_le_bytes(len);
+        let mut buf = vec![0u8; (word & !VIDEO_FLAG) as usize];
         if r.read_exact(&mut buf).is_err() {
             break;
+        }
+        if word & VIDEO_FLAG != 0 {
+            browser.video.push(generation, &buf);
+            continue;
         }
         if let Some(f) = dump.as_mut() {
             let _ = f.write_all(&len).and_then(|_| f.write_all(&buf)).and_then(|_| f.flush());

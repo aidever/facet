@@ -32,12 +32,20 @@ pub struct Segment {
 /// (~1 s); late audio is worse than a gap.
 const LIVE_QUEUE: usize = 50;
 
+/// Video frames a viewer may fall behind by (~0.25 s). A viewer that falls
+/// further behind skips to the next keyframe, which is then requested.
+const VIDEO_QUEUE: usize = 8;
+
 #[derive(Default)]
 pub struct Viewer {
     /// Frames that must arrive (events, files).
     pub queue: VecDeque<Frame>,
     /// Frames that may be dropped when the viewer is slow (audio).
     pub live: VecDeque<Frame>,
+    /// Video frames (dropped up to a keyframe when the viewer is slow).
+    pub video: VecDeque<Frame>,
+    /// Video streams this viewer can decode (it got their last keyframe).
+    pub video_synced: std::collections::HashSet<u64>,
     /// Log position up to which this viewer has been sent everything;
     /// only frames all viewers have are sealed into segments.
     pub next: usize,
@@ -106,11 +114,13 @@ pub struct Shared {
     hub: Mutex<Hub>,
     changed: Condvar,
     max_log: usize,
+    /// Set when some viewer needs a keyframe of every video stream.
+    pub want_keyframe: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
     pub fn new(max_log: usize) -> Self {
-        Shared { hub: Mutex::new(Hub::default()), changed: Condvar::new(), max_log }
+        Shared { hub: Mutex::new(Hub::default()), changed: Condvar::new(), max_log, want_keyframe: Default::default() }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Hub> {
@@ -185,6 +195,37 @@ impl Shared {
             }
         }
         drop(hub);
+        self.notify();
+    }
+
+    /// Sends a frame of video stream `stream` to the viewers that can decode
+    /// it; a viewer too far behind drops its queued video and waits for a
+    /// keyframe (requested through `want_keyframe`).
+    pub fn broadcast_video(&self, stream: u64, frame: Frame, keyframe: bool) {
+        let mut hub = self.lock();
+        let mut want = false;
+        for v in hub.viewers.values_mut() {
+            if keyframe {
+                v.video_synced.insert(stream);
+            } else if !v.video_synced.contains(&stream) {
+                want = true;
+                continue;
+            }
+            if v.video.len() >= VIDEO_QUEUE {
+                v.video.clear();
+                v.video_synced.clear();
+                want = true;
+                if !keyframe {
+                    continue;
+                }
+                v.video_synced.insert(stream);
+            }
+            v.video.push_back(frame.clone());
+        }
+        drop(hub);
+        if want {
+            self.want_keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.notify();
     }
 

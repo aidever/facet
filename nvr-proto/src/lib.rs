@@ -27,6 +27,11 @@ pub const KIND_EVENT: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;
 /// Part of a downloaded file: `id: u32 LE, op: u8, data` (see `FILE_*`).
 pub const KIND_FILE: u8 = 3;
+/// One video frame: a [`video::VideoHeader`] followed by H.264 (Annex B).
+/// Sent only to connected clients; each stream starts with an IDR frame.
+pub const KIND_VIDEO: u8 = 4;
+
+pub mod video;
 
 /// `data` is JSON `{"name": "...", "size": n}`.
 pub const FILE_BEGIN: u8 = 0;

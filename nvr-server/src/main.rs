@@ -20,6 +20,7 @@ mod browser;
 mod files;
 mod hub;
 mod tls;
+mod video;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -166,6 +167,8 @@ impl Server {
         let id = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
         let mut next = hub.base;
         hub.viewers.insert(id, Viewer { next, ..Default::default() });
+        // A new viewer needs a keyframe (and the current picture) of each video.
+        shared.want_keyframe.store(true, Ordering::Relaxed);
         let generation = hub.generation;
         drop(hub);
 
@@ -194,6 +197,7 @@ impl Server {
                             v.next = next;
                             out.extend(v.queue.drain(..).map(Out::Raw));
                             out.extend(v.live.drain(..).map(Out::Raw));
+                            out.extend(v.video.drain(..).map(Out::Raw));
                         }
                         if !out.is_empty() {
                             break;
@@ -229,6 +233,7 @@ impl Server {
             let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
             match v["t"].as_str() {
                 None | Some("ping") => {}
+                Some("keyframe") => self.browser.shared.want_keyframe.store(true, Ordering::Relaxed),
                 Some("resize") => {
                     let (w, h) = self.browser.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
                     v["w"] = w.into();

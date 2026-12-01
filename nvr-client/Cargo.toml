@@ -38,6 +38,7 @@ rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 pollster = "0.4"
 cpal = "0.15"
 opus = "0.3"
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
 
 [target.'cfg(windows)'.dependencies]
 dwrote = "0.11"

@@ -25,6 +25,7 @@ mod config;
 mod diag;
 mod files;
 mod net;
+mod video;
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
@@ -40,7 +41,7 @@ use diag::log;
 use net::Outbox;
 use nvr::webrender::api::DocumentId;
 use nvr::{EngineMsg, Frame, Session};
-use nvr_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_RECORD};
+use nvr_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_RECORD, KIND_VIDEO};
 use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -214,11 +215,12 @@ fn session(
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
     {
-        let (tx, proxy, fatal) = (tx.clone(), proxy.clone(), fatal.clone());
+        let (tx, proxy, fatal, outbox) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone());
         thread::Builder::new()
             .name("net".into())
             .spawn(move || {
                 let mut downloads = files::Downloads::default();
+                let mut videos = video::Videos::default();
                 let result = (|| -> std::io::Result<()> {
                     loop {
                         let mut kind = [0u8; 1];
@@ -267,6 +269,14 @@ fn session(
                                 }
                                 continue;
                             }
+                            KIND_VIDEO => {
+                                match videos.handle(&payload, || {
+                                    outbox.send(&json!({"t": "keyframe"}));
+                                }) {
+                                    Some(planes) => EngineMsg::Video(planes),
+                                    None => continue,
+                                }
+                            }
                             KIND_FILE => {
                                 if let Some(path) = downloads.handle(&payload) {
                                     let _ = proxy.send_event(UserEvent::Downloaded(path));
@@ -310,6 +320,8 @@ fn engine(
     let mut popups: Vec<(i32, i32, i32, i32)> = Vec::new();
     let mut popup_docs: Vec<Option<DocumentId>> = Vec::new();
     let mut frames: HashMap<DocumentId, Frame> = HashMap::new();
+    // Video statistics, logged every 10 s while video plays.
+    let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
     loop {
         let Ok(first) = rx.recv() else { return "engine stopped".into() };
         // Apply everything that is already queued before rendering, so a burst
@@ -330,6 +342,10 @@ fn engine(
                     if !dirty.contains(&doc) {
                         dirty.push(doc);
                     }
+                }
+                EngineMsg::Video(planes) => {
+                    video_in += 1;
+                    session.video(planes)
                 }
                 EngineMsg::Event(line) => {
                     let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
@@ -404,6 +420,14 @@ fn engine(
         }
         *latest.lock().unwrap() = Some(out);
         let _ = proxy.send_event(UserEvent::Frame);
+        shown += 1;
+        let secs = stats_at.elapsed().as_secs_f32();
+        if secs >= 10.0 {
+            if video_in > 0 {
+                log(&format!("video: {:.1} frames/s received, {:.1} frames/s shown", video_in as f32 / secs, shown as f32 / secs));
+            }
+            (video_in, shown, stats_at) = (0, 0, Instant::now());
+        }
     }
 }
 

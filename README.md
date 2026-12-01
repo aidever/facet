@@ -84,6 +84,21 @@ nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端
   浏览几分钟后约数 MB（已压缩）；
 - **低延迟**：没有视频编码/解码的缓冲。
 
+### 视频
+
+网页里的 `<video>` 是例外：每一帧都是一张新的 YUV 图像，按像素传输带宽太大。
+浏览器解码出的视频帧在 WebRender 里是几张“外部图像”（Y、U、V 三个平面，或 Y 和交错的 UV），
+每帧更新同一组图像键。录制补丁读取这些平面后，在记录里只留一个占位图，平面本身单独发给 nvr-server；
+服务器把它们拼成一帧，用 OpenH264 编码成 H.264（4:2:0，8 位，每路视频一个编码器，在独立线程中编码，
+编码跟不上时跳过旧帧而不是排队）。客户端用 OpenH264 解码，还原成原来格式的平面，
+放进 SWGL 纹理，作为“外部图像”交给同一组图像键，所以视频的缩放、裁剪、圆角、叠加的控件等都仍由 WebRender 按页面绘制
+（和 Firefox 软件渲染播放视频的方式相同，走 SWGL 的 YUV 快速路径）。客户端每帧只合成窗口里变化的部分。
+
+- 码率按画面大小自动设定：约 0.08 bit/像素/帧，按 30 fps 计 720p 约 2.2 Mbit/s，1080p 约 5 Mbit/s，最高 8 Mbit/s；
+  超过 1920×1088 的视频先缩小再编码；
+- 视频帧不进入回放日志：新客户端连上或某个客户端跟不上时，服务器强制编码关键帧（暂停的视频也会重发当前画面）；
+- 音频不经过视频通道，仍是独立的 Opus 流。
+
 代价：客户端和浏览器必须来自**同一份 WebRender 源码**（记录格式是 WebRender 内部类型的 bincode）。
 本仓库的 `wr/` 就是从该 Camoufox 版本中取出的 WebRender，因此三者总是一起发布、一起升级。
 版本不一致时会通过魔数和协议版本号明确报错，而不是花屏。
@@ -122,6 +137,10 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 服务器为浏览器启动一个私有的 PulseAudio（只有一个 null sink，即“虚拟声卡”），`parec` 采集其输出，
 编码为 48 kHz 立体声 Opus（每包 20 ms，128 kbps，静音时不发送），客户端解码后经 60 ms 抖动缓冲送入系统默认输出设备。
 
+浏览器保留 Firefox 默认的自动播放策略（有声自动播放要等用户操作；改掉会让 `getAutoplayPolicy()` 和真实 Firefox 不一致）。
+所以 B 站等网站自动播放时往往是**静音**的：点一下播放器上的喇叭图标即可。客户端日志每 10 秒记录一行
+`audio: … packets/s, peak …%`，没有这一行就说明服务器没有发来声音（网页静音或没在播放）。
+
 ### 连接与安全
 
 - 每个客户端建立两条 TLS 连接：`view`（服务器 → 客户端：画面、事件、声音、下载）和 `input`（客户端 → 服务器：输入、剪贴板、上传）。
@@ -143,9 +162,9 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.0.1/nvr-server-1.0.1-linux-x86_64.tar.gz
-tar xzf nvr-server-1.0.1-linux-x86_64.tar.gz
-cd nvr-server-1.0.1
+curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.1.0/nvr-server-1.1.0-linux-x86_64.tar.gz
+tar xzf nvr-server-1.1.0-linux-x86_64.tar.gz
+cd nvr-server-1.1.0
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
@@ -232,7 +251,7 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
 
 ## 已知限制
 
-- **网页视频（`<video>`，如 YouTube、B 站）的画面目前不传输**，播放区域显示为纯色块，声音正常；视频通道（H.264 编码）在开发中。
+- 网页视频以 H.264 传输（见上文“视频”），带宽按画面大小约 2–5 Mbit/s；画质低于本地播放，受服务器 CPU 影响（软件编码）。
   Canvas、WebGL 和普通图片以图像（BGRA + zstd）传输，动画多的页面比普通浏览耗带宽。
 - 每个服务器进程是一个浏览器身份；多个身份请运行多个实例（不同端口、不同 `--state` 目录）。
 - 剪贴板只同步文本；上传不支持选择文件夹。
@@ -245,3 +264,4 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
 ## 许可
 
 MPL-2.0（见 `LICENSE`），与其所修改和链接的 WebRender、Gecko 相同。浏览器基于 [Camoufox](https://github.com/daijro/camoufox)（MPL-2.0）。
+视频编解码使用从源码编译进程序的 [OpenH264](https://github.com/cisco/openh264)（BSD-2-Clause）。注意：Cisco 只为其官方发布的二进制库承担 H.264 专利许可费，自行编译的版本不在此列，商业分发前请自行评估专利许可。

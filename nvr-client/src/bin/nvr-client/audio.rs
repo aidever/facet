@@ -65,7 +65,22 @@ fn run(rx: Receiver<Vec<u8>>) -> Result<(), String> {
     let mut stream: Option<cpal::Stream> = None;
     let mut next_try = Instant::now();
     let mut reported = false;
+    // Logged every 10 s while sound arrives: packets and peak level.
+    let (mut packets, mut peak, mut since) = (0u32, 0u16, Instant::now());
     while let Ok(p) = rx.recv() {
+        if packets == 0 {
+            since = Instant::now();
+        }
+        packets += 1;
+        if since.elapsed() >= Duration::from_secs(10) {
+            log(&format!(
+                "audio: {:.1} packets/s, peak {:.0}%, playing {}",
+                packets as f64 / since.elapsed().as_secs_f64(),
+                peak as f64 / 327.68,
+                stream.is_some()
+            ));
+            (packets, peak, since) = (0, 0, Instant::now());
+        }
         if stream.is_none() {
             if Instant::now() < next_try {
                 continue;
@@ -89,6 +104,7 @@ fn run(rx: Receiver<Vec<u8>>) -> Result<(), String> {
                 continue;
             }
         };
+        peak = pcm[..n * AUDIO_CHANNELS].iter().fold(peak, |m, s| m.max(s.unsigned_abs()));
         let mut b = buffer.lock().unwrap_or_else(|e| e.into_inner());
         b.samples.extend(pcm[..n * AUDIO_CHANNELS].iter().map(|&s| s as f32 / 32768.0));
         let frames = b.samples.len() / AUDIO_CHANNELS;

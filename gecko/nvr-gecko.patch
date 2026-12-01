@@ -1,59 +1,113 @@
 diff --git a/gfx/layers/ipc/SharedSurfacesParent.cpp b/gfx/layers/ipc/SharedSurfacesParent.cpp
-index 3a9eed8a66..023d9da555 100644
+index 3a9eed8a66..b56aa4cb9f 100644
 --- a/gfx/layers/ipc/SharedSurfacesParent.cpp
 +++ b/gfx/layers/ipc/SharedSurfacesParent.cpp
-@@ -422,3 +422,26 @@ bool SharedSurfacesParent::AccumulateMemoryReport(
+@@ -3,6 +3,8 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "SharedSurfacesParent.h"
++#include "mozilla/webrender/RenderTextureHostSWGL.h"
++#include "mozilla/webrender/RenderThread.h"
+ 
+ #include "mozilla/DebugOnly.h"
+ #include "mozilla/StaticPrefs_image.h"
+@@ -422,3 +424,54 @@ bool SharedSurfacesParent::AccumulateMemoryReport(
  
  }  // namespace layers
  }  // namespace mozilla
 +
-+// NVR recorder (gfx/wr/webrender/src/nvr.rs): copies a shared surface's pixels
-+// so they can be sent to a remote renderer. Returns false if the surface is
-+// unknown; otherwise calls aSink(aCtx, data, stride * height, stride).
-+extern "C" bool wr_nvr_read_shared_surface(
-+    uint64_t aId, void* aCtx,
-+    void (*aSink)(void*, const uint8_t*, size_t, int32_t)) {
-+  RefPtr<mozilla::gfx::DataSourceSurface> surface =
-+      mozilla::layers::SharedSurfacesParent::Get(
-+          mozilla::wr::ToExternalImageId(aId));
-+  if (!surface) {
++// NVR recorder (gfx/wr/webrender/src/nvr.rs): copies one channel (plane) of
++// an external image so it can be sent to a remote renderer. Shared surfaces
++// (decoded images, canvas) have one plane; video frames are render textures
++// with a plane per YUV channel. Returns false if the image is unknown;
++// otherwise calls aSink(aCtx, data, stride * height, stride, width, height,
++// plane count, bytes per sample).
++extern "C" bool wr_nvr_read_external(
++    uint64_t aId, uint8_t aChannel, void* aCtx,
++    void (*aSink)(void*, const uint8_t*, size_t, int32_t, int32_t, int32_t,
++                  uint8_t, uint8_t)) {
++  auto id = mozilla::wr::ToExternalImageId(aId);
++  if (RefPtr<mozilla::gfx::DataSourceSurface> surface =
++          mozilla::layers::SharedSurfacesParent::Get(id)) {
++    mozilla::gfx::DataSourceSurface::ScopedMap map(
++        surface, mozilla::gfx::DataSourceSurface::READ);
++    if (!map.IsMapped()) {
++      return false;
++    }
++    int32_t stride = map.GetStride();
++    auto size = surface->GetSize();
++    aSink(aCtx, map.GetData(), size_t(stride) * size_t(size.height), stride,
++          size.width, size.height, 1, 1);
++    return true;
++  }
++  auto* thread = mozilla::wr::RenderThread::Get();
++  if (!thread) {
 +    return false;
 +  }
-+  mozilla::gfx::DataSourceSurface::ScopedMap map(
-+      surface, mozilla::gfx::DataSourceSurface::READ);
-+  if (!map.IsMapped()) {
++  RefPtr<mozilla::wr::RenderTextureHost> host = thread->GetRenderTexture(id);
++  auto* swgl = host ? host->AsRenderTextureHostSWGL() : nullptr;
++  if (!swgl) {
 +    return false;
 +  }
-+  int32_t stride = map.GetStride();
-+  size_t len = size_t(stride) * size_t(surface->GetSize().height);
-+  aSink(aCtx, map.GetData(), len, stride);
-+  return true;
++  size_t planes = swgl->GetPlaneCount();
++  if (aChannel >= planes || planes > 3) {
++    return false;
++  }
++  mozilla::wr::RenderTextureHostSWGL::PlaneInfo info(0);
++  bool ok = swgl->MapPlane(nullptr, aChannel, info) && info.mData &&
++            info.mStride > 0 && info.mSize.width > 0 && info.mSize.height > 0;
++  if (ok) {
++    uint8_t sampleBytes =
++        swgl->GetColorDepth() == mozilla::gfx::ColorDepth::COLOR_8 ? 1 : 2;
++    aSink(aCtx, static_cast<const uint8_t*>(info.mData),
++          size_t(info.mStride) * size_t(info.mSize.height), info.mStride,
++          info.mSize.width, info.mSize.height, uint8_t(planes), sampleBytes);
++  }
++  swgl->UnmapPlanes();
++  return ok;
 +}
 diff --git a/gfx/webrender_bindings/src/bindings.rs b/gfx/webrender_bindings/src/bindings.rs
-index fb367358be..344094bd7b 100644
+index fb367358be..5965d26c0d 100644
 --- a/gfx/webrender_bindings/src/bindings.rs
 +++ b/gfx/webrender_bindings/src/bindings.rs
-@@ -2107,6 +2107,30 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
+@@ -2107,6 +2107,47 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
      thread.0.shut_down();
  }
  
 +extern "C" {
-+    fn wr_nvr_read_shared_surface(
++    fn wr_nvr_read_external(
 +        id: u64,
++        channel: u8,
 +        ctx: *mut c_void,
-+        sink: extern "C" fn(*mut c_void, *const u8, usize, i32),
++        sink: extern "C" fn(*mut c_void, *const u8, usize, i32, i32, i32, u8, u8),
 +    ) -> bool;
 +}
 +
 +/// Lets the NVR recorder (`MOZ_NVR_PIPE` / `MOZ_NVR_DUMP_DIR`) read the
-+/// pixels of shared-surface external images.
-+fn nvr_read_external_image(id: ExternalImageId, _channel: u8) -> Option<(Vec<u8>, i32)> {
-+    extern "C" fn sink(ctx: *mut c_void, data: *const u8, len: usize, stride: i32) {
-+        let out = unsafe { &mut *(ctx as *mut Option<(Vec<u8>, i32)>) };
-+        *out = Some((unsafe { std::slice::from_raw_parts(data, len) }.to_vec(), stride));
++/// pixels of external images (shared surfaces and video frame planes).
++fn nvr_read_external_image(id: ExternalImageId, channel: u8) -> Option<webrender::nvr::ExternalPixels> {
++    extern "C" fn sink(
++        ctx: *mut c_void,
++        data: *const u8,
++        len: usize,
++        stride: i32,
++        width: i32,
++        height: i32,
++        plane_count: u8,
++        sample_bytes: u8,
++    ) {
++        let out = unsafe { &mut *(ctx as *mut Option<webrender::nvr::ExternalPixels>) };
++        *out = Some(webrender::nvr::ExternalPixels {
++            bytes: unsafe { std::slice::from_raw_parts(data, len) }.to_vec(),
++            stride,
++            width,
++            height,
++            plane_count,
++            sample_bytes,
++        });
 +    }
-+    let mut out: Option<(Vec<u8>, i32)> = None;
-+    let found = unsafe { wr_nvr_read_shared_surface(id.0, &mut out as *mut _ as *mut c_void, sink) };
++    let mut out: Option<webrender::nvr::ExternalPixels> = None;
++    let found = unsafe { wr_nvr_read_external(id.0, channel, &mut out as *mut _ as *mut c_void, sink) };
 +    if found {
 +        out
 +    } else {
@@ -64,7 +118,7 @@ index fb367358be..344094bd7b 100644
  // Call MakeCurrent before this.
  #[no_mangle]
  pub extern "C" fn wr_window_new(
-@@ -2151,6 +2175,7 @@ pub extern "C" fn wr_window_new(
+@@ -2151,6 +2192,7 @@ pub extern "C" fn wr_window_new(
      use_layer_compositor: bool,
      limit_sdr_yuv_external_composites: bool,
  ) -> bool {
@@ -88,10 +142,10 @@ index b64b96bb50..985ef393c6 100644
      include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 diff --git a/gfx/wr/webrender/src/nvr.rs b/gfx/wr/webrender/src/nvr.rs
 new file mode 100644
-index 0000000000..d406cbed19
+index 0000000000..d294d7d6ee
 --- /dev/null
 +++ b/gfx/wr/webrender/src/nvr.rs
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,556 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -105,6 +159,7 @@ index 0000000000..d406cbed19
 +//! process renders, on another machine.
 +//!
 +//! Stream: `MAGIC`, then per transaction a little-endian `u32` length followed
++//! (video planes: the length has `VIDEO_FLAG` set and a `VideoPlane` follows)
 +//! by a bincode-encoded `Record`. Display lists travel as their raw payload
 +//! plus the bincode interner delta (what `BuiltDisplayList::from_data` takes),
 +//! so records must be replayed in order from the start of the stream.
@@ -114,7 +169,10 @@ index 0000000000..d406cbed19
 +//!   resulting tiles travel in `Record::blob_tiles`, in request order; the blob
 +//!   commands themselves are dropped;
 +//! - external images are read back through the embedder's reader (see
-+//!   `set_external_image_reader`) and sent as raw pixels;
++//!   `set_external_image_reader`) and sent as raw pixels, except the planes
++//!   of video frames: those leave the record (it keeps a neutral placeholder
++//!   per image key) and follow it as separate `VideoPlane` messages, which
++//!   the server encodes as a video stream (see `VIDEO_FLAG`);
 +//! - font files are sent once in `Record::font_blobs` and referenced by id;
 +//!   platform font options are dropped because their layout differs per OS
 +//!   and the receiver rasterizes glyphs with its own platform's backend.
@@ -129,13 +187,13 @@ index 0000000000..d406cbed19
 +use crate::api::{BlobImageRequest, BlobTilePool, BuiltDisplayList, BuiltDisplayListDescriptor};
 +use crate::api::{DisplayListPayload, DocumentId, DynamicProperties, Epoch, ExternalImageId};
 +use crate::api::{ExternalScrollId, FontInstanceKey, FontInstanceOptions, FontKey, FontVariation};
-+use crate::api::{IdNamespace, ImageData, ImageDescriptor, PipelineId};
++use crate::api::{IdNamespace, ImageData, ImageDescriptor, ImageKey, PipelineId};
 +use crate::api::{PropertyBindingId, PropertyValue, QualitySettings, SampledScrollOffset};
 +use crate::api::units::{DeviceIntRect, LayoutTransform};
 +use crate::render_api::{AddFont, FrameMsg, ResourceUpdate, SceneMsg, TransactionMsg};
 +
 +/// File / stream header; bump the last byte whenever `Record` changes shape.
-+pub const MAGIC: &[u8; 8] = b"WRNVR\0\0\x02";
++pub const MAGIC: &[u8; 8] = b"WRNVR\0\0\x03";
 +
 +#[derive(Serialize, Deserialize)]
 +pub struct Record {
@@ -222,8 +280,80 @@ index 0000000000..d406cbed19
 +    SetIsTransformAsyncZooming(bool, PropertyBindingId),
 +}
 +
-+/// Reads an external image's pixels: returns the bytes and the row stride.
-+pub type ExternalImageReader = fn(ExternalImageId, u8) -> Option<(Vec<u8>, i32)>;
++/// Pixels of one channel (plane) of an external image.
++pub struct ExternalPixels {
++    pub bytes: Vec<u8>,
++    pub stride: i32,
++    pub width: i32,
++    pub height: i32,
++    /// Planes of the whole image: more than one for a YUV video frame.
++    pub plane_count: u8,
++    /// Bytes per sample: 1, or 2 for high bit depth video.
++    pub sample_bytes: u8,
++}
++
++/// Reads an external image's channel.
++pub type ExternalImageReader = fn(ExternalImageId, u8) -> Option<ExternalPixels>;
++
++/// Set in a stream length word: the message is a `VideoPlane`, not a
++/// `Record`.
++pub const VIDEO_FLAG: u32 = 0x8000_0000;
++
++/// One plane of a video frame, written after the record that updates its
++/// image key. Fixed little-endian layout so the server can read it without
++/// WebRender: key u64 (namespace << 32 | key), external image id u64,
++/// channel u8, plane count u8, sample bytes u8, 0 u8, width u32, height u32,
++/// then `height` tight rows of `width` texels (1 or 2 samples of `sample
++/// bytes` each).
++pub struct VideoPlane {
++    pub key: ImageKey,
++    pub external_id: u64,
++    pub channel: u8,
++    pub plane_count: u8,
++    pub sample_bytes: u8,
++    pub width: u32,
++    pub height: u32,
++    pub data: Vec<u8>,
++}
++
++pub const VIDEO_PLANE_HEADER: usize = 28;
++
++impl VideoPlane {
++    pub fn encode(&self) -> Vec<u8> {
++        let mut out = Vec::with_capacity(VIDEO_PLANE_HEADER + self.data.len());
++        out.extend_from_slice(&(((self.key.0 .0 as u64) << 32) | self.key.1 as u64).to_le_bytes());
++        out.extend_from_slice(&self.external_id.to_le_bytes());
++        out.extend_from_slice(&[self.channel, self.plane_count, self.sample_bytes, 0]);
++        out.extend_from_slice(&self.width.to_le_bytes());
++        out.extend_from_slice(&self.height.to_le_bytes());
++        out.extend_from_slice(&self.data);
++        out
++    }
++}
++
++/// Neutral (black) content for a video plane's image until the client has
++/// decoded a frame: luma 16, chroma 128 (scaled for 16-bit samples).
++pub fn video_placeholder(descriptor: &ImageDescriptor, channel: u8) -> Vec<u8> {
++    let (w, h) = (descriptor.size.width.max(0) as usize, descriptor.size.height.max(0) as usize);
++    let bpp = descriptor.format.bytes_per_pixel() as usize;
++    let mut out = vec![0u8; w * h * bpp];
++    let luma = channel == 0;
++    match bpp {
++        2 => {
++            // R16 (10/12-bit video) or RG8 (interleaved chroma).
++            let v: [u8; 2] = if descriptor.format == crate::api::ImageFormat::RG8 {
++                [128, 128]
++            } else {
++                (if luma { 16u16 << 2 } else { 128 << 2 }).to_le_bytes()
++            };
++            for px in out.chunks_exact_mut(2) {
++                px.copy_from_slice(&v);
++            }
++        }
++        _ => out.fill(if luma { 16 } else { 128 }),
++    }
++    out
++}
 +
 +static EXTERNAL_IMAGE_READER: OnceLock<ExternalImageReader> = OnceLock::new();
 +
@@ -255,6 +385,10 @@ index 0000000000..d406cbed19
 +}
 +
 +struct Recorder {
++    /// Image keys of video planes and the descriptor last recorded for them.
++    video_keys: HashMap<ImageKey, ImageDescriptor>,
++    /// Video planes to write after the current record.
++    video_out: Vec<VideoPlane>,
 +    out: Option<BufWriter<Box<dyn Write + Send>>>,
 +    seq: u64,
 +    font_ids: HashMap<PathBuf, u64>,
@@ -299,6 +433,8 @@ index 0000000000..d406cbed19
 +            let mut out = BufWriter::with_capacity(1 << 20, open_output()?);
 +            out.write_all(MAGIC).ok()?;
 +            Some(Mutex::new(Recorder {
++                video_keys: HashMap::new(),
++                video_out: Vec::new(),
 +                out: Some(out),
 +                seq: 0,
 +                font_ids: HashMap::new(),
@@ -338,18 +474,24 @@ index 0000000000..d406cbed19
 +    })
 +}
 +
-+/// External image data as raw pixels, if the embedder can read it.
-+fn resolve_external(data: &ImageData, descriptor: &mut ImageDescriptor) -> ImageData {
-+    if let ImageData::External(ext) = data {
-+        if let Some(read) = EXTERNAL_IMAGE_READER.get().filter(|_| std::env::var_os("MOZ_NVR_NO_EXTERNAL").is_none()) {
-+            if let Some((bytes, stride)) = read(ext.id, ext.channel_index) {
-+                descriptor.stride = Some(stride);
-+                descriptor.offset = 0;
-+                return ImageData::new(bytes);
-+            }
-+        }
++/// What to record for an image's data.
++enum Resolved {
++    Data(ImageData),
++    /// A video plane: diverted to `video_out`; the record gets a placeholder
++    /// (`true`) or nothing at all (`false`: same key and size as before).
++    Video(bool),
++}
++
++/// Copies `height` rows of `row` bytes out of a strided plane.
++fn tight_rows(bytes: &[u8], stride: usize, row: usize, height: usize) -> Option<Vec<u8>> {
++    if row == 0 || height == 0 || stride < row || bytes.len() < (height - 1) * stride + row {
++        return None;
 +    }
-+    data.clone()
++    let mut out = Vec::with_capacity(row * height);
++    for y in 0..height {
++        out.extend_from_slice(&bytes[y * stride..y * stride + row]);
++    }
++    Some(out)
 +}
 +
 +impl Recorder {
@@ -375,8 +517,42 @@ index 0000000000..d406cbed19
 +        ResourceUpdate::AddFont(AddFont::Raw(key, Arc::new(Vec::new()), index))
 +    }
 +
-+    fn resource(&mut self, update: &ResourceUpdate, record: &mut Record, fonts: &FontInstanceExtras) -> ResourceUpdate {
-+        match update {
++    /// External image data as raw pixels, if the embedder can read it.
++    fn resolve_external(&mut self, key: ImageKey, data: &ImageData, descriptor: &mut ImageDescriptor) -> Resolved {
++        let ImageData::External(ext) = data else { return Resolved::Data(data.clone()) };
++        let Some(read) = EXTERNAL_IMAGE_READER.get().filter(|_| std::env::var_os("MOZ_NVR_NO_EXTERNAL").is_none()) else {
++            return Resolved::Data(data.clone());
++        };
++        let Some(px) = read(ext.id, ext.channel_index) else { return Resolved::Data(data.clone()) };
++        if px.plane_count > 1 && std::env::var_os("MOZ_NVR_NO_VIDEO").is_none() {
++            // Interleaved planes (NV12's UV) have two samples per texel.
++            let row = px.width.max(0) as usize * descriptor.format.bytes_per_pixel() as usize;
++            if let Some(tight) = tight_rows(&px.bytes, px.stride.max(0) as usize, row, px.height.max(0) as usize) {
++                self.video_out.push(VideoPlane {
++                    key,
++                    external_id: ext.id.0,
++                    channel: ext.channel_index,
++                    plane_count: px.plane_count,
++                    sample_bytes: px.sample_bytes,
++                    width: px.width as u32,
++                    height: px.height as u32,
++                    data: tight,
++                });
++                let mut placeholder = *descriptor;
++                placeholder.stride = None;
++                placeholder.offset = 0;
++                let changed = self.video_keys.insert(key, placeholder) != Some(placeholder);
++                *descriptor = placeholder;
++                return Resolved::Video(changed);
++            }
++        }
++        descriptor.stride = Some(px.stride);
++        descriptor.offset = 0;
++        Resolved::Data(ImageData::new(px.bytes))
++    }
++
++    fn resource(&mut self, update: &ResourceUpdate, record: &mut Record, fonts: &FontInstanceExtras) -> Option<ResourceUpdate> {
++        Some(match update {
 +            ResourceUpdate::AddFont(AddFont::Raw(key, bytes, index)) => {
 +                let addr = Arc::as_ptr(bytes) as usize;
 +                self.font(*key, FontSource::Bytes(addr), || bytes.clone(), *index, record)
@@ -403,13 +579,31 @@ index 0000000000..d406cbed19
 +            }
 +            ResourceUpdate::AddImage(img) => {
 +                let mut img = img.clone();
-+                img.data = resolve_external(&img.data, &mut img.descriptor);
++                match self.resolve_external(img.key, &img.data, &mut img.descriptor) {
++                    Resolved::Data(d) => img.data = d,
++                    Resolved::Video(_) => {
++                        let channel = match &img.data { ImageData::External(e) => e.channel_index, _ => 0 };
++                        img.data = ImageData::new(video_placeholder(&img.descriptor, channel));
++                    }
++                }
 +                ResourceUpdate::AddImage(img)
 +            }
 +            ResourceUpdate::UpdateImage(img) => {
 +                let mut img = img.clone();
-+                img.data = resolve_external(&img.data, &mut img.descriptor);
++                match self.resolve_external(img.key, &img.data, &mut img.descriptor) {
++                    Resolved::Data(d) => img.data = d,
++                    Resolved::Video(false) => return None,
++                    Resolved::Video(true) => {
++                        let channel = match &img.data { ImageData::External(e) => e.channel_index, _ => 0 };
++                        img.data = ImageData::new(video_placeholder(&img.descriptor, channel));
++                        img.dirty_rect = crate::api::DirtyRect::All;
++                    }
++                }
 +                ResourceUpdate::UpdateImage(img)
++            }
++            ResourceUpdate::DeleteImage(key) => {
++                self.video_keys.remove(key);
++                ResourceUpdate::DeleteImage(*key)
 +            }
 +            ResourceUpdate::AddBlobImage(img) => {
 +                let mut img = img.clone();
@@ -422,7 +616,7 @@ index 0000000000..d406cbed19
 +                ResourceUpdate::UpdateBlobImage(img)
 +            }
 +            other => other.clone(),
-+        }
++        })
 +    }
 +}
 +
@@ -485,16 +679,23 @@ index 0000000000..d406cbed19
 +    if rec.out.is_none() {
 +        return;
 +    }
-+    let updates = txn.resource_updates.iter().map(|u| rec.resource(u, &mut record, &fonts)).collect();
++    let updates = txn.resource_updates.iter().filter_map(|u| rec.resource(u, &mut record, &fonts)).collect();
 +    record.resource_updates = updates;
 +    record.seq = rec.seq;
 +    rec.seq += 1;
 +
 +    let bytes = bincode::serialize(&record).expect("encode NVR record");
++    let video = std::mem::take(&mut rec.video_out);
 +    let out = rec.out.as_mut().unwrap();
-+    let ok = out.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok()
-+        && out.write_all(&bytes).is_ok()
-+        && out.flush().is_ok();
++    let mut ok = out.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && out.write_all(&bytes).is_ok();
++    for plane in &video {
++        let msg = plane.encode();
++        ok = ok
++            && msg.len() < VIDEO_FLAG as usize
++            && out.write_all(&(msg.len() as u32 | VIDEO_FLAG).to_le_bytes()).is_ok()
++            && out.write_all(&msg).is_ok();
++    }
++    ok = ok && out.flush().is_ok();
 +    if !ok {
 +        // The reader went away; stop recording rather than stall rendering.
 +        error!("NVR: write failed at record {}, recording stopped", record.seq);
@@ -555,7 +756,7 @@ index ebf1681395..089fad9fb3 100644
          &self.payload.items_data
      }
 diff --git a/widget/headless/HeadlessWidget.cpp b/widget/headless/HeadlessWidget.cpp
-index 0979e7f0a4..70379be4ce 100644
+index e6c4d1ed2c..70379be4ce 100644
 --- a/widget/headless/HeadlessWidget.cpp
 +++ b/widget/headless/HeadlessWidget.cpp
 @@ -22,6 +22,8 @@
@@ -567,7 +768,16 @@ index 0979e7f0a4..70379be4ce 100644
  
  using namespace mozilla;
  using namespace mozilla::gfx;
-@@ -163,6 +165,23 @@ void HeadlessWidget::RaiseWindow() {
+@@ -113,6 +115,8 @@ void HeadlessWidget::Destroy() {
+     }
+   }
+ 
++  SetSnapshotListener(nullptr);
++
+   nsIWidget::OnDestroy();
+ 
+   nsIWidget::Destroy();
+@@ -161,6 +165,23 @@ void HeadlessWidget::RaiseWindow() {
    if (mWidgetListener) mWidgetListener->WindowActivated();
  }
  
@@ -591,8 +801,27 @@ index 0979e7f0a4..70379be4ce 100644
  void HeadlessWidget::Show(bool aState) {
    mVisible = aState;
  
+@@ -567,5 +588,18 @@ nsresult HeadlessWidget::SynthesizeNativeTouchpadPan(
+   return NS_OK;
+ }
+ 
++void HeadlessWidget::SetSnapshotListener(SnapshotListener&& listener) {
++  HeadlessCompositorWidget* compositorWidget =
++      mCompositorWidgetDelegate
++          ? mCompositorWidgetDelegate->AsHeadlessCompositorWidget()
++          : nullptr;
++  if (!compositorWidget) {
++    if (listener)
++      fprintf(stderr, "Trying to set SnapshotListener without compositor widget\n");
++    return;
++  }
++  compositorWidget->SetSnapshotListener(std::move(listener));
++}
++
+ }  // namespace widget
+ }  // namespace mozilla
 diff --git a/widget/headless/HeadlessWidget.h b/widget/headless/HeadlessWidget.h
-index b9f4166887..a9bd3aa5f0 100644
+index 1031bf358b..a9bd3aa5f0 100644
 --- a/widget/headless/HeadlessWidget.h
 +++ b/widget/headless/HeadlessWidget.h
 @@ -58,6 +58,7 @@ class HeadlessWidget final : public nsIWidget {
@@ -603,3 +832,13 @@ index b9f4166887..a9bd3aa5f0 100644
    bool IsVisible() const override;
    void Move(const DesktopPoint&) override;
    void Resize(const DesktopSize&, bool aRepaint) override;
+@@ -127,6 +128,9 @@ class HeadlessWidget final : public nsIWidget {
+       double aDeltaX, double aDeltaY, int32_t aModifierFlags,
+       nsISynthesizedEventCallback* aCallback) override;
+ 
++  using SnapshotListener = std::function<void(RefPtr<gfx::DataSourceSurface>&&)>;
++  void SetSnapshotListener(SnapshotListener&& listener);
++
+  private:
+   ~HeadlessWidget();
+   bool mEnabled;
