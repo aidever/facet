@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Facet 管理器</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav id="nav">
+  <div class="brand"><img src="icon.png" alt=""><span>Facet 管理器</span></div>
+  <button data-page="servers" class="active"><span class="ico">▣</span>服务器</button>
+  <button data-page="profiles"><span class="ico">◉</span>指纹配置</button>
+  <button data-page="viewers"><span class="ico">❐</span>浏览器窗口<span id="viewer-count" class="badge"></span></button>
+  <button data-page="settings"><span class="ico">⚙</span>设置</button>
+  <div class="grow"></div>
+  <div id="nav-foot" class="muted small"></div>
+</nav>
+
+<main>
+  <!-- Servers -->
+  <section id="page-servers" class="page active">
+    <div class="split">
+      <aside class="list-pane">
+        <div class="pane-head">
+          <h2>服务器</h2>
+          <button class="btn small primary" id="add-server">＋ 添加</button>
+        </div>
+        <div id="server-list" class="cards"></div>
+      </aside>
+      <div class="detail-pane" id="server-detail"></div>
+    </div>
+  </section>
+
+  <!-- Profiles -->
+  <section id="page-profiles" class="page">
+    <div class="toolbar">
+      <h2>指纹配置</h2>
+      <input id="profile-search" type="search" placeholder="搜索名称、标签、备注、代理…">
+      <select id="profile-group"><option value="">全部分组</option></select>
+      <div class="grow"></div>
+      <button class="btn" id="profile-import">导入</button>
+      <button class="btn" id="profile-export">导出</button>
+      <button class="btn primary" id="profile-new">＋ 新建指纹</button>
+      <input id="import-file" type="file" accept=".json,application/json" multiple hidden>
+    </div>
+    <div class="table-wrap">
+      <table id="profile-table">
+        <thead>
+          <tr>
+            <th class="chk"><input type="checkbox" id="profile-all"></th>
+            <th>名称</th><th>系统 / 屏幕</th><th>时区 / 语言</th><th>代理</th><th>服务器</th><th>上次启动</th><th class="actions"></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div id="profile-empty" class="empty" hidden></div>
+    </div>
+  </section>
+
+  <!-- Viewers -->
+  <section id="page-viewers" class="page">
+    <div class="toolbar"><h2>浏览器窗口</h2><div class="grow"></div></div>
+    <p class="muted">由本程序打开的远程浏览器窗口。每台服务器同一时间运行一个浏览器（一个指纹配置），可以有多个窗口连接它。</p>
+    <div id="viewer-list" class="cards wide"></div>
+  </section>
+
+  <!-- Settings -->
+  <section id="page-settings" class="page">
+    <div class="toolbar"><h2>设置</h2><div class="grow"></div><button class="btn primary" id="settings-save">保存</button></div>
+    <div class="settings">
+      <fieldset>
+        <legend>浏览器窗口</legend>
+        <label class="check"><input type="checkbox" data-s="viewer.hidpi"> 高分屏（HiDPI / Retina）清晰显示</label>
+        <label class="check"><input type="checkbox" data-s="viewer.cleartype"> ClearType 字体渲染（Windows）</label>
+        <label class="check"><input type="checkbox" data-s="viewer.audio"> 播放声音</label>
+        <label class="check"><input type="checkbox" data-s="viewer.clipboard"> 同步剪贴板</label>
+        <label class="check"><input type="checkbox" data-s="viewer.fullscreen"> 全屏打开</label>
+        <label class="check"><input type="checkbox" data-s="viewer.latency"> 在窗口标题显示延迟</label>
+        <label class="check"><input type="checkbox" data-s="app.close_viewers_on_exit"> 退出管理器时关闭它打开的窗口</label>
+      </fieldset>
+      <fieldset>
+        <legend>外部调用接口（HTTP API）</legend>
+        <p class="muted small">类似 Clash 的 external-controller：其他程序可以通过本机 HTTP 接口管理服务器、指纹配置并打开窗口。
+          也可以不打开本程序，直接运行 <code>facet-client core</code>。接口说明见项目 README。</p>
+        <label class="check"><input type="checkbox" data-s="controller.enabled"> 启用</label>
+        <label>监听地址<input type="text" data-s="controller.listen" placeholder="127.0.0.1:9095"></label>
+        <label><span>密钥（请求头 <code>Authorization: Bearer 密钥</code>）</span>
+          <span class="row"><input type="text" data-s="controller.secret" class="mono" autocomplete="off">
+          <button class="btn small" id="secret-new">生成</button><button class="btn small" id="secret-copy">复制</button></span></label>
+        <div id="api-status" class="small"></div>
+      </fieldset>
+      <fieldset>
+        <legend>关于</legend>
+        <div id="about" class="kv"></div>
+        <div class="row"><button class="btn" id="check-update">检查更新</button><span id="update-status" class="small"></span></div>
+      </fieldset>
+    </div>
+  </section>
+</main>
+
+<div id="modal-root"></div>
+<div id="toasts"></div>
+<script src="charts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

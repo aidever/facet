@@ -1,0 +1,1409 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+//! facet-client: shows a remote Camoufox served by facet-server.
+//!
+//! ```text
+//! facet-client [facet://TOKEN@HOST:PORT?cert=...] [--width W --height H] [--title LABEL] [--set KEY=VALUE]
+//! facet-client core [--dir DIR] [--controller ADDR] [--secret S]     local HTTP API, see `headless`
+//! ```
+//!
+//! Without a link on the command line the link comes from `facet-client.ini`
+//! (see `config`); on first start a link in the clipboard is offered.
+//!
+//! The browser is drawn locally by WebRender (SWGL) from the transaction
+//! stream; input, clipboard and uploads go back as JSON lines; the browser's
+//! sound, cursor and downloads come with the stream. The remote browser
+//! window follows the client window's size (inside the fingerprint's
+//! screen), so the page is shown 1:1 and sharp. Lost connections are
+//! re-established automatically.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod audio;
+mod config;
+mod diag;
+mod files;
+mod fontcache;
+mod headless;
+mod net;
+mod video;
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufReader, Read};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use diag::log;
+use net::Outbox;
+use facet::webrender::api::DocumentId;
+use facet::{EngineMsg, Frame, Session};
+use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_RECORD, KIND_VIDEO};
+use serde_json::json;
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId};
+
+const APP: &str = "Facet";
+/// `--title`: shown after the page title (e.g. the server's name).
+static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// macOS: Command acts as Control in the (Windows-identity) browser, so the
+/// usual shortcuts (Cmd+C, Cmd+T, ...) do what a Mac user expects.
+const MAC: bool = cfg!(target_os = "macos");
+/// The server pings every 15 s; this much silence means the link is dead.
+const VIEW_TIMEOUT: Duration = Duration::from_secs(45);
+/// Input pings carry an id the server answers on the view stream (servers
+/// before 1.3.1 do not), measuring the latency shown in the title.
+const PING_EVERY: Duration = Duration::from_secs(2);
+
+enum UserEvent {
+    Frame,
+    Title(String),
+    Connected,
+    /// The server is replaying the session's past (true) or has caught up.
+    Loading(bool),
+    Disconnected(String),
+    Fatal(String),
+    Clip(String),
+    Cursor(u32),
+    Pick(serde_json::Value),
+    Fullscreen(bool),
+    Downloaded(PathBuf),
+    /// Measured round trip (input -> server -> view stream), or None when
+    /// unknown (disconnected).
+    Latency(Option<Duration>),
+    /// A temporary title status (download finished) expired.
+    ClearStatus(String),
+}
+
+fn fail(msg: String) -> ! {
+    log(&format!("error: {msg}"));
+    diag::message_box(&msg);
+    std::process::exit(1);
+}
+
+/// How a connection ended.
+enum End {
+    /// Try again.
+    Retry(String),
+    /// The server rejected the client before streaming (wrong token).
+    Rejected,
+    /// Retrying cannot help (certificate mismatch, protocol version).
+    Fatal(String),
+}
+
+/// Keeps the client connected: connects, streams until the connection
+/// ends, and reconnects with back-off. Runs the WebRender engine, so it
+/// needs a large stack.
+fn connection(link: Link, outbox: Arc<Outbox>, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex<Option<Frame>>>, audio: Option<audio::Audio>) {
+    let audio = audio.map(Arc::new);
+    let mut delay = Duration::from_secs(1);
+    let mut rejected = 0;
+    loop {
+        let started = Instant::now();
+        let end = session(&link, &outbox, &proxy, &latest, audio.clone());
+        outbox.set(None);
+        let why = match end {
+            End::Fatal(msg) => {
+                let _ = proxy.send_event(UserEvent::Fatal(msg));
+                return;
+            }
+            End::Rejected => {
+                rejected += 1;
+                if rejected >= 3 {
+                    let _ = proxy.send_event(UserEvent::Fatal(
+                        "The server does not accept this client's link (wrong token).\n\n\
+                         Get the current link with  facet-server link  on the server and update link = … in facet-client.ini."
+                            .into(),
+                    ));
+                    return;
+                }
+                "the server refused the link".to_string()
+            }
+            End::Retry(why) => {
+                rejected = 0;
+                why
+            }
+        };
+        if started.elapsed() > Duration::from_secs(30) {
+            delay = Duration::from_secs(1);
+        }
+        log(&format!("disconnected: {why}; reconnecting in {}s", delay.as_secs()));
+        let _ = proxy.send_event(UserEvent::Disconnected(why));
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(15));
+    }
+}
+
+/// Latency probes in flight: ids unique to this process (pongs go to every
+/// viewer of the server), sent times.
+struct Pings {
+    base: u64,
+    sent: Mutex<VecDeque<(u64, Instant)>>,
+    next: AtomicU64,
+    /// The server answers probes (1.3.1 and later).
+    answers: AtomicBool,
+}
+
+impl Default for Pings {
+    fn default() -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        // Below 2^53, so the ids survive JSON tools that use doubles.
+        let base = (((nanos as u64) ^ ((std::process::id() as u64) << 7)) & 0xF_FFFF) << 32;
+        Pings { base, sent: Mutex::new(VecDeque::new()), next: AtomicU64::new(0), answers: AtomicBool::new(false) }
+    }
+}
+
+impl Pings {
+    fn start(&self) -> u64 {
+        let id = self.base | (self.next.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF);
+        let mut q = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back((id, Instant::now()));
+        id
+    }
+
+    fn answered(&self, id: u64) -> Option<Duration> {
+        let mut q = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let i = q.iter().position(|&(x, _)| x == id)?;
+        let at = q[i].1;
+        q.drain(..=i);
+        self.answers.store(true, Ordering::Relaxed);
+        Some(at.elapsed())
+    }
+
+    /// How long the oldest unanswered probe has waited, if the server
+    /// answers probes.
+    fn overdue(&self) -> Option<Duration> {
+        if !self.answers.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.sent.lock().unwrap_or_else(|e| e.into_inner()).front().map(|&(_, at)| at.elapsed())
+    }
+}
+
+fn session(
+    link: &Link,
+    outbox: &Arc<Outbox>,
+    proxy: &EventLoopProxy<UserEvent>,
+    latest: &Arc<Mutex<Option<Frame>>>,
+    audio: Option<Arc<audio::Audio>>,
+) -> End {
+    let classify = |e: std::io::Error| {
+        let s = e.to_string();
+        if s.contains(net::CERT_MISMATCH) {
+            End::Fatal(format!(
+                "{s}.\n\nEither the server was reinstalled (get the new link with  facet-server link), \
+                 or someone is intercepting the connection."
+            ))
+        } else {
+            End::Retry(s)
+        }
+    };
+    log(&format!("connecting to {}", link.server));
+    let mut fonts = fontcache::FontCache::open();
+    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed()) {
+        Ok(v) => v,
+        Err(e) => return classify(e),
+    };
+    let view_sock = match view.sock.try_clone() {
+        Ok(s) => s,
+        Err(e) => return End::Retry(e.to_string()),
+    };
+    let mut z = match zstd::stream::read::Decoder::new(BufReader::with_capacity(1 << 16, view)) {
+        Ok(z) => z,
+        Err(e) => return End::Retry(e.to_string()),
+    };
+    if let Err(e) = facet::read_magic(&mut z) {
+        return match e.kind() {
+            std::io::ErrorKind::InvalidData => End::Fatal(e.to_string()),
+            std::io::ErrorKind::UnexpectedEof => End::Rejected,
+            _ => classify(e),
+        };
+    }
+    let input = match net::connect(link, "input", None, &[]) {
+        Ok(i) => i,
+        Err(e) => return classify(e),
+    };
+    outbox.set(Some(input));
+    // Nothing is held down yet, whatever an earlier connection left.
+    outbox.send(&json!({"t": "reset"}));
+    log("connected");
+    let _ = proxy.send_event(UserEvent::Connected);
+
+    // Pings keep NAT mappings and show the server this client is alive; a
+    // broken input link also ends the view, so both reconnect.
+    let alive = Arc::new(AtomicBool::new(true));
+    let pings = Arc::new(Pings::default());
+    {
+        let (alive1, outbox1) = (alive.clone(), outbox.clone());
+        let sock = view_sock.try_clone().ok();
+        thread::spawn(move || {
+            let (alive, outbox) = (alive1, outbox1);
+            while alive.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(500));
+                if !outbox.connected() {
+                    if let Some(s) = &sock {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    return;
+                }
+            }
+        });
+        let (alive2, outbox2, pings2, proxy2) = (alive.clone(), outbox.clone(), pings.clone(), proxy.clone());
+        thread::spawn(move || {
+            let (alive, outbox, pings) = (alive2, outbox2, pings2);
+            let mut next = Instant::now();
+            while alive.load(Ordering::Relaxed) {
+                if Instant::now() >= next {
+                    next = Instant::now() + PING_EVERY;
+                    // A stalled link shows as a growing latency.
+                    if let Some(d) = pings.overdue().filter(|d| *d > PING_EVERY) {
+                        let _ = proxy2.send_event(UserEvent::Latency(Some(d)));
+                    }
+                    let id = pings.start();
+                    outbox.send(&json!({"t": "ping", "id": id}));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let fatal: Arc<Mutex<Option<String>>> = Arc::default();
+    {
+        let (tx, proxy, fatal, outbox, pings) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
+        thread::Builder::new()
+            .name("net".into())
+            .spawn(move || {
+                let mut downloads = files::Downloads::default();
+                let mut videos = video::Videos::default();
+                let result = (|| -> std::io::Result<()> {
+                    loop {
+                        let mut kind = [0u8; 1];
+                        if let Err(e) = z.read_exact(&mut kind) {
+                            return match e.kind() {
+                                std::io::ErrorKind::UnexpectedEof => Ok(()),
+                                _ => Err(e),
+                            };
+                        }
+                        let Some(payload) = facet::read_chunk(&mut z)? else { return Ok(()) };
+                        let msg = match kind[0] {
+                            KIND_RECORD => EngineMsg::Record(facet::decode_record(&payload)?),
+                            KIND_IMAGE if payload.len() > 8 => {
+                                let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                match facet::decode_webp_bgra(&payload[8..]) {
+                                    Some(px) => EngineMsg::Image(key, Arc::new(px)),
+                                    None => {
+                                        log(&format!("image {key:x}: undecodable WebP"));
+                                        continue;
+                                    }
+                                }
+                            }
+                            KIND_FONT_DATA if payload.len() > 32 => {
+                                let hash: [u8; 32] = payload[..32].try_into().unwrap();
+                                fonts.store(hash, payload[32..].to_vec());
+                                continue;
+                            }
+                            KIND_FONT if payload.len() >= 40 => {
+                                let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                let hash: [u8; 32] = payload[8..40].try_into().unwrap();
+                                match fonts.get(&hash) {
+                                    Some(data) => EngineMsg::Font(id, data),
+                                    None => {
+                                        log(&format!("font {id}: not cached and not sent by the server"));
+                                        continue;
+                                    }
+                                }
+                            }
+                            KIND_EVENT => {
+                                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+                                let ev = match v["t"].as_str().unwrap_or("") {
+                                    "title" | "popups" | "log" | "replay" | "live" => {
+                                        EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
+                                    }
+                                    "clip" => {
+                                        let _ = proxy.send_event(UserEvent::Clip(v["s"].as_str().unwrap_or("").into()));
+                                        continue;
+                                    }
+                                    "cursor" => {
+                                        let _ = proxy.send_event(UserEvent::Cursor(v["c"].as_u64().unwrap_or(0) as u32));
+                                        continue;
+                                    }
+                                    "pick" => {
+                                        let _ = proxy.send_event(UserEvent::Pick(v));
+                                        continue;
+                                    }
+                                    "fullscreen" => {
+                                        let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
+                                        continue;
+                                    }
+                                    "pong" => {
+                                        if let Some(rtt) = v["id"].as_u64().and_then(|id| pings.answered(id)) {
+                                            let _ = proxy.send_event(UserEvent::Latency(Some(rtt)));
+                                        }
+                                        continue;
+                                    }
+                                    "error" => {
+                                        *fatal.lock().unwrap() = Some(v["s"].as_str().unwrap_or("server error").into());
+                                        return Ok(());
+                                    }
+                                    _ => continue, // "ping" and events of newer servers
+                                };
+                                ev
+                            }
+                            KIND_AUDIO => {
+                                if let Some(a) = &audio {
+                                    a.push(payload);
+                                }
+                                continue;
+                            }
+                            KIND_VIDEO => {
+                                match videos.handle(&payload, || {
+                                    outbox.send(&json!({"t": "keyframe"}));
+                                }) {
+                                    Some(planes) => EngineMsg::Video(planes),
+                                    None => continue,
+                                }
+                            }
+                            KIND_FILE => {
+                                if let Some(path) = downloads.handle(&payload) {
+                                    let _ = proxy.send_event(UserEvent::Downloaded(path));
+                                }
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        if tx.send(msg).is_err() {
+                            return Ok(());
+                        }
+                    }
+                })();
+                let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));
+            })
+            .unwrap_or_else(|e| fail(format!("network thread: {e}")));
+    }
+    let why = engine(tx, rx, proxy, latest);
+    alive.store(false, Ordering::Relaxed);
+    let _ = view_sock.shutdown(std::net::Shutdown::Both);
+    if let Some(msg) = fatal.lock().unwrap().take() {
+        return End::Fatal(msg);
+    }
+    End::Retry(why)
+}
+
+/// Applies records to the WebRender session and publishes composed frames
+/// (window plus popups). Returns why the stream ended.
+fn engine(
+    tx: mpsc::Sender<EngineMsg>,
+    rx: mpsc::Receiver<EngineMsg>,
+    proxy: &EventLoopProxy<UserEvent>,
+    latest: &Arc<Mutex<Option<Frame>>>,
+) -> String {
+    let mut records = 0usize;
+    let mut first_frame = true;
+    let mut session = Session::new(tx);
+    let mut last_view = None;
+    let mut dirty = Vec::new();
+    // Open popups as reported by the browser: (x, y, w, h) in window pixels.
+    let mut popups: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut popup_docs: Vec<Option<DocumentId>> = Vec::new();
+    let mut frames: HashMap<DocumentId, Frame> = HashMap::new();
+    // Between the server's "replay" and "live": the records are the session's
+    // past. They are applied but not drawn, so the client gets to the present
+    // as fast as the data arrives and shows no outdated pictures.
+    let mut catching_up = false;
+    // Video statistics, logged every 10 s while video plays.
+    let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
+    loop {
+        let Ok(first) = rx.recv() else { return "engine stopped".into() };
+        // Apply everything that is already queued before rendering, so a burst
+        // of records costs one frame instead of one per record.
+        let mut msg = Some(first);
+        let mut changed = false;
+        let deadline = Instant::now() + Duration::from_millis(30);
+        while let Some(m) = msg.take() {
+            match m {
+                EngineMsg::Record(rec) => {
+                    records += 1;
+                    if records == 1 {
+                        log("first record received");
+                    }
+                    session.apply(rec)
+                }
+                EngineMsg::FrameReady(doc) => {
+                    if !dirty.contains(&doc) {
+                        dirty.push(doc);
+                    }
+                }
+                EngineMsg::Image(key, px) => session.image(key, px),
+                EngineMsg::Font(id, data) => session.font(id, data),
+                EngineMsg::Video(planes) => {
+                    video_in += 1;
+                    session.video(planes)
+                }
+                EngineMsg::Event(line) => {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                    match v["t"].as_str() {
+                        Some("title") => {
+                            let _ = proxy.send_event(UserEvent::Title(v["s"].as_str().unwrap_or("").to_owned()));
+                        }
+                        Some("log") => log(&format!("browser: {}", v["s"].as_str().unwrap_or(""))),
+                        Some("replay") => {
+                            catching_up = true;
+                            let _ = proxy.send_event(UserEvent::Loading(true));
+                        }
+                        Some("live") => {
+                            catching_up = false;
+                            log(&format!("caught up after {records} records"));
+                            let _ = proxy.send_event(UserEvent::Loading(false));
+                            // Draw every document's current frame now.
+                            for doc in session.docs() {
+                                if !dirty.contains(&doc) {
+                                    dirty.push(doc);
+                                }
+                            }
+                            changed = true;
+                        }
+                        Some("popups") => {
+                            let n = |p: &serde_json::Value, k: &str| p[k].as_f64().unwrap_or(0.0) as i32;
+                            popups = v["list"]
+                                .as_array()
+                                .map(|l| l.iter().map(|p| (n(p, "x"), n(p, "y"), n(p, "w"), n(p, "h"))).collect())
+                                .unwrap_or_default();
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                EngineMsg::Closed(err) => return err.unwrap_or_else(|| "the server closed the connection".into()),
+            }
+            if Instant::now() < deadline {
+                msg = rx.try_recv().ok();
+            }
+        }
+        let main = session.main_doc();
+        if let Some(main) = main {
+            let view = session.view(main).map(|r| r.size());
+            if view != last_view {
+                last_view = view;
+                if let Some(v) = view {
+                    log(&format!("browser view {}x{}", v.width, v.height));
+                }
+            }
+        }
+        // Match popups to documents (a popup's document may show up after
+        // the browser reports it, so this is redone every round).
+        let mut assigned: Vec<Option<DocumentId>> = Vec::new();
+        for &(_, _, w, h) in &popups {
+            let taken: Vec<DocumentId> = assigned.iter().flatten().copied().collect();
+            assigned.push(session.find_popup_doc(w, h, &taken));
+        }
+        if assigned != popup_docs {
+            for doc in assigned.iter().flatten() {
+                if !popup_docs.contains(&Some(*doc)) && !dirty.contains(doc) {
+                    dirty.push(*doc);
+                }
+            }
+            popup_docs = assigned;
+            changed = true;
+        }
+        for doc in dirty.drain(..) {
+            let wanted = !catching_up && (Some(doc) == main || popup_docs.contains(&Some(doc)));
+            if let Some(frame) = session.frame_ready(doc, wanted) {
+                frames.insert(doc, frame);
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let Some(base) = main.and_then(|m| frames.get(&m)) else { continue };
+        let mut out = base.clone();
+        for (&(x, y, _, _), doc) in popups.iter().zip(&popup_docs) {
+            if let Some(f) = doc.and_then(|d| frames.get(&d)) {
+                overlay(&mut out, f, x, y);
+            }
+        }
+        if first_frame {
+            first_frame = false;
+            log(&format!("first frame rendered: {}x{} after {records} records", out.width, out.height));
+        }
+        *latest.lock().unwrap() = Some(out);
+        let _ = proxy.send_event(UserEvent::Frame);
+        shown += 1;
+        let secs = stats_at.elapsed().as_secs_f32();
+        if secs >= 10.0 {
+            if video_in > 0 {
+                log(&format!("video: {:.1} frames/s received, {:.1} frames/s shown", video_in as f32 / secs, shown as f32 / secs));
+            }
+            (video_in, shown, stats_at) = (0, 0, Instant::now());
+        }
+    }
+}
+
+/// Draws `top` over `base` with its top-left corner at (x, y), clipped.
+fn overlay(base: &mut Frame, top: &Frame, x: i32, y: i32) {
+    let (bw, bh) = (base.width as i32, base.height as i32);
+    let (tw, th) = (top.width as i32, top.height as i32);
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + tw).min(bw), (y + th).min(bh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for by in y0..y1 {
+        let ty = by - y;
+        let src = &top.pixels[(ty * tw + (x0 - x)) as usize..(ty * tw + (x1 - x)) as usize];
+        base.pixels[(by * bw + x0) as usize..(by * bw + x1) as usize].copy_from_slice(src);
+    }
+}
+
+struct Input {
+    outbox: Arc<Outbox>,
+    pos: PhysicalPosition<f64>,
+    modifiers: ModifiersState,
+    buttons: u32,
+    last_click: Option<(Instant, PhysicalPosition<f64>, u32, u32)>,
+    last_key_text: Option<(Instant, String)>,
+    placement: Placement,
+    /// Device pixels per CSS pixel of the browser (the client's scale
+    /// factor with `hidpi`, else 1).
+    dpr: f64,
+    /// Keys the browser has seen go down and not up: code -> key.
+    held: HashMap<String, String>,
+    /// Keyboard diagnostics written to the log so far (capped).
+    key_notes: u32,
+}
+
+impl Input {
+    fn send(&mut self, v: serde_json::Value) {
+        self.outbox.send(&v);
+    }
+
+    fn mods(&self) -> u32 {
+        let m = self.modifiers;
+        let (ctrl, meta) = if MAC { (m.control_key() || m.super_key(), false) } else { (m.control_key(), m.super_key()) };
+        (m.alt_key() as u32) | (ctrl as u32) << 1 | (m.shift_key() as u32) << 2 | (meta as u32) << 3
+    }
+
+    /// Window position -> browser window position (CSS pixels).
+    fn remote_pos(&self) -> (f64, f64) {
+        let p = self.placement;
+        let s = p.scale * self.dpr;
+        (((self.pos.x - p.ox) / s).max(0.0), ((self.pos.y - p.oy) / s).max(0.0))
+    }
+
+    fn mouse(&mut self, t: &str, button: u32, clicks: u32) {
+        let ((x, y), m, bs) = (self.remote_pos(), self.mods(), self.buttons);
+        self.send(json!({"t": t, "x": x, "y": y, "b": button, "c": clicks, "m": m, "bs": bs}));
+    }
+
+    /// Logs keyboard events that explain stuck or missing keys, without
+    /// recording what is typed: modifier and named keys, synthetic events,
+    /// focus changes and input-method commit lengths.
+    fn key_note(&mut self, s: impl FnOnce() -> String) {
+        if self.key_notes < 300 {
+            self.key_notes += 1;
+            log(&format!("input: {}", s()));
+        }
+    }
+
+    /// The window lost focus: whatever is still held will never see its
+    /// release here (Alt+Tab, Win key, a dialog), so release it in the
+    /// browser now. Modifiers go up "quietly" so a lone Alt release does not
+    /// toggle the browser's menu bar.
+    fn release_all(&mut self) {
+        let held: Vec<(String, String)> = self.held.drain().collect();
+        if !held.is_empty() {
+            self.key_note(|| format!("focus lost: releasing {:?}", held.iter().map(|(c, _)| c).collect::<Vec<_>>()));
+        }
+        for (code, key) in held {
+            self.send(json!({"t": "ku", "key": key, "code": code, "rep": false, "quiet": true}));
+        }
+        for (b, bit) in [(0, 1), (2, 2), (1, 4), (3, 8), (4, 16)] {
+            if self.buttons & bit != 0 {
+                self.buttons &= !bit;
+                self.mouse("mu", b, 1);
+            }
+        }
+        self.modifiers = ModifiersState::empty();
+    }
+}
+
+/// DOM `code` from winit's physical key (names mostly coincide).
+fn dom_code(key: PhysicalKey) -> String {
+    match key {
+        PhysicalKey::Code(c) => {
+            let s = format!("{c:?}");
+            s.replace("Super", "Meta")
+        }
+        PhysicalKey::Unidentified(_) => String::new(),
+    }
+}
+
+/// DOM `key` from winit's logical key.
+fn dom_key(key: &Key) -> String {
+    match key {
+        Key::Character(s) => s.to_string(),
+        Key::Named(NamedKey::Space) => " ".into(),
+        Key::Named(NamedKey::Super) => "Meta".into(),
+        Key::Named(n) => format!("{n:?}"),
+        Key::Dead(_) => "Dead".into(),
+        Key::Unidentified(_) => "Unidentified".into(),
+    }
+}
+
+/// The system cursor for Gecko's `nsCursor` (widget/nsIWidget.h order);
+/// `None` hides the cursor.
+fn cursor_icon(c: u32) -> Option<CursorIcon> {
+    use CursorIcon::*;
+    Some(match c {
+        1 => Wait,
+        2 => Text,
+        3 => Pointer,
+        4 => NResize,
+        5 => SResize,
+        6 => WResize,
+        7 => EResize,
+        8 => NwResize,
+        9 => SeResize,
+        10 => NeResize,
+        11 => SwResize,
+        12 => Crosshair,
+        13 => Move,
+        14 => Help,
+        15 => Copy,
+        16 => Alias,
+        17 => ContextMenu,
+        18 => Cell,
+        19 => Grab,
+        20 => Grabbing,
+        21 => Progress,
+        22 => ZoomIn,
+        23 => ZoomOut,
+        24 => NotAllowed,
+        25 => ColResize,
+        26 => RowResize,
+        27 => NoDrop,
+        28 => VerticalText,
+        29 => AllScroll,
+        30 => NeswResize,
+        31 => NwseResize,
+        32 => NsResize,
+        33 => EwResize,
+        34 => return None,
+        _ => Default,
+    })
+}
+
+struct App {
+    proxy: EventLoopProxy<UserEvent>,
+    link: Option<Link>,
+    latest: Arc<Mutex<Option<Frame>>>,
+    input: Input,
+    initial: (u32, u32),
+    window: Option<Arc<Window>>,
+    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    /// Start in borderless fullscreen instead of a maximized window.
+    start_fullscreen: bool,
+    /// `--width/--height` given: start with that window size, not maximized.
+    sized: bool,
+    hidpi: bool,
+    audio: bool,
+    /// Window size not yet sent to the browser, and when it was last changed.
+    pending_resize: Option<(PhysicalSize<u32>, Instant)>,
+    /// Size (CSS pixels) and scale (percent) last sent to the browser.
+    sent_size: Option<(u32, u32, u32)>,
+    /// Until this time, maximize again if the window manager undoes it
+    /// (Wine restores a window maximized before it was mapped).
+    keep_maximized: Option<Instant>,
+    clipboard: Option<arboard::Clipboard>,
+    /// The clipboard text both sides are known to have.
+    last_clip: Option<String>,
+    /// The page asked for fullscreen (so leaving it ends ours).
+    page_fullscreen: bool,
+    page_title: String,
+    status: Option<String>,
+    /// Show the latency in the title (`latency = no` turns it off).
+    show_latency: bool,
+    latency: Option<Duration>,
+    latency_log: LatencyLog,
+}
+
+fn fmt_latency(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms >= 1000 {
+        format!("{:.1} s", d.as_secs_f64())
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// Logs a summary of the measured latencies once a minute.
+#[derive(Default)]
+struct LatencyLog {
+    ms: Vec<u32>,
+    since: Option<Instant>,
+}
+
+impl LatencyLog {
+    fn add(&mut self, d: Duration) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.ms.push(d.as_millis().min(u32::MAX as u128) as u32);
+        if since.elapsed() >= Duration::from_secs(60) {
+            self.ms.sort_unstable();
+            let n = self.ms.len();
+            log(&format!(
+                "latency over {n} probes: min {} ms, median {} ms, max {} ms",
+                self.ms[0],
+                self.ms[n / 2],
+                self.ms[n - 1]
+            ));
+            self.ms.clear();
+            self.since = Some(Instant::now());
+        }
+    }
+}
+
+/// How long the window size must settle before the browser follows it.
+/// Each browser resize relayouts and resends the whole scene.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
+impl App {
+    fn window_resized(&mut self, size: PhysicalSize<u32>) {
+        // Minimized windows report 0x0; keep the browser as it is.
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.pending_resize = Some((size, Instant::now()));
+    }
+
+    /// Sends a settled window size to the browser (the server keeps it
+    /// inside the fingerprint's screen).
+    fn flush_resize(&mut self, el: &ActiveEventLoop) {
+        let Some((size, at)) = self.pending_resize else { return };
+        let due = at + RESIZE_SETTLE;
+        if Instant::now() < due {
+            el.set_control_flow(ControlFlow::WaitUntil(due));
+            return;
+        }
+        el.set_control_flow(ControlFlow::Wait);
+        if !self.input.outbox.connected() {
+            return; // sent once connected
+        }
+        self.pending_resize = None;
+        let dpr = self.input.dpr;
+        let (w, h) = ((size.width as f64 / dpr).round() as u32, (size.height as f64 / dpr).round() as u32);
+        let sent = (w, h, (dpr * 100.0).round() as u32);
+        if self.sent_size != Some(sent) {
+            self.sent_size = Some(sent);
+            log(&format!("browser window -> {w}x{h} at scale {dpr}"));
+            self.input.send(json!({"t": "resize", "w": w, "h": h, "scale": dpr}));
+        }
+    }
+
+    fn update_title(&self) {
+        let Some(w) = &self.window else { return };
+        let page = if self.page_title.is_empty() { APP } else { &self.page_title };
+        let labelled;
+        let page = match LABEL.get() {
+            Some(l) => {
+                labelled = format!("{page} · {l}");
+                labelled.as_str()
+            }
+            None => page,
+        };
+        let ms;
+        let page = match self.latency.filter(|_| self.show_latency) {
+            Some(d) => {
+                ms = format!("{page} · {}", fmt_latency(d));
+                ms.as_str()
+            }
+            None => page,
+        };
+        match &self.status {
+            Some(s) => w.set_title(&format!("{page} — {s}")),
+            None => w.set_title(page),
+        }
+    }
+
+    /// Local clipboard -> browser, when it changed (checked when the window
+    /// gets focus, i.e. after the user copied something elsewhere).
+    fn push_clipboard(&mut self) {
+        let Some(cb) = self.clipboard.as_mut() else { return };
+        let text = match cb.get_text() {
+            Ok(t) => t,
+            Err(arboard::Error::ContentNotAvailable) => return,
+            Err(e) => {
+                log(&format!("clipboard read: {e}"));
+                return;
+            }
+        };
+        if self.last_clip.as_ref() != Some(&text) && text.len() <= 1 << 20 && self.input.outbox.connected() {
+            log(&format!("clipboard -> browser ({} chars)", text.chars().count()));
+            self.input.send(json!({"t": "clip", "s": text}));
+            self.last_clip = Some(text);
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.flush_resize(el);
+    }
+
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        // Restored (unmaximized) size: --width/--height, or 80% of the screen.
+        let size = match el.primary_monitor().map(|m| m.size()) {
+            Some(m) if !self.sized => PhysicalSize::new(m.width * 4 / 5, m.height * 4 / 5),
+            _ => PhysicalSize::new(self.initial.0, self.initial.1),
+        };
+        let mut attrs = Window::default_attributes().with_title(APP).with_inner_size(size);
+        if self.start_fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else if !self.sized {
+            attrs = attrs.with_maximized(true);
+        }
+        let window = Arc::new(el.create_window(attrs).unwrap_or_else(|e| fail(format!("window: {e}"))));
+        window.set_ime_allowed(true);
+        if !self.start_fullscreen && !self.sized {
+            // Some window managers ignore the creation-time attribute.
+            window.set_maximized(true);
+            self.keep_maximized = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if self.hidpi {
+            self.input.dpr = window.scale_factor();
+        }
+        log(&format!(
+            "window created: inner {:?}, maximized {}, scale factor {}, monitor {:?}",
+            window.inner_size(),
+            window.is_maximized(),
+            window.scale_factor(),
+            window.current_monitor().map(|m| m.size())
+        ));
+        let ctx = softbuffer::Context::new(window.clone()).unwrap_or_else(|e| fail(format!("softbuffer: {e}")));
+        self.surface = Some(softbuffer::Surface::new(&ctx, window.clone()).unwrap_or_else(|e| fail(format!("surface: {e}"))));
+        self.window_resized(window.inner_size());
+        self.window = Some(window);
+        self.status = Some("connecting…".into());
+        self.update_title();
+        let link = self.link.take().unwrap();
+        let (outbox, proxy, latest) = (self.input.outbox.clone(), self.proxy.clone(), self.latest.clone());
+        let audio = self.audio.then(audio::Audio::start);
+        // WebRender/SWGL use deep stacks; Windows threads default to 1-2 MB.
+        thread::Builder::new()
+            .name("engine".into())
+            .stack_size(64 << 20)
+            .spawn(move || connection(link, outbox, proxy, latest, audio))
+            .unwrap_or_else(|e| fail(format!("engine thread: {e}")));
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
+        let Some(window) = self.window.clone() else { return };
+        match event {
+            UserEvent::Frame => window.request_redraw(),
+            UserEvent::Title(t) => {
+                self.page_title = t;
+                self.update_title();
+            }
+            UserEvent::Connected => {
+                self.status = None;
+                self.update_title();
+                // A new browser run (or server) does not know our size.
+                self.sent_size = None;
+                self.window_resized(window.inner_size());
+                if let Some((s, _)) = self.pending_resize {
+                    self.pending_resize = Some((s, Instant::now() - RESIZE_SETTLE));
+                }
+                if window.has_focus() {
+                    self.push_clipboard();
+                }
+            }
+            UserEvent::Loading(on) => {
+                self.status = on.then(|| "loading…".to_owned());
+                self.update_title();
+            }
+            UserEvent::Latency(d) => {
+                // Round to what is shown, so the title changes only when
+                // the text does.
+                let shown = |d: Option<Duration>| d.map(fmt_latency);
+                if shown(d) != shown(self.latency) {
+                    self.latency = d;
+                    self.update_title();
+                }
+                if let Some(d) = d {
+                    self.latency_log.add(d);
+                }
+            }
+            UserEvent::Disconnected(why) => {
+                self.latency = None;
+                self.status = Some(format!("reconnecting… ({why})"));
+                self.update_title();
+                self.input.held.clear();
+                self.input.buttons = 0;
+            }
+            UserEvent::Fatal(msg) => {
+                el.exit();
+                fail(msg);
+            }
+            UserEvent::Clip(text) => {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    if let Err(e) = cb.set_text(text.clone()) {
+                        log(&format!("clipboard: {e}"));
+                    }
+                    self.last_clip = Some(text);
+                }
+            }
+            UserEvent::Cursor(c) => match cursor_icon(c) {
+                Some(icon) => {
+                    window.set_cursor_visible(true);
+                    window.set_cursor(icon);
+                }
+                None => window.set_cursor_visible(false),
+            },
+            UserEvent::Pick(req) => {
+                let outbox = self.input.outbox.clone();
+                thread::spawn(move || files::pick_and_upload(outbox, req));
+            }
+            UserEvent::Fullscreen(on) => {
+                if on && window.fullscreen().is_none() {
+                    self.page_fullscreen = true;
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                } else if !on && self.page_fullscreen {
+                    self.page_fullscreen = false;
+                    window.set_fullscreen(None);
+                }
+            }
+            UserEvent::Downloaded(path) => {
+                log(&format!("downloaded {}", path.display()));
+                window.request_user_attention(Some(UserAttentionType::Informational));
+                self.status = Some(format!("downloaded {}", path.file_name().unwrap_or_default().to_string_lossy()));
+                self.update_title();
+                let (proxy, status) = (self.proxy.clone(), self.status.clone().unwrap_or_default());
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(6));
+                    let _ = proxy.send_event(UserEvent::ClearStatus(status));
+                });
+            }
+            UserEvent::ClearStatus(s) => {
+                if self.status.as_deref() == Some(s.as_str()) {
+                    self.status = None;
+                    self.update_title();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
+                if let (Some(until), Some(w)) = (self.keep_maximized, &self.window) {
+                    if Instant::now() < until && !w.is_maximized() {
+                        self.keep_maximized = None;
+                        log("window was restored by the window manager; maximizing again");
+                        w.set_maximized(true);
+                    }
+                }
+                self.window_resized(size);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if self.hidpi {
+                    self.input.dpr = scale_factor;
+                    if let Some(w) = &self.window {
+                        self.window_resized(w.inner_size());
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => self.present(),
+            WindowEvent::ModifiersChanged(m) => self.input.modifiers = m.state(),
+            WindowEvent::Focused(focused) => {
+                self.input.key_note(|| format!("window {}", if focused { "focused" } else { "lost focus" }));
+                if focused {
+                    self.push_clipboard();
+                } else {
+                    self.input.release_all();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.pos = position;
+                self.input.mouse("mm", 0, 0);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (b, bit) = match button {
+                    MouseButton::Left => (0, 1),
+                    MouseButton::Middle => (1, 4),
+                    MouseButton::Right => (2, 2),
+                    MouseButton::Back => (3, 8),
+                    MouseButton::Forward => (4, 16),
+                    MouseButton::Other(_) => return,
+                };
+                let now = Instant::now();
+                let pos = self.input.pos;
+                if state == ElementState::Pressed {
+                    self.input.buttons |= bit;
+                    let clicks = match self.input.last_click {
+                        Some((t, p, lb, n))
+                            if lb == b && now - t < Duration::from_millis(500) && (p.x - pos.x).abs() < 4.0 && (p.y - pos.y).abs() < 4.0 =>
+                        {
+                            n % 3 + 1
+                        }
+                        _ => 1,
+                    };
+                    self.input.last_click = Some((now, pos, b, clicks));
+                    self.input.mouse("md", b, clicks);
+                } else {
+                    self.input.buttons &= !bit;
+                    let clicks = self.input.last_click.map_or(1, |c| c.3);
+                    self.input.mouse("mu", b, clicks);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy, mode) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 3.0, -y as f64 * 3.0, 1),
+                    MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y, 0),
+                };
+                let ((x, y), m) = (self.input.remote_pos(), self.input.mods());
+                self.input.send(json!({"t": "wh", "x": x, "y": y, "dx": dx, "dy": dy, "mode": mode, "m": m}));
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.logical_key == Key::Named(NamedKey::F11)
+                    || (MAC && self.input.modifiers.super_key() && event.logical_key == Key::Character("q".into())) =>
+            {
+                if event.state != ElementState::Pressed || event.repeat {
+                    return;
+                }
+                if event.logical_key != Key::Named(NamedKey::F11) {
+                    el.exit(); // Cmd+Q quits the client, not the remote browser
+                    return;
+                }
+                // F11 is the client's own fullscreen toggle (the browser
+                // follows the new window size like any other resize).
+                if let Some(w) = &self.window {
+                    let full = w.fullscreen().is_some();
+                    w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+                    self.page_fullscreen = false;
+                    log(&format!("fullscreen {}", if full { "off" } else { "on" }));
+                }
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                let down = event.state == ElementState::Pressed;
+                let mut key = dom_key(&event.logical_key);
+                let mut code = dom_code(event.physical_key);
+                if MAC && key == "Meta" {
+                    key = "Control".into();
+                    code = code.replace("Meta", "Control");
+                }
+                let id = if code.is_empty() { key.clone() } else { code.clone() };
+                // Paste: make sure the browser has the current local
+                // clipboard first (focus changes are not always reported).
+                let m = self.input.modifiers;
+                let paste_mod = if MAC { m.super_key() } else { m.control_key() };
+                if down
+                    && !is_synthetic
+                    && ((paste_mod && code == "KeyV") || (m.shift_key() && code == "Insert"))
+                {
+                    self.push_clipboard();
+                }
+                if matches!(event.logical_key, Key::Named(_)) || is_synthetic {
+                    self.input.key_note(|| {
+                        format!("key {} {key} ({code}){}{}", if down { "down" } else { "up" },
+                            if event.repeat { " repeat" } else { "" }, if is_synthetic { " synthetic" } else { "" })
+                    });
+                }
+                if is_synthetic {
+                    // Windows reports keys held while the window gains focus
+                    // as synthetic presses (ignored: they were pressed
+                    // elsewhere), and releases on focus loss as synthetic
+                    // releases (forwarded quietly; Focused(false) also
+                    // releases everything).
+                    if !down && self.input.held.remove(&id).is_some() {
+                        self.input.send(json!({"t": "ku", "key": key, "code": code, "rep": false, "quiet": true}));
+                    }
+                    return;
+                }
+                if down {
+                    if let Some(text) = &event.text {
+                        self.input.last_key_text = Some((Instant::now(), text.to_string()));
+                    }
+                    self.input.held.insert(id, key.clone());
+                } else if self.input.held.remove(&id).is_none() {
+                    // Already released (focus loss) or pressed outside the
+                    // window: the browser never saw it go down. A lone Alt
+                    // release would turn on its menu bar's keyboard mode.
+                    self.input.key_note(|| format!("key up {key} ({code}) not forwarded: not down in the browser"));
+                    return;
+                }
+                self.input.send(json!({
+                    "t": if down { "kd" } else { "ku" },
+                    "key": key,
+                    "code": code,
+                    "rep": event.repeat,
+                }));
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                // Some platforms report plain typing both as a key and as a
+                // commit; the key event already typed it.
+                let dup = matches!(&self.input.last_key_text,
+                    Some((t, s)) if *s == text && t.elapsed() < Duration::from_millis(100));
+                self.input.key_note(|| format!("ime commit of {} chars{}", text.chars().count(), if dup { " (duplicate of a key, skipped)" } else { "" }));
+                if !dup && !text.is_empty() {
+                    self.input.send(json!({"t": "text", "s": text}));
+                }
+            }
+            WindowEvent::Ime(Ime::Enabled) => self.input.key_note(|| "ime enabled".into()),
+            WindowEvent::Ime(Ime::Disabled) => self.input.key_note(|| "ime disabled".into()),
+            _ => {}
+        }
+    }
+}
+
+/// Where the remote frame sits in the window: `local = remote * scale + offset`.
+#[derive(Clone, Copy)]
+struct Placement {
+    scale: f64,
+    ox: f64,
+    oy: f64,
+}
+
+impl Placement {
+    fn fit(win: (usize, usize), frame: (usize, usize)) -> Self {
+        let scale = (win.0 as f64 / frame.0 as f64).min(win.1 as f64 / frame.1 as f64).min(1.0);
+        let ox = ((win.0 as f64 - frame.0 as f64 * scale) / 2.0).max(0.0).floor();
+        let oy = ((win.1 as f64 - frame.1 as f64 * scale) / 2.0).max(0.0).floor();
+        Placement { scale, ox, oy }
+    }
+}
+
+const BACKGROUND: u32 = 0x0020_2124;
+
+/// Copies `f` into `buf` (window-sized) at `p`, area-averaged when scaled down.
+fn blit(buf: &mut [u32], w: usize, h: usize, f: &Frame, p: Placement) {
+    buf.fill(BACKGROUND);
+    let (fw, fh) = (f.width as usize, f.height as usize);
+    let dw = ((fw as f64 * p.scale).round() as usize).min(w);
+    let dh = ((fh as f64 * p.scale).round() as usize).min(h);
+    let (ox, oy) = (p.ox as usize, p.oy as usize);
+    if p.scale >= 1.0 {
+        for y in 0..dh.min(h - oy) {
+            let n = dw.min(w - ox);
+            buf[(oy + y) * w + ox..(oy + y) * w + ox + n].copy_from_slice(&f.pixels[y * fw..y * fw + n]);
+        }
+        return;
+    }
+    // Area-averaging downscale: every destination pixel is the weighted mean
+    // of the source pixels it covers. Bilinear sampling skips source pixels
+    // when shrinking, which makes text jagged and blurry.
+    let cols = spans(fw, dw, p.scale);
+    let rows = spans(fh, dh, p.scale);
+    let n = dw.min(w - ox);
+    let mut acc = vec![[0f32; 3]; n];
+    for (y, row_spans) in rows.iter().enumerate().take(h - oy) {
+        acc.iter_mut().for_each(|a| *a = [0.0; 3]);
+        for &(sy, wy) in row_spans {
+            let src = &f.pixels[sy * fw..(sy + 1) * fw];
+            for (a, col_spans) in acc.iter_mut().zip(&cols) {
+                let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
+                for &(sx, wx) in col_spans {
+                    let px = src[sx];
+                    r += ((px >> 16) & 0xff) as f32 * wx;
+                    g += ((px >> 8) & 0xff) as f32 * wx;
+                    b += (px & 0xff) as f32 * wx;
+                }
+                a[0] += r * wy;
+                a[1] += g * wy;
+                a[2] += b * wy;
+            }
+        }
+        let out = &mut buf[(oy + y) * w + ox..(oy + y) * w + ox + n];
+        for (d, a) in out.iter_mut().zip(&acc) {
+            let c = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
+            *d = c(a[0]) << 16 | c(a[1]) << 8 | c(a[2]);
+        }
+    }
+}
+
+/// For each of `dst` output pixels, the source pixels it covers and their
+/// weights (summing to 1) when `src` pixels are shrunk by `scale` (< 1).
+fn spans(src: usize, dst: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
+    (0..dst)
+        .map(|i| {
+            let (a, b) = ((i as f64 / scale).min(src as f64), ((i + 1) as f64 / scale).min(src as f64));
+            let mut v = Vec::new();
+            let mut j = a.floor() as usize;
+            while (j as f64) < b && j < src {
+                let cover = b.min(j as f64 + 1.0) - a.max(j as f64);
+                if cover > 0.0 {
+                    v.push((j, (cover / (b - a)) as f32));
+                }
+                j += 1;
+            }
+            if v.is_empty() {
+                v.push((src.saturating_sub(1).min(a as usize), 1.0));
+            }
+            v
+        })
+        .collect()
+}
+
+impl App {
+    fn present(&mut self) {
+        let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return };
+        let size = window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        if surface.resize(w, h).is_err() {
+            return;
+        }
+        let Ok(mut buf) = surface.buffer_mut() else { return };
+        let (w, h) = (size.width as usize, size.height as usize);
+        let latest = self.latest.lock().unwrap();
+        match latest.as_ref() {
+            Some(f) => {
+                let p = Placement::fit((w, h), (f.width as usize, f.height as usize));
+                self.input.placement = p;
+                blit(&mut buf, w, h, f, p);
+            }
+            None => buf.fill(BACKGROUND),
+        }
+        drop(latest);
+        let _ = buf.present();
+    }
+}
+
+pub const USAGE: &str = "usage: facet-client [facet://TOKEN@HOST:PORT?cert=...] [--width W --height H]
+                  [--title LABEL] [--set KEY=VALUE ...]
+       facet-client core [--dir DIR] [--controller 127.0.0.1:9095] [--secret SECRET]
+
+The link can also come from $FACET_LINK or facet-client.ini. --set overrides a
+setting of facet-client.ini (fullscreen, cleartype, clipboard, audio, hidpi).
+core runs the local HTTP API (no window) for other programs, see README.";
+
+fn main() {
+    diag::init();
+    facet::set_logger(|s| log(s));
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("core") {
+        args.next();
+        return headless::run(args.collect());
+    }
+    let mut link_arg = std::env::var("FACET_LINK").ok().filter(|l| !l.is_empty());
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    let (mut width, mut height) = (1280u32, 800u32);
+    let mut sized = false;
+    while let Some(a) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| fail(format!("{a} needs a value")));
+        match a.as_str() {
+            "--width" => (width, sized) = (val().parse().unwrap_or_else(|_| fail("--width".into())), true),
+            "--height" => (height, sized) = (val().parse().unwrap_or_else(|_| fail("--height".into())), true),
+            "--title" => {
+                let _ = LABEL.set(val());
+            }
+            "--set" => {
+                let kv = val();
+                let (k, v) = kv.split_once('=').unwrap_or_else(|| fail(format!("--set needs KEY=VALUE: {kv}")));
+                overrides.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+            "-V" | "--version" => {
+                println!("facet-client {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-h" | "--help" => {
+                println!("{}", USAGE);
+                return;
+            }
+            _ if a.starts_with("facet://") => link_arg = Some(a),
+            // macOS passes -psn_... to apps started from Finder on old systems.
+            _ if a.starts_with("-psn_") => {}
+            _ => fail(format!("unknown argument {a}")),
+        }
+    }
+    let mut cfg = config::Config::load();
+    // Command-line settings win over the file (not saved).
+    cfg.values.extend(overrides);
+    let link = match link_arg {
+        Some(l) => Link::parse(&l).unwrap_or_else(|| fail(format!("not a valid link: {l}"))),
+        None => match cfg.link() {
+            Some(Some(l)) => l,
+            Some(None) => fail(format!(
+                "The link in {} is not valid. Replace it with the line  facet-server link  prints.",
+                cfg.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+            )),
+            None => match config::first_run(&mut cfg) {
+                Some(l) => l,
+                None => std::process::exit(0),
+            },
+        },
+    };
+    let start_fullscreen = cfg.flag("fullscreen", false);
+    let cleartype = cfg.flag("cleartype", cfg!(windows));
+    let share_clipboard = cfg.flag("clipboard", true);
+    let hidpi = cfg.flag("hidpi", true);
+    let audio = cfg.flag("audio", true);
+    let show_latency = cfg.flag("latency", true);
+    facet::set_subpixel_text(cleartype);
+    log(&format!(
+        "settings: fullscreen {start_fullscreen}, cleartype {cleartype}, clipboard {share_clipboard}, hidpi {hidpi}, audio {audio}, latency {show_latency}"
+    ));
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap_or_else(|e| fail(format!("event loop: {e}")));
+    let clipboard = if share_clipboard {
+        arboard::Clipboard::new().map_err(|e| log(&format!("clipboard unavailable: {e}"))).ok()
+    } else {
+        None
+    };
+    let mut app = App {
+        proxy: event_loop.create_proxy(),
+        link: Some(link),
+        latest: Arc::new(Mutex::new(None)),
+        input: Input {
+            outbox: Arc::new(Outbox::default()),
+            pos: PhysicalPosition::new(0.0, 0.0),
+            modifiers: ModifiersState::empty(),
+            buttons: 0,
+            last_click: None,
+            last_key_text: None,
+            placement: Placement { scale: 1.0, ox: 0.0, oy: 0.0 },
+            dpr: 1.0,
+            held: HashMap::new(),
+            key_notes: 0,
+        },
+        initial: (width, height),
+        window: None,
+        surface: None,
+        start_fullscreen,
+        sized,
+        hidpi,
+        audio,
+        pending_resize: None,
+        sent_size: None,
+        keep_maximized: None,
+        clipboard,
+        last_clip: None,
+        page_fullscreen: false,
+        page_title: String::new(),
+        status: None,
+        show_latency,
+        latency: None,
+        latency_log: LatencyLog::default(),
+    };
+    event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
+    // Network and audio threads must not keep the process alive.
+    std::process::exit(0);
+}

@@ -5,7 +5,7 @@
 """Sets the name the browser shows in its own UI (error pages, settings,
 dialogs) by rewriting the branding strings in browser/omni.ja.
 
-    scripts/rebrand.py <browser dir> [--name "NVR Browser"]
+    scripts/rebrand.py <browser dir> [--name "Facet"]
 
 Only the visible brand strings change; the program, profile and file names
 stay, and web pages cannot read any of them (the user agent and the rest of
@@ -58,7 +58,7 @@ def open_jar(path: str) -> zipfile.ZipFile:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("browser", help="directory with the browser program")
-    ap.add_argument("--name", default="NVR Browser")
+    ap.add_argument("--name", default="Facet")
     a = ap.parse_args()
     if not re.fullmatch(r"[\w .+-]{1,40}", a.name):
         sys.exit("rebrand: --name: letters, digits, spaces and . + - only")

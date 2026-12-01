@@ -1,7 +1,7 @@
-# docker compose up -d && docker compose exec nvr nvr-entrypoint link
+# docker compose up -d && docker compose exec facet facet-entrypoint link
 services:
-  nvr:
-    image: ghcr.io/aidever/nvr-browser:latest
+  facet:
+    image: ghcr.io/aidever/facet:latest
     restart: unless-stopped
     shm_size: 2g
     # The browser saves its session on stop; give it time.
@@ -9,11 +9,11 @@ services:
     ports:
       - "7878:7878"
     environment:
-      NVR_OS: windows            # windows | macos | linux
-      # NVR_PROXY: http://user:pass@1.2.3.4:8080
-      # NVR_PUBLIC_HOST: 203.0.113.5   # default: detected
-      # NVR_START_URL: https://www.google.com
+      FACET_OS: windows            # windows | macos | linux
+      # FACET_PROXY: http://user:pass@1.2.3.4:8080
+      # FACET_PUBLIC_HOST: 203.0.113.5   # default: detected
+      # FACET_START_URL: https://www.google.com
     volumes:
-      - nvr-data:/var/lib/nvr
+      - facet-data:/var/lib/facet
 volumes:
-  nvr-data:
+  facet-data:

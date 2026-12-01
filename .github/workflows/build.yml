@@ -28,26 +28,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Tests
         run: |
-          cargo test --release -p nvr-proto -p nvr-server -p nvr-client
-          cargo test --release -p nvr-sdk --all-features
+          cargo test --release -p facet-proto -p facet-server -p facet-client
+          cargo test --release -p facet-sdk --all-features
       - name: Build Linux
-        run: cargo build --release -p nvr-server -p nvr-client
+        run: cargo build --release -p facet-server -p facet-client
       - name: Replay test (renders a recorded session with WebRender/SWGL)
-        run: scripts/replay-test.sh target/release/nvr-replay
+        run: scripts/replay-test.sh target/release/facet-replay
       - name: Build Windows client (static, no MinGW DLLs)
         run: scripts/build-windows-gnu.sh
       - name: Package
         run: |
           v=${GITHUB_REF_NAME#v}
           mkdir -p out
-          cp target/release/nvr-server out/nvr-server-linux-x86_64
-          tar czf out/nvr-client-linux-x86_64.tar.gz -C target/release nvr-client
-          mkdir -p win && cp target/x86_64-pc-windows-gnu/release/nvr-client.exe win/ && cp docs/client-ini-example.ini win/nvr-client.ini.example
-          (cd win && zip -q ../out/nvr-client-windows-x86_64.zip *)
+          cp target/release/facet-server out/facet-server-linux-x86_64
+          tar czf out/facet-client-linux-x86_64.tar.gz -C target/release facet-client
+          mkdir -p win && cp target/x86_64-pc-windows-gnu/release/facet-client.exe win/ && cp docs/client-ini-example.ini win/facet-client.ini.example
+          (cd win && zip -q ../out/facet-client-windows-x86_64.zip *)
           # The viewer bundled in the manager app (Tauri "externalBin").
           mkdir -p sidecar
-          cp target/release/nvr-client sidecar/nvr-client-x86_64-unknown-linux-gnu
-          cp target/x86_64-pc-windows-gnu/release/nvr-client.exe sidecar/nvr-client-x86_64-pc-windows-msvc.exe
+          cp target/release/facet-client sidecar/facet-client-x86_64-unknown-linux-gnu
+          cp target/x86_64-pc-windows-gnu/release/facet-client.exe sidecar/facet-client-x86_64-pc-windows-msvc.exe
       - uses: actions/upload-artifact@v4
         with:
           name: linux-windows
@@ -68,8 +68,8 @@ jobs:
       - name: Start and print version
         shell: pwsh
         run: |
-          Expand-Archive nvr-client-windows-x86_64.zip -DestinationPath c
-          $p = Start-Process c\nvr-client.exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          Expand-Archive facet-client-windows-x86_64.zip -DestinationPath c
+          $p = Start-Process c\facet-client.exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { exit 1 }
 
   macos:
@@ -87,22 +87,22 @@ jobs:
       - name: Tools
         run: brew install cmake nasm  # nasm: OpenH264 SIMD (x86_64 slice)
       - name: Tests
-        run: cargo test --release -p nvr-proto -p nvr-client
+        run: cargo test --release -p facet-proto -p facet-client
       - name: Replay test
         run: |
-          cargo build --release -p nvr-client --bin nvr-replay
-          scripts/replay-test.sh target/release/nvr-replay
+          cargo build --release -p facet-client --bin facet-replay
+          scripts/replay-test.sh target/release/facet-replay
       - name: Build
         run: |
           # The cmake crate used by opus does not pass the target arch to CMake.
-          CMAKE_OSX_ARCHITECTURES=arm64 cargo build --release -p nvr-client --target aarch64-apple-darwin
-          CMAKE_OSX_ARCHITECTURES=x86_64 cargo build --release -p nvr-client --target x86_64-apple-darwin
+          CMAKE_OSX_ARCHITECTURES=arm64 cargo build --release -p facet-client --target aarch64-apple-darwin
+          CMAKE_OSX_ARCHITECTURES=x86_64 cargo build --release -p facet-client --target x86_64-apple-darwin
       - name: Bundle
-        run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release/nvr-client target/x86_64-apple-darwin/release/nvr-client out
+        run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release/facet-client target/x86_64-apple-darwin/release/facet-client out
       - name: Sidecar
         run: |
           mkdir -p sidecar
-          lipo -create -output sidecar/nvr-client-universal-apple-darwin target/aarch64-apple-darwin/release/nvr-client target/x86_64-apple-darwin/release/nvr-client
+          lipo -create -output sidecar/facet-client-universal-apple-darwin target/aarch64-apple-darwin/release/facet-client target/x86_64-apple-darwin/release/facet-client
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -139,7 +139,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.sidecar }}
-          path: nvr-manager/binaries
+          path: facet-manager/binaries
       - name: System packages
         if: runner.os == 'Linux'
         run: |
@@ -150,28 +150,28 @@ jobs:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: nvr-manager -> target
+          workspaces: facet-manager -> target
       - name: Build
         shell: bash
-        working-directory: nvr-manager
+        working-directory: facet-manager
         run: |
           chmod +x binaries/* || true
           # A universal build also builds each architecture, which needs its own name.
-          if [ -e binaries/nvr-client-universal-apple-darwin ]; then
-            cp binaries/nvr-client-universal-apple-darwin binaries/nvr-client-aarch64-apple-darwin
-            cp binaries/nvr-client-universal-apple-darwin binaries/nvr-client-x86_64-apple-darwin
+          if [ -e binaries/facet-client-universal-apple-darwin ]; then
+            cp binaries/facet-client-universal-apple-darwin binaries/facet-client-aarch64-apple-darwin
+            cp binaries/facet-client-universal-apple-darwin binaries/facet-client-x86_64-apple-darwin
           fi
           npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
       - name: Collect
         shell: bash
         run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' nvr-manager/Cargo.toml | head -1)
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' facet-manager/Cargo.toml | head -1)
           mkdir -p out
-          b=nvr-manager/target
-          for f in $b/release/bundle/deb/*.deb; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-linux-amd64.deb; done
-          for f in $b/release/bundle/appimage/*.AppImage; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-linux-x86_64.AppImage; done
-          for f in $b/release/bundle/nsis/*.exe; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-windows-x86_64-setup.exe; done
-          for f in $b/universal-apple-darwin/release/bundle/dmg/*.dmg; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-macos-universal.dmg; done
+          b=facet-manager/target
+          for f in $b/release/bundle/deb/*.deb; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-linux-amd64.deb; done
+          for f in $b/release/bundle/appimage/*.AppImage; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-linux-x86_64.AppImage; done
+          for f in $b/release/bundle/nsis/*.exe; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-windows-x86_64-setup.exe; done
+          for f in $b/universal-apple-darwin/release/bundle/dmg/*.dmg; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-macos-universal.dmg; done
           ls -l out
           test -n "$(ls out)"
       - uses: actions/upload-artifact@v4

@@ -1,13 +1,13 @@
 [workspace]
-members = ["nvr-proto", "nvr-sdk", "nvr-client", "nvr-server"]
-exclude = ["nvr-manager"]
+members = ["facet-proto", "facet-sdk", "facet-client", "facet-server"]
+exclude = ["facet-manager"]
 resolver = "2"
 
 [workspace.package]
-version = "1.3.0"
+version = "2.0.0"
 edition = "2021"
 license = "MPL-2.0"
-repository = "https://github.com/aidever/nvr-browser"
+repository = "https://github.com/aidever/facet"
 
 [workspace.dependencies]
 gleam = "0.16"

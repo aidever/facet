@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+"""Generates a browser identity (fingerprint) for facet-server.
+
+Uses the Camoufox Python library (the same generator Camoufox uses with
+Playwright: BrowserForge statistics, matching fonts, WebGL, screen, locale
+and timezone) and writes what facet-server needs to start the browser with
+it: {"env": {...}, "prefs": {...}}.
+
+    facet-fingerprint [--os windows|macos|linux] [--proxy URL] [--geoip]
+                    [--locale en-US] [--out /etc/facet/fingerprint.json]
+
+--proxy http://HOST:PORT or socks5://HOST:PORT makes the browser use that
+proxy; with --geoip the timezone, locale and geolocation follow the
+proxy's (or, without a proxy, this server's) public IP address. HTTP proxy
+credentials (http://user:pass@host:port) are asked for by the browser
+itself once and can be saved there; SOCKS5 proxies with a password are not
+supported by Firefox.
+
+Restart the service afterwards: systemctl restart facet
+"""
+
+import argparse
+import json
+import os
+import sys
+from urllib.parse import urlsplit
+
+DEFAULT_BROWSER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "browser", "camoufox-bin")
+
+
+def proxy_prefs(url):
+    u = urlsplit(url if "://" in url else "http://" + url)
+    if not u.hostname or not u.port:
+        sys.exit(f"facet-fingerprint: proxy needs HOST:PORT: {url}")
+    scheme = (u.scheme or "http").lower()
+    prefs = {"network.proxy.type": 1, "network.proxy.no_proxies_on": "", "network.proxy.allow_hijacking_localhost": True}
+    if scheme.startswith("socks"):
+        if u.password:
+            sys.exit("facet-fingerprint: Firefox cannot log in to SOCKS5 proxies; use an HTTP proxy or an IP-authorized one")
+        prefs.update({
+            "network.proxy.socks": u.hostname,
+            "network.proxy.socks_port": u.port,
+            "network.proxy.socks_version": 4 if scheme == "socks4" else 5,
+            "network.proxy.socks_remote_dns": True,
+        })
+    elif scheme in ("http", "https"):
+        for kind in ("http", "ssl"):
+            prefs[f"network.proxy.{kind}"] = u.hostname
+            prefs[f"network.proxy.{kind}_port"] = u.port
+        # Ask once for the proxy's password instead of failing silently.
+        prefs["signon.autologin.proxy"] = True
+    else:
+        sys.exit(f"facet-fingerprint: unsupported proxy scheme {scheme}")
+    # WebRTC must not reveal the server's own address next to the proxy's.
+    prefs["media.peerconnection.ice.proxy_only_if_behind_proxy"] = True
+    prefs["media.peerconnection.ice.default_address_only"] = True
+    return prefs, {"server": f"{scheme}://{u.hostname}:{u.port}", **({"username": u.username, "password": u.password or ""} if u.username else {})}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--os", default="windows", choices=["windows", "macos", "linux"], help="operating system to present (default windows)")
+    ap.add_argument("--proxy", help="http://HOST:PORT or socks5://HOST:PORT")
+    ap.add_argument("--geoip", action="store_true", help="timezone/locale/geolocation from the public IP (of the proxy if given)")
+    ap.add_argument("--locale", help="e.g. en-US (default: from --geoip, else en-US)")
+    ap.add_argument("--browser", default=DEFAULT_BROWSER, help="camoufox-bin of the installed browser")
+    ap.add_argument("--out", default="-", help="output file (default stdout)")
+    a = ap.parse_args()
+
+    try:
+        from camoufox.utils import launch_options
+    except ImportError as e:
+        sys.exit(f"facet-fingerprint: the fingerprint generator (Python package) is missing ({e}); run install.sh again")
+
+    kwargs = dict(os=a.os, executable_path=a.browser, headless=True, i_know_what_im_doing=True)
+    prefs = {}
+    if a.proxy:
+        prefs, proxy = proxy_prefs(a.proxy)
+        kwargs["proxy"] = proxy
+    if a.geoip:
+        kwargs["geoip"] = True
+    if a.locale:
+        kwargs["locale"] = a.locale
+    opts = launch_options(**kwargs)
+    # launch_options returns this process's whole environment plus its own
+    # variables; keep only the latter (HOME, PATH, SSH_* ... are not part of
+    # the identity and would break the service).
+    env = {k: str(v) for k, v in opts.get("env", {}).items() if os.environ.get(k) != str(v)}
+    # Playwright-only settings, meaningless without Playwright.
+    env.pop("CAMOUFOX_PROXY_AUTH", None)
+    # The font configuration is generated in the invoking user's cache
+    # (e.g. /root/.cache), which the service cannot read: put a copy next to
+    # the output file.
+    fc = env.get("FONTCONFIG_FILE")
+    if fc and a.out != "-":
+        dest = os.path.join(os.path.dirname(os.path.abspath(a.out)), f"fonts-{a.os}.conf")
+        with open(fc) as src, open(dest + ".tmp", "w") as f:
+            f.write(src.read())
+        os.chmod(dest + ".tmp", 0o644)
+        os.replace(dest + ".tmp", dest)
+        env["FONTCONFIG_FILE"] = dest
+    out_prefs = dict(opts.get("firefox_user_prefs") or {})
+    out_prefs.update(prefs)
+    result = {"env": env, "prefs": out_prefs}
+
+    cfg = json.loads("".join(env[k] for k in sorted((k for k in env if k.startswith("CAMOU_CONFIG_")), key=lambda k: int(k.rsplit("_", 1)[1]))) or "{}")
+    summary = f"{cfg.get('navigator.userAgent', '?')}\n  screen {cfg.get('screen.width')}x{cfg.get('screen.height')}, " \
+              f"timezone {cfg.get('timezone', 'system')}, locale {cfg.get('locale:language', '?')}-{cfg.get('locale:region', '')}"
+    text = json.dumps(result, ensure_ascii=False, indent=1)
+    if a.out == "-":
+        print(text)
+    else:
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        tmp = a.out + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+        # Replacing an existing file (e.g. /etc/facet/fingerprint.json, root:facet
+        # 0640) keeps its owner and mode so the service can still read it.
+        try:
+            st = os.stat(a.out)
+            os.chown(tmp, st.st_uid, st.st_gid)
+            os.chmod(tmp, st.st_mode & 0o7777)
+        except FileNotFoundError:
+            pass
+        except PermissionError as e:
+            print(f"facet-fingerprint: cannot keep the owner/mode of {a.out}: {e}", file=sys.stderr)
+        os.replace(tmp, a.out)
+    print(f"facet-fingerprint: {summary}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

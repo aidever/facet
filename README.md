@@ -1,13 +1,13 @@
-# NVR Browser
+# Facet
 
 **把指纹浏览器放到云端，在本地像用本机浏览器一样使用它。**
 
-NVR Browser 在一台 Linux 服务器上运行无界面（headless）的 [Camoufox](https://github.com/daijro/camoufox)
+Facet 在一台 Linux 服务器上运行无界面（headless）的 [Camoufox](https://github.com/daijro/camoufox)
 指纹浏览器，并把它“画面”以 **WebRender 绘制指令**（而不是视频）的形式传到 Windows / macOS 客户端，
 由客户端在本地重新绘制。文字和界面在客户端是矢量级清晰的，带宽远低于远程桌面，
 而网页看到的始终是服务器上那个指纹一致、IP 一致的浏览器。
 
-![nvr-replay 从录制的数据流渲染出的维基百科页面](replay-wikipedia.png)
+![facet-replay 从录制的数据流渲染出的维基百科页面](replay-wikipedia.png)
 
 - 客户端：Windows 10/11 x64、macOS 11+（Apple 芯片与 Intel 通用）；Linux x64 也可用
 - 服务端：Linux x86-64（Debian 12+ / Ubuntu 22.04+）
@@ -25,7 +25,7 @@ NVR Browser 在一台 Linux 服务器上运行无界面（headless）的 [Camouf
 | 本地指纹浏览器 + 代理 | 指纹在本机生成，真实硬件、系统字体、时区、WebRTC 容易泄漏；换电脑或多人协作时，环境、Cookie 难以迁移；代理链路不稳定时直接掉线或暴露真实 IP。 |
 | 云电脑 / 远程桌面（RDP、VNC、云手机式串流） | 传的是视频画面：文字发糊、滚动卡顿、带宽高（每路几 Mbps）；一台云主机通常只能跑一个完整桌面，成本高。 |
 
-NVR Browser 走第三条路：**浏览器在云端运行，绘制在本地完成。**
+Facet 走第三条路：**浏览器在云端运行，绘制在本地完成。**
 浏览器、Cookie、IP、指纹全部固定在服务器上；本地只负责“显示”和“操作”，
 因此换电脑、多人轮流使用都不会改变网站看到的环境。
 
@@ -43,9 +43,10 @@ NVR Browser 走第三条路：**浏览器在云端运行，绘制在本地完成
   - **声音**：网页声音（Opus 编码）在本机播放；
   - 鼠标指针形状同步（手形、文本、调整大小……）；
   - 网页全屏（视频）时客户端自动全屏，F11 手动切换全屏；
-  - 断线自动重连，服务器或浏览器重启后自动恢复画面。
+  - 断线自动重连，服务器或浏览器重启后自动恢复画面；
+  - **延迟显示**：窗口标题实时显示“操作 → 画面”的往返延迟，管理器里有到每台服务器的延迟曲线。
 - **安全**：客户端与服务端之间是 TLS 加密连接，客户端用“证书指纹钉扎”验证服务器（无需域名和 CA），
-  用随机令牌鉴权；一条 `nvr://` 链接包含全部连接信息。
+  用随机令牌鉴权；一条 `facet://` 链接包含全部连接信息。
 - **多客户端**：多个客户端可以同时连接同一个浏览器（例如一人操作、一人旁观），后加入者看到相同画面。
 
 ## 原理
@@ -53,13 +54,13 @@ NVR Browser 走第三条路：**浏览器在云端运行，绘制在本地完成
 ### 整体结构
 
 ```
- 本机：nvr-client（Windows / macOS）           云端：nvr-server（Linux）                 云端：camoufox-bin --headless
+ 本机：facet-client（Windows / macOS）           云端：facet-server（Linux）                 云端：camoufox-bin --headless
  ┌──────────────────────────────┐   TLS 1.3  ┌───────────────────────────────┐   FIFO   ┌──────────────────────────────┐
  │ WebRender + SWGL（CPU 渲染）  │◀──────────│ 录制日志（给后加入的客户端回放）│◀─────────│ WebRender 事务录制器          │
  │ winit 窗口 + softbuffer       │  view 连接 │ 事件 / 声音 / 下载 广播         │          │ (webrender::nvr)             │
  │ 弹出层叠加、光标、全屏        │            │ PulseAudio 虚拟声卡 → Opus      │◀─────────│ 声音 → PulseAudio null sink   │
  │ Opus 解码 → 系统声卡          │            │                               │          │                              │
- │ 剪贴板、文件对话框、下载保存  │──────────▶│ 令牌校验、窗口尺寸限制、上传落盘│─TCP 回环▶│ camoufox.cfg 中的 NVR 脚本：  │
+ │ 剪贴板、文件对话框、下载保存  │──────────▶│ 令牌校验、窗口尺寸限制、上传落盘│─TCP 回环▶│ camoufox.cfg 中的 Facet 脚本：  │
  └──────────────────────────────┘ input 连接 └───────────────────────────────┘          │ 注入输入、剪贴板、文件选择器、│
                                                                                          │ 下载监听、标题/弹出层/光标上报│
                                                                                          └──────────────────────────────┘
@@ -71,9 +72,9 @@ Firefox 的渲染分两步：页面布局后生成 **显示列表**（display li
 再由 **WebRender** 把显示列表合成为像素。WebRender 是独立的 Rust 库，所有输入都通过“事务”（transaction）
 经 `RenderApi::send_transaction` 送入。
 
-NVR 在服务器上的 Gecko 里打了一个小补丁（`gecko/nvr-gecko.patch`）：在 `send_transaction` 处把每个事务
+Facet 在服务器上的 Gecko 里打了一个小补丁（`gecko/nvr-gecko.patch`）：在 `send_transaction` 处把每个事务
 （显示列表、字体、图片、预先光栅化的 blob 图块、滚动/动画属性……）序列化后写入一个 FIFO。
-nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端内置**同版本**的 WebRender，
+facet-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端内置**同版本**的 WebRender，
 用纯 CPU 的软件 GL（SWGL）重放这些事务，得到与服务器上完全一致的画面。
 
 好处：
@@ -88,7 +89,7 @@ nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端
 
 网页里的 `<video>` 是例外：每一帧都是一张新的 YUV 图像，按像素传输带宽太大。
 浏览器解码出的视频帧在 WebRender 里是几张“外部图像”（Y、U、V 三个平面，或 Y 和交错的 UV），
-每帧更新同一组图像键。录制补丁读取这些平面后，在记录里只留一个占位图，平面本身单独发给 nvr-server；
+每帧更新同一组图像键。录制补丁读取这些平面后，在记录里只留一个占位图，平面本身单独发给 facet-server；
 服务器把它们拼成一帧，用 OpenH264 编码成 H.264（4:2:0，8 位，每路视频一个编码器，在独立线程中编码，
 编码跟不上时跳过旧帧而不是排队）。客户端用 OpenH264 解码，还原成原来格式的平面，
 放进 SWGL 纹理，作为“外部图像”交给同一组图像键，所以视频的缩放、裁剪、圆角、叠加的控件等都仍由 WebRender 按页面绘制
@@ -113,8 +114,8 @@ nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端
   因此新客户端下载的量取决于当前页面，而不是浏览器运行了多久。
 - **图片**：浏览器发出的是解码后的像素。服务器把较大的图片编码为 WebP 再发送（不透明图片有损，质量 88；
   带透明度的图片无损并保留透明像素的颜色），通常只有原来的 1/10–1/20。
-- **字体文件**只发送一次：客户端把字体按 SHA-256 缓存在磁盘上（Windows `%LOCALAPPDATA%\nvr-browser\fonts`，
-  macOS `~/Library/Caches/nvr-browser/fonts`，Linux `~/.cache/nvr-browser/fonts`，最多 1 GiB），连接时告诉服务器自己已有哪些，
+- **字体文件**只发送一次：客户端把字体按 SHA-256 缓存在磁盘上（Windows `%LOCALAPPDATA%\facet\fonts`，
+  macOS `~/Library/Caches/facet/fonts`，Linux `~/.cache/facet/fonts`，最多 1 GiB），连接时告诉服务器自己已有哪些，
   服务器只发送缺少的（浏览器的中日韩字体约 35 MB）。
 
 实测（B 站首页，Retina 缩放 2）：首次连接约 45 MB（其中字体约 43 MB），之后重连约 2–4 MB。
@@ -125,7 +126,7 @@ nvr-server 读取这些记录，用 zstd 压缩后转发给客户端；客户端
 
 ### 输入与浏览器内的脚本
 
-nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌，`camoufox.cfg` 中的 NVR 脚本
+facet-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌，`camoufox.cfg` 中的 Facet 脚本
 （`gecko/nvr-input.cfg.js`，仅在该变量存在时启用）在 127.0.0.1 上监听，接收服务器转发的 JSON 输入，并：
 
 - 用 Juggler（Playwright 驱动 Firefox 的同一套机制）的方式把鼠标、键盘注入为**可信的**窗口级事件，
@@ -155,12 +156,12 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 
 - 每个客户端建立两条 TLS 连接：`view`（服务器 → 客户端：画面、事件、声音、下载）和 `input`（客户端 → 服务器：输入、剪贴板、上传）。
   两条都以一行 JSON 握手开始：`{"v":1,"token":"…","role":"view"}`。
-- 服务器首次启动时生成自签名证书（`/var/lib/nvr/tls`）；链接中的 `cert=` 是证书的 SHA-256，客户端只接受该证书（钉扎），
+- 服务器首次启动时生成自签名证书（`/var/lib/facet/tls`）；链接中的 `cert=` 是证书的 SHA-256，客户端只接受该证书（钉扎），
   中间人无法冒充服务器。重装服务器（证书变化）后需要换新链接。
 - 令牌是 144 位随机数，常量时间比较。**链接等同于浏览器的控制权，请勿泄露**。
 - 双方每 15 秒心跳，45 秒无数据视为断线，客户端以 1–15 秒退避重连。
 
-协议细节见 [`nvr-proto/src/lib.rs`](nvr-proto/src/lib.rs)。
+协议细节见 [`facet-proto/src/lib.rs`](facet-proto/src/lib.rs)。
 
 ---
 
@@ -172,64 +173,64 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.3.0/nvr-server-1.3.0-linux-x86_64.tar.gz
-tar xzf nvr-server-1.3.0-linux-x86_64.tar.gz
-cd nvr-server-1.3.0
+curl -LO https://github.com/aidever/facet/releases/download/v2.0.0/facet-server-2.0.0-linux-x86_64.tar.gz
+tar xzf facet-server-2.0.0-linux-x86_64.tar.gz
+cd facet-server-2.0.0
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
 ```
 
-安装脚本会：安装依赖（PulseAudio、GTK 等运行库、Python venv）、把程序装到 `/opt/nvr`、
-生成浏览器指纹 `/etc/nvr/fingerprint.json`、创建并启动 systemd 服务 `nvr`（以 `nvr` 用户运行），
+安装脚本会：安装依赖（PulseAudio、GTK 等运行库、Python venv）、把程序装到 `/opt/facet`、
+生成浏览器指纹 `/etc/facet/fingerprint.json`、创建并启动 systemd 服务 `facet`（以 `facet` 用户运行），
 最后打印客户端链接：
 
 ```
-nvr://3f9c…@203.0.113.7:7878?cert=5be1…
+facet://3f9c…@203.0.113.7:7878?cert=5be1…
 ```
 
 常用命令：
 
 ```sh
-sudo nvr-server link                 # 再次显示客户端链接
-journalctl -u nvr -f                 # 查看日志
-sudo nvr-fingerprint --geoip --out /etc/nvr/fingerprint.json && sudo systemctl restart nvr   # 换一个新身份
-sudo nvr-fingerprint --proxy socks5://1.2.3.4:1080 --geoip --out /etc/nvr/fingerprint.json   # 换代理
+sudo facet-server link                 # 再次显示客户端链接
+journalctl -u facet -f                 # 查看日志
+sudo facet-fingerprint --geoip --out /etc/facet/fingerprint.json && sudo systemctl restart facet   # 换一个新身份
+sudo facet-fingerprint --proxy socks5://1.2.3.4:1080 --geoip --out /etc/facet/fingerprint.json   # 换代理
 sudo ./install.sh --uninstall [--purge]                       # 卸载（--purge 同时删除数据）
 ```
 
-更多选项写在 `/etc/nvr/nvr.env`（`NVR_ARGS`，见 `nvr-server --help`），例如 `--public-host 域名`、`--max-log-mb`、`--no-audio`。
+更多选项写在 `/etc/facet/facet.env`（`FACET_ARGS`，见 `facet-server --help`），例如 `--public-host 域名`、`--max-log-mb`、`--no-audio`。
 
 > 云服务器请在安全组/防火墙中放行该 TCP 端口。安装脚本会自动在已启用的 ufw 中放行。
 
 ### 服务器：Docker
 
 ```sh
-docker run -d --name nvr --restart unless-stopped --shm-size 2g \
-  -p 7878:7878 -v nvr-data:/var/lib/nvr \
-  ghcr.io/aidever/nvr-browser:latest
-docker logs -f nvr                     # 首次启动生成指纹，看到 "browser is streaming" 即就绪
-docker exec nvr nvr-entrypoint link    # 客户端链接
+docker run -d --name facet --restart unless-stopped --shm-size 2g \
+  -p 7878:7878 -v facet-data:/var/lib/facet \
+  ghcr.io/aidever/facet:latest
+docker logs -f facet                     # 首次启动生成指纹，看到 "browser is streaming" 即就绪
+docker exec facet facet-entrypoint link    # 客户端链接
 ```
 
-环境变量（`NVR_OS`、`NVR_PROXY`、`NVR_PUBLIC_HOST` 等）和 docker compose 示例见 [`docker/README.md`](docker/README.md)。
+环境变量（`FACET_OS`、`FACET_PROXY`、`FACET_PUBLIC_HOST` 等）和 docker compose 示例见 [`docker/README.md`](docker/README.md)。
 
 ### 客户端
 
-从 [Releases](https://github.com/aidever/nvr-browser/releases) 下载。有两种：
+从 [Releases](https://github.com/aidever/facet/releases) 下载。有两种：
 
-**NVR 管理器（推荐）**：服务器管理、指纹配置管理、远端监控，自带浏览器窗口程序。
+**Facet 管理器（推荐）**：服务器管理、指纹配置管理、远端监控，自带浏览器窗口程序。
 
 | 系统 | 文件 |
 |---|---|
-| Windows | `nvr-manager-*-windows-x86_64-setup.exe` |
-| macOS | `nvr-manager-*-macos-universal.dmg`（未签名：第一次请**右键 → 打开**） |
-| Linux | `nvr-manager-*-linux-amd64.deb` 或 `.AppImage` |
+| Windows | `facet-manager-*-windows-x86_64-setup.exe` |
+| macOS | `facet-manager-*-macos-universal.dmg`（未签名：第一次请**右键 → 打开**） |
+| Linux | `facet-manager-*-linux-amd64.deb` 或 `.AppImage` |
 
-- **服务器**：粘贴 `nvr-server link` 的链接添加；实时显示 CPU、内存、磁盘、网络（整机与浏览器进程）、最近 10 分钟曲线、
+- **服务器**：粘贴 `facet-server link` 的链接添加；实时显示 CPU、内存、磁盘、网络（整机与浏览器进程）、最近 10 分钟曲线、
   浏览器状态与日志；可重启/停止/启动浏览器、在远端打开网址、管理服务器上各配置的浏览器数据。
-- **指纹配置**：指纹保存在**本机**（`%APPDATA%\nvr-browser\manager`、`~/Library/Application Support/nvr-browser/manager`、
-  `~/.config/nvr-browser/manager`）。新建时由服务器上的 Camoufox 指纹库生成（可选系统、代理、按出口 IP 匹配时区语言）；
+- **指纹配置**：指纹保存在**本机**（`%APPDATA%\facet\manager`、`~/Library/Application Support/facet/manager`、
+  `~/.config/facet/manager`）。新建时由服务器上的 Camoufox 指纹库生成（可选系统、代理、按出口 IP 匹配时区语言）；
   每个配置可设代理、启动页、分组、标签、备注，可检测代理出口、复制、重新生成、导入/导出（JSON）。
   **启动**时把指纹和代理发送到服务器，服务器上的浏览器以该身份重启，每个配置有独立的浏览器数据（Cookie、登录状态），
   切换回来时恢复。服务器重启后保持最后启动的配置。
@@ -237,16 +238,16 @@ docker exec nvr nvr-entrypoint link    # 客户端链接
 
 **单独的窗口程序**（只连接一台服务器，不含管理功能）：
 
-- **Windows**：`nvr-client-windows-x86_64.zip`，解压后运行 `nvr-client.exe`（单文件，无需安装）。
-- **macOS**：`nvr-client-macos-universal.zip`，解压得到 `NVR Browser.app`，拖到“应用程序”。
-  该应用没有 Apple 开发者签名，第一次打开时请**右键 → 打开**（或执行 `xattr -dr com.apple.quarantine "/Applications/NVR Browser.app"`）。
+- **Windows**：`facet-client-windows-x86_64.zip`，解压后运行 `facet-client.exe`（单文件，无需安装）。
+- **macOS**：`facet-client-macos-universal.zip`，解压得到 `Facet.app`，拖到“应用程序”。
+  该应用没有 Apple 开发者签名，第一次打开时请**右键 → 打开**（或执行 `xattr -dr com.apple.quarantine "/Applications/Facet.app"`）。
 
-首次使用：在服务器上复制 `nvr-server link` 输出的整行链接，然后启动客户端，它会识别剪贴板中的链接，确认后保存，以后直接连接。
-也可以手动写配置文件 `nvr-client.ini`（放在程序旁边（macOS 为 `NVR Browser.app` 旁边），或 Windows `%APPDATA%\nvr-browser\`、
-macOS `~/Library/Application Support/nvr-browser/`），见 [`docs/client-ini-example.ini`](docs/client-ini-example.ini)：
+首次使用：在服务器上复制 `facet-server link` 输出的整行链接，然后启动客户端，它会识别剪贴板中的链接，确认后保存，以后直接连接。
+也可以手动写配置文件 `facet-client.ini`（放在程序旁边（macOS 为 `Facet.app` 旁边），或 Windows `%APPDATA%\facet\`、
+macOS `~/Library/Application Support/facet/`），见 [`docs/client-ini-example.ini`](docs/client-ini-example.ini)：
 
 ```ini
-link = nvr://TOKEN@HOST:7878?cert=...
+link = facet://TOKEN@HOST:7878?cert=...
 fullscreen = no
 clipboard = yes
 audio = yes
@@ -254,7 +255,7 @@ hidpi = yes
 ```
 
 快捷键：**F11** 全屏；macOS 上 **⌘** 相当于远端的 Ctrl（⌘C/⌘V/⌘T/⌘W…），**⌘Q** 退出客户端。
-日志：Windows `%LOCALAPPDATA%\nvr-browser\nvr-client.log`，macOS `~/Library/Application Support/nvr-browser/nvr-client.log`。
+日志：Windows `%LOCALAPPDATA%\facet\facet-client.log`，macOS `~/Library/Application Support/facet/facet-client.log`。
 
 ---
 
@@ -262,17 +263,17 @@ hidpi = yes
 
 管理器的全部功能也可以被其他程序使用，三种方式：
 
-### 1. Rust 库 `nvr-sdk`
+### 1. Rust 库 `facet-sdk`
 
 ```toml
 [dependencies]
-nvr-sdk = { git = "https://github.com/aidever/nvr-browser", tag = "v1.3.0" }   # features = ["controller"] 含 HTTP API
+facet-sdk = { git = "https://github.com/aidever/facet", tag = "v2.0.0" }   # features = ["controller"] 含 HTTP API
 ```
 
 ```rust
-use nvr_sdk::{Control, GenerateOptions, LaunchProfile, Link};
+use facet_sdk::{Control, GenerateOptions, LaunchProfile, Link};
 
-let link = Link::parse("nvr://TOKEN@HOST:7878?cert=...").expect("not an nvr:// link");
+let link = Link::parse("facet://TOKEN@HOST:7878?cert=...").expect("not an facet:// link");
 let c = Control::connect(&link)?;
 let s = c.stats()?;                                   // CPU、内存、网络、磁盘、浏览器状态
 println!("cpu {:.1}% mem {}/{}", s.cpu, s.mem_used, s.mem_total);
@@ -281,33 +282,33 @@ c.launch(&LaunchProfile { id: "shop-a".into(), name: "店铺 A".into(), fingerpr
 ```
 
 - `Control`：一台服务器的控制连接（监控、日志、启动配置、生成指纹、检测代理、打开网址、管理远端数据）。
-- `Store`：本地的服务器与指纹配置（与管理器共用同一目录格式）；`Manager`：两者合起来，并负责打开窗口（`nvr-client` 进程）。
+- `Store`：本地的服务器与指纹配置（与管理器共用同一目录格式）；`Manager`：两者合起来，并负责打开窗口（`facet-client` 进程）。
 - `controller`（feature）：把 `Manager` 作为 HTTP API 提供。
-- 不依赖 WebRender 等渲染代码，编译很快。示例：[`nvr-sdk/examples/nvr-ctl.rs`](nvr-sdk/examples/nvr-ctl.rs)。
+- 不依赖 WebRender 等渲染代码，编译很快。示例：[`facet-sdk/examples/facet-ctl.rs`](facet-sdk/examples/facet-ctl.rs)。
 
 ### 2. 本机 HTTP API（类似 Clash 的 external-controller）
 
 管理器“设置”里开启，或者不带界面运行窗口程序的 core 模式：
 
 ```sh
-nvr-client core --controller 127.0.0.1:9095 --secret 至少8位的密钥 [-d 数据目录]
+facet-client core --controller 127.0.0.1:9095 --secret 至少8位的密钥 [-d 数据目录]
 ```
 
 ```sh
 H="Authorization: Bearer 密钥"
-curl -H "$H" -X POST localhost:9095/servers -d '{"name":"美国-1","link":"nvr://..."}'
+curl -H "$H" -X POST localhost:9095/servers -d '{"name":"美国-1","link":"facet://..."}'
 curl -H "$H" -X POST localhost:9095/profiles/generate -d '{"name":"店铺 A","os":"windows","proxy":"http://...","geoip":true}'
 curl -H "$H" -X POST localhost:9095/profiles/PROFILE_ID/launch -d '{"viewer":true}'
 curl -H "$H" localhost:9095/servers/SERVER_ID/stats
 ```
 
 全部接口（服务器、监控、日志、指纹配置增删改查/生成/导入导出/启动、窗口、设置）见
-[`nvr-sdk/src/controller.rs`](nvr-sdk/src/controller.rs) 开头的表格。JSON 进出；错误为 4xx/5xx 加 `{"error","kind"}`。
+[`facet-sdk/src/controller.rs`](facet-sdk/src/controller.rs) 开头的表格。JSON 进出；错误为 4xx/5xx 加 `{"error","kind"}`。
 
 ### 3. 控制协议
 
 直接连服务器（与窗口相同的 TLS 与令牌，角色 `control`），每行一个 JSON 请求/应答，见
-[`nvr-proto/src/lib.rs`](nvr-proto/src/lib.rs) 中的 `control` 模块。需要服务端 1.3.0 及以上。
+[`facet-proto/src/lib.rs`](facet-proto/src/lib.rs) 中的 `control` 模块。需要服务端 2.0.0 及以上。
 
 ---
 
@@ -315,15 +316,15 @@ curl -H "$H" localhost:9095/servers/SERVER_ID/stats
 
 ```sh
 # 客户端与服务端程序（Rust 1.80+）
-cargo build --release -p nvr-client -p nvr-server
+cargo build --release -p facet-client -p facet-server
 # Linux 需要：libasound2-dev libgtk-3-dev cmake
 # Windows 客户端（在 Linux 上交叉编译，静态链接）：
 scripts/build-windows-gnu.sh
 # macOS 通用 .app：
-scripts/bundle-macos.sh <arm64 nvr-client> <x86_64 nvr-client> out/
-# 管理器（Tauri 2；Linux 需要 libwebkit2gtk-4.1-dev）：先把 nvr-client 复制为
-# nvr-manager/binaries/nvr-client-<目标三元组>，例如 nvr-client-x86_64-unknown-linux-gnu
-cd nvr-manager && npx @tauri-apps/cli@2 build
+scripts/bundle-macos.sh <arm64 facet-client> <x86_64 facet-client> out/
+# 管理器（Tauri 2；Linux 需要 libwebkit2gtk-4.1-dev）：先把 facet-client 复制为
+# facet-manager/binaries/facet-client-<目标三元组>，例如 facet-client-x86_64-unknown-linux-gnu
+cd facet-manager && npx @tauri-apps/cli@2 build
 ```
 
 浏览器（只在构建服务端发行包时需要，约 1 小时，需要 16 GB 以上内存）：
@@ -331,20 +332,20 @@ cd nvr-manager && npx @tauri-apps/cli@2 build
 ```sh
 git clone https://github.com/daijro/camoufox && cd camoufox && git checkout v159.0-beta.42
 make dir                                   # 取得 Firefox 源码并打上 Camoufox 补丁
-cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patch
+cd camoufox-159.0-beta.*/ && git apply /path/to/facet/gecko/nvr-gecko.patch
 ./mach build && ./mach package             # 之后用 scripts/package-server.sh 打包
 ```
 
 | 目录 | 内容 |
 |---|---|
 | `gecko/nvr-gecko.patch` | Gecko 补丁：WebRender 事务录制器（`webrender/src/nvr.rs`）、外部图像读取、无头光标通知。 |
-| `gecko/nvr-input.cfg.js` | 浏览器内的 NVR 脚本（输入、剪贴板、文件、下载、弹出层…）。 |
+| `gecko/nvr-input.cfg.js` | 浏览器内的 Facet 脚本（输入、剪贴板、文件、下载、弹出层…）。 |
 | `wr/` | 与浏览器同版本的 WebRender / SWGL 源码（来自 Firefox，MPL-2.0）。 |
-| `nvr-proto/` | 协议常量与链接格式。 |
-| `nvr-server/` | 服务端。 |
-| `nvr-client/` | 窗口程序（`nvr-client`，含 `core` HTTP API 模式）与离线回放工具（`nvr-replay`）。 |
-| `nvr-sdk/` | 给其他程序用的 Rust 库：控制连接、本地存储、HTTP API。 |
-| `nvr-manager/` | 管理器（Tauri 2）。 |
+| `facet-proto/` | 协议常量与链接格式。 |
+| `facet-server/` | 服务端。 |
+| `facet-client/` | 窗口程序（`facet-client`，含 `core` HTTP API 模式）与离线回放工具（`facet-replay`）。 |
+| `facet-sdk/` | 给其他程序用的 Rust 库：控制连接、本地存储、HTTP API。 |
+| `facet-manager/` | 管理器（Tauri 2）。 |
 | `docker/` | Docker 镜像。 |
 | `server/` | 安装脚本、指纹生成器。 |
 | `scripts/` | 构建、打包、测试脚本。 |
@@ -360,6 +361,25 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
   内存充足时可调大 `--max-log-mb`。
 - HTTP 代理的账号密码由浏览器弹窗询问一次（可保存）；Firefox 不支持带密码的 SOCKS5 代理。
 - macOS 应用未经 Apple 公证（见上文的打开方法）。
+
+## 赞助
+
+Facet 的开发需要反复编译整个浏览器（Gecko + 补丁）：在 16 核机器上一次构建约 20 分钟，打包约 40 分钟，
+本地电脑基本无法胜任。如果这个项目对你有用，**希望能赞助一台开发用服务器**：
+
+- 配置：**16 核 / 32 GB 内存起**，200 GB 以上 SSD，Linux x86-64
+- 形式：云服务器额度、独立服务器、长期可用的实例都可以
+- 联系：在 [Issues](https://github.com/aidever/facet/issues) 留言
+
+## 致谢
+
+Facet 建立在这些开源项目之上，感谢它们的作者和贡献者：
+
+- [Camoufox](https://github.com/daijro/camoufox)：服务器上运行的指纹浏览器及其指纹库
+- [Firefox / Gecko](https://www.mozilla.org/firefox/) 与 [WebRender](https://github.com/servo/webrender)（Mozilla）：浏览器引擎与绘制，客户端用 WebRender + SWGL 在本地重新绘制
+- [OpenH264](https://github.com/cisco/openh264)（Cisco）：视频编解码
+- [Tauri](https://tauri.app)：管理器桌面程序
+- [rustls](https://github.com/rustls/rustls)、[winit](https://github.com/rust-windowing/winit)、[softbuffer](https://github.com/rust-windowing/softbuffer)、[cpal](https://github.com/RustAudio/cpal)、[opus](https://opus-codec.org) 等 Rust 生态库
 
 ## 许可
 

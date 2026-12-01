@@ -1,0 +1,8 @@
+[package]
+name = "facet-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol constants shared by facet-server and facet-client."
+
+[dependencies]

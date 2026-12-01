@@ -1,0 +1,26 @@
+[package]
+name = "facet-manager"
+version = "2.0.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Facet manager: servers, fingerprint profiles, monitoring"
+publish = false
+
+# Separate from the main workspace (its own Cargo.lock; Tauri is large).
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+facet-sdk = { path = "../facet-sdk", features = ["controller"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

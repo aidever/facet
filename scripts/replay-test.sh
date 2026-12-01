@@ -1,7 +1,7 @@
 #!/bin/bash
-# Renders the recorded browser session in tests/ with nvr-replay and checks
+# Renders the recorded browser session in tests/ with facet-replay and checks
 # that the result shows the page (not a blank or garbage frame).
-#   scripts/replay-test.sh <path to nvr-replay>
+#   scripts/replay-test.sh <path to facet-replay>
 set -euo pipefail
 cd "$(dirname "$0")/.."
 replay=$1

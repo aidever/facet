@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v1.3.0)
+        description: Release tag (e.g. v2.0.0)
         required: true
 
 jobs:
@@ -19,7 +19,7 @@ jobs:
       packages: write
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      IMAGE: ghcr.io/${{ github.repository_owner }}/nvr-browser
+      IMAGE: ghcr.io/${{ github.repository_owner }}/facet
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,8 +32,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           V=${TAG#v}
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "nvr-server-$V-linux-x86_64.tar.gz" -O docker/nvr-server.tar.gz
-          ls -l docker/nvr-server.tar.gz
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "facet-server-$V-linux-x86_64.tar.gz" -O docker/facet-server.tar.gz
+          ls -l docker/facet-server.tar.gz
           echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
           echo "V=$V" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
@@ -42,25 +42,25 @@ jobs:
         with:
           context: docker
           load: true
-          tags: nvr-browser:test
+          tags: facet:test
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ env.V }}
       - name: Smoke test
         run: |
-          docker run -d --name nvrtest --shm-size 2g -e NVR_PUBLIC_HOST=127.0.0.1 -e NVR_GEOIP=0 -p 7878:7878 nvr-browser:test
+          docker run -d --name facettest --shm-size 2g -e FACET_PUBLIC_HOST=127.0.0.1 -e FACET_GEOIP=0 -p 7878:7878 facet:test
           for i in $(seq 1 90); do
-            docker logs nvrtest 2>&1 | grep -q "browser is streaming" && break
+            docker logs facettest 2>&1 | grep -q "browser is streaming" && break
             sleep 2
           done
-          docker logs nvrtest 2>&1 | tail -30
-          docker logs nvrtest 2>&1 | grep -q "browser is streaming"
-          docker exec nvrtest nvr-entrypoint link | grep -q '^nvr://'
-          docker rm -f nvrtest
+          docker logs facettest 2>&1 | tail -30
+          docker logs facettest 2>&1 | grep -q "browser is streaming"
+          docker exec facettest facet-entrypoint link | grep -q '^facet://'
+          docker rm -f facettest
       - name: Push
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           for t in "$V" latest; do
-            docker tag nvr-browser:test "$IMAGE:$t"
+            docker tag facet:test "$IMAGE:$t"
             docker push "$IMAGE:$t"
           done

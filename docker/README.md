@@ -1,59 +1,59 @@
 # Docker 镜像
 
-镜像 `ghcr.io/aidever/nvr-browser` 由 CI 用每个版本发布的服务端包构建（浏览器、服务端、指纹生成器都在里面），
-标签为版本号（如 `1.3.0`）和 `latest`。仅 linux/amd64。
+镜像 `ghcr.io/aidever/facet` 由 CI 用每个版本发布的服务端包构建（浏览器、服务端、指纹生成器都在里面），
+标签为版本号（如 `2.0.0`）和 `latest`。仅 linux/amd64。
 
 ## 运行
 
 ```sh
-docker run -d --name nvr --restart unless-stopped --shm-size 2g \
-  -p 7878:7878 -v nvr-data:/var/lib/nvr \
-  -e NVR_OS=windows \
-  ghcr.io/aidever/nvr-browser:latest
+docker run -d --name facet --restart unless-stopped --shm-size 2g \
+  -p 7878:7878 -v facet-data:/var/lib/facet \
+  -e FACET_OS=windows \
+  ghcr.io/aidever/facet:latest
 
 # 首次启动要生成指纹（约半分钟），然后取客户端连接链接：
-docker logs -f nvr          # 看到 "browser is streaming" 即就绪
-docker exec nvr nvr-entrypoint link
+docker logs -f facet          # 看到 "browser is streaming" 即就绪
+docker exec facet facet-entrypoint link
 ```
 
 或使用本目录的 [docker-compose.yml](docker-compose.yml)：`docker compose up -d`，
-然后 `docker compose exec nvr nvr-entrypoint link`。
+然后 `docker compose exec facet facet-entrypoint link`。
 
 `--shm-size 2g` 必须加（Docker 默认 64 MB 的 /dev/shm 会让浏览器标签页崩溃）。
-所有状态（指纹、令牌、TLS 证书、浏览器配置与会话、客户端下发的指纹配置）在卷 `/var/lib/nvr` 里；
+所有状态（指纹、令牌、TLS 证书、浏览器配置与会话、客户端下发的指纹配置）在卷 `/var/lib/facet` 里；
 保留这个卷，升级镜像后链接和登录状态都不变。
 
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `NVR_OS` | `windows` | 首次生成的指纹系统：`windows` / `macos` / `linux` |
-| `NVR_PROXY` | 空 | 浏览器代理，如 `http://user:pass@1.2.3.4:8080`、`socks5://...` |
-| `NVR_GEOIP` | `1` | 时区、语言、地理位置按（代理）出口 IP 匹配 |
-| `NVR_LOCALE` | 空 | 指定语言，如 `en-US` |
-| `NVR_REGENERATE` | `0` | `1`：每次启动都重新生成指纹 |
-| `NVR_PUBLIC_HOST` | 自动 | 写进链接的地址（默认通过 ipinfo.io 探测公网 IP） |
-| `NVR_PUBLIC_PORT` | 同 `NVR_PORT` | 写进链接的端口（端口映射不同时设置，如 `-p 443:7878` 则设 `443`） |
-| `NVR_PORT` | `7878` | 容器内监听端口 |
-| `NVR_AUDIO` | `1` | `0`：不传声音 |
-| `NVR_START_URL` | 空 | 浏览器启动页 |
-| `NVR_TOKEN` | 随机 | 固定的连接令牌（默认首次启动随机生成并保存） |
-| `NVR_ARGS` | 空 | 其他 `nvr-server` 参数 |
+| `FACET_OS` | `windows` | 首次生成的指纹系统：`windows` / `macos` / `linux` |
+| `FACET_PROXY` | 空 | 浏览器代理，如 `http://user:pass@1.2.3.4:8080`、`socks5://...` |
+| `FACET_GEOIP` | `1` | 时区、语言、地理位置按（代理）出口 IP 匹配 |
+| `FACET_LOCALE` | 空 | 指定语言，如 `en-US` |
+| `FACET_REGENERATE` | `0` | `1`：每次启动都重新生成指纹 |
+| `FACET_PUBLIC_HOST` | 自动 | 写进链接的地址（默认通过 ipinfo.io 探测公网 IP） |
+| `FACET_PUBLIC_PORT` | 同 `FACET_PORT` | 写进链接的端口（端口映射不同时设置，如 `-p 443:7878` 则设 `443`） |
+| `FACET_PORT` | `7878` | 容器内监听端口 |
+| `FACET_AUDIO` | `1` | `0`：不传声音 |
+| `FACET_START_URL` | 空 | 浏览器启动页 |
+| `FACET_TOKEN` | 随机 | 固定的连接令牌（默认首次启动随机生成并保存） |
+| `FACET_ARGS` | 空 | 其他 `facet-server` 参数 |
 
-客户端在“指纹管理”里下发的指纹会覆盖 `NVR_OS` 等首次生成的默认指纹，并在容器重启后保持。
+客户端在“指纹管理”里下发的指纹会覆盖 `FACET_OS` 等首次生成的默认指纹，并在容器重启后保持。
 
 ## 其他命令
 
 ```sh
-docker exec nvr nvr-entrypoint link                  # 打印连接链接
-docker exec -u nvr nvr nvr-fingerprint --os macos --out /var/lib/nvr/mac.json  # 手动生成一份指纹
-docker restart nvr                                   # 浏览器先保存会话再退出
+docker exec facet facet-entrypoint link                  # 打印连接链接
+docker exec -u facet facet facet-fingerprint --os macos --out /var/lib/facet/mac.json  # 手动生成一份指纹
+docker restart facet                                   # 浏览器先保存会话再退出
 ```
 
 ## 自己构建
 
 ```sh
-V=1.3.0
-gh release download v$V -R aidever/nvr-browser -p "nvr-server-$V-linux-x86_64.tar.gz" -O docker/nvr-server.tar.gz
-docker build -t nvr-browser docker
+V=2.0.0
+gh release download v$V -R aidever/facet -p "facet-server-$V-linux-x86_64.tar.gz" -O docker/facet-server.tar.gz
+docker build -t facet docker
 ```
