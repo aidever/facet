@@ -201,7 +201,7 @@ sudo ./install.sh --uninstall [--purge]                       # 卸载（--purge
   该应用没有 Apple 开发者签名，第一次打开时请**右键 → 打开**（或执行 `xattr -dr com.apple.quarantine "/Applications/NVR Browser.app"`）。
 
 首次使用：在服务器上复制 `nvr-server link` 输出的整行链接，然后启动客户端，它会识别剪贴板中的链接，确认后保存，以后直接连接。
-也可以手动写配置文件 `nvr-client.ini`（放在程序旁边，或 Windows `%APPDATA%\nvr-browser\`、
+也可以手动写配置文件 `nvr-client.ini`（放在程序旁边（macOS 为 `NVR Browser.app` 旁边），或 Windows `%APPDATA%\nvr-browser\`、
 macOS `~/Library/Application Support/nvr-browser/`），见 [`docs/client-ini-example.ini`](docs/client-ini-example.ini)：
 
 ```ini

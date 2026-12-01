@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-//! Settings: `nvr-client.ini` next to the executable, else in the per-user
+//! Settings: `nvr-client.ini` next to the executable (macOS: next to the .app), else in the per-user
 //! config directory (`%APPDATA%\nvr-browser`, `~/Library/Application
 //! Support/nvr-browser`, `~/.config/nvr-browser`).
 //!
@@ -56,9 +56,16 @@ fn parse(text: &str) -> HashMap<String, String> {
 
 impl Config {
     pub fn load() -> Self {
-        let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(FILE_NAME)));
+        let exe_dir = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
+        let beside = exe_dir.as_ref().map(|d| d.join(FILE_NAME));
+        // macOS: the program runs from X.app/Contents/MacOS; the file sits
+        // next to the .app.
+        let beside_app = exe_dir
+            .as_ref()
+            .and_then(|d| d.ancestors().find(|a| a.extension().is_some_and(|x| x == "app")))
+            .and_then(|app| Some(app.parent()?.join(FILE_NAME)));
         let user = config_dir().map(|d| d.join(FILE_NAME));
-        for path in [beside, user.clone()].into_iter().flatten() {
+        for path in [beside, beside_app, user.clone()].into_iter().flatten() {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 log(&format!("settings from {}", path.display()));
                 return Config { values: parse(&text), path: Some(path) };
@@ -99,12 +106,29 @@ impl Config {
     }
 }
 
+/// The nvr:// link in copied text: `None` if there is none, `Some(None)` if
+/// it is not complete. Tolerates quotes or backticks around it and a link
+/// broken over several lines (terminals wrap long lines).
+fn link_in_text(text: &str) -> Option<Option<Link>> {
+    let start = text.find("nvr://")?;
+    let quote = |c: char| matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']');
+    let mut words = text[start..].split_whitespace();
+    let mut link = String::new();
+    for word in words.by_ref().take(8) {
+        link.push_str(word.trim_matches(quote));
+        if let Some(l) = Link::parse(&link) {
+            return Some(Some(l));
+        }
+    }
+    Some(None)
+}
+
 /// First run: no link configured. A link in the clipboard (the user copied
 /// what the server printed) is offered; otherwise the user is told where to
 /// get one.
 pub fn first_run(cfg: &mut Config) -> Option<Link> {
     let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
-    let found = clip.split_whitespace().find(|w| w.starts_with("nvr://")).map(Link::parse);
+    let found = link_in_text(&clip);
     match found {
         Some(Some(link)) => {
             let ok = rfd::MessageDialog::new()
@@ -139,5 +163,26 @@ pub fn first_run(cfg: &mut Config) -> Option<Link> {
             ));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_in_text;
+
+    #[test]
+    fn clipboard_link() {
+        let cert = "ab".repeat(32);
+        let whole = format!("nvr://tok@1.2.3.4:7878?cert={cert}");
+        for text in [
+            whole.clone(),
+            format!("link = {whole}\nfullscreen = no"),
+            format!("`{whole}`"),
+            format!("nvr://tok@1.2.3.4:7878?cert={}\n{}", &cert[..30], &cert[30..]),
+        ] {
+            assert_eq!(link_in_text(&text).unwrap().unwrap().to_url(), whole, "{text}");
+        }
+        assert!(link_in_text("nvr://tok@1.2.3.4:7878").unwrap().is_none());
+        assert!(link_in_text("nothing here").is_none());
     }
 }
