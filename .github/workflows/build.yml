@@ -27,7 +27,9 @@ jobs:
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       - name: Tests
-        run: cargo test --release -p nvr-proto -p nvr-server -p nvr-client
+        run: |
+          cargo test --release -p nvr-proto -p nvr-server -p nvr-client
+          cargo test --release -p nvr-sdk --all-features
       - name: Build Linux
         run: cargo build --release -p nvr-server -p nvr-client
       - name: Replay test (renders a recorded session with WebRender/SWGL)
@@ -42,10 +44,18 @@ jobs:
           tar czf out/nvr-client-linux-x86_64.tar.gz -C target/release nvr-client
           mkdir -p win && cp target/x86_64-pc-windows-gnu/release/nvr-client.exe win/ && cp docs/client-ini-example.ini win/nvr-client.ini.example
           (cd win && zip -q ../out/nvr-client-windows-x86_64.zip *)
+          # The viewer bundled in the manager app (Tauri "externalBin").
+          mkdir -p sidecar
+          cp target/release/nvr-client sidecar/nvr-client-x86_64-unknown-linux-gnu
+          cp target/x86_64-pc-windows-gnu/release/nvr-client.exe sidecar/nvr-client-x86_64-pc-windows-msvc.exe
       - uses: actions/upload-artifact@v4
         with:
           name: linux-windows
           path: out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-linux-windows
+          path: sidecar/*
 
   windows-test:
     name: Windows (smoke test of the cross-built client)
@@ -89,15 +99,85 @@ jobs:
           CMAKE_OSX_ARCHITECTURES=x86_64 cargo build --release -p nvr-client --target x86_64-apple-darwin
       - name: Bundle
         run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release/nvr-client target/x86_64-apple-darwin/release/nvr-client out
+      - name: Sidecar
+        run: |
+          mkdir -p sidecar
+          lipo -create -output sidecar/nvr-client-universal-apple-darwin target/aarch64-apple-darwin/release/nvr-client target/x86_64-apple-darwin/release/nvr-client
       - uses: actions/upload-artifact@v4
         with:
           name: macos
           path: out/*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-macos
+          path: sidecar/*
+
+  manager:
+    name: Manager app (${{ matrix.name }})
+    needs: [linux, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+            sidecar: sidecar-linux-windows
+            args: --bundles deb,appimage
+          - name: Windows
+            os: windows-latest
+            sidecar: sidecar-linux-windows
+            args: --bundles nsis
+          - name: macOS
+            os: macos-15
+            sidecar: sidecar-macos
+            args: --target universal-apple-darwin --bundles dmg
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.sidecar }}
+          path: nvr-manager/binaries
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nvr-manager -> target
+      - name: Build
+        shell: bash
+        working-directory: nvr-manager
+        run: |
+          chmod +x binaries/* || true
+          npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
+      - name: Collect
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' nvr-manager/Cargo.toml | head -1)
+          mkdir -p out
+          b=nvr-manager/target
+          for f in $b/release/bundle/deb/*.deb; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-linux-amd64.deb; done
+          for f in $b/release/bundle/appimage/*.AppImage; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-linux-x86_64.AppImage; done
+          for f in $b/release/bundle/nsis/*.exe; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-windows-x86_64-setup.exe; done
+          for f in $b/universal-apple-darwin/release/bundle/dmg/*.dmg; do [ -e "$f" ] && cp "$f" out/nvr-manager-$v-macos-universal.dmg; done
+          ls -l out
+          test -n "$(ls out)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manager-${{ matrix.name }}
+          path: out/*
 
   release:
     name: Attach to release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows-test, macos]
+    needs: [linux, windows-test, macos, manager]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -105,6 +185,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "{linux-windows,macos,manager-*}"
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:

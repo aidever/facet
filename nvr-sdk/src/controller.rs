@@ -54,7 +54,29 @@ use crate::{Error, Result};
 pub const API_VERSION: u32 = 1;
 
 pub struct Controller {
-    server: tiny_http::Server,
+    server: Arc<tiny_http::Server>,
+}
+
+/// A running API (from [`spawn`]); [`Handle::stop`] ends it.
+pub struct Handle {
+    server: Arc<tiny_http::Server>,
+    addr: String,
+}
+
+impl Handle {
+    /// The address it listens on.
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// Stops listening (requests being handled still finish).
+    pub fn stop(self) {}
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.server.unblock();
+    }
 }
 
 impl Controller {
@@ -66,7 +88,7 @@ impl Controller {
         }
         let server = tiny_http::Server::http(addr).map_err(|e| Error::Io(std::io::Error::other(format!("listen on {addr}: {e}"))))?;
         let local = server.server_addr().to_ip().map(|a| a.to_string()).unwrap_or_else(|| addr.to_string());
-        Ok((Controller { server }, local))
+        Ok((Controller { server: Arc::new(server) }, local))
     }
 
     /// Serves until the process ends (each request on its own thread).
@@ -79,12 +101,13 @@ impl Controller {
     }
 }
 
-/// Binds and serves on a background thread; returns the address.
-pub fn spawn(manager: Arc<Manager>, addr: &str, secret: &str) -> Result<String> {
+/// Binds and serves on a background thread. Dropping the handle stops it.
+pub fn spawn(manager: Arc<Manager>, addr: &str, secret: &str) -> Result<Handle> {
     let (c, local) = Controller::bind(addr, secret)?;
+    let server = c.server.clone();
     let secret = secret.to_string();
     std::thread::Builder::new().name("nvr-controller".into()).spawn(move || c.run(manager, secret))?;
-    Ok(local)
+    Ok(Handle { server, addr: local })
 }
 
 fn header(k: &str, v: &str) -> Header {
@@ -135,17 +158,8 @@ fn handle(mut req: Request, m: &Manager, secret: &str) {
             Err(e) => return respond(req, 400, json!({"error": format!("body is not JSON: {e}"), "kind": "invalid"})),
         }
     };
-    let url = req.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let q = |k: &str| -> Option<String> {
-        query.split('&').find_map(|kv| {
-            let (a, b) = kv.split_once('=').unwrap_or((kv, ""));
-            (a == k).then(|| percent_decode(b))
-        })
-    };
-    let seg: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let method = req.method().clone();
-    let result = route(m, &method, &seg, &body, &q);
+    let method = req.method().to_string();
+    let result = call(m, &method, req.url(), &body);
     match result {
         Ok(v) => respond(req, 200, v),
         Err(e) => {
@@ -159,6 +173,22 @@ fn handle(mut req: Request, m: &Manager, secret: &str) {
             respond(req, status, json!({"error": e.to_string(), "kind": e.kind()}))
         }
     }
+}
+
+/// One API request without HTTP (`method` like `"GET"`, `url` like
+/// `/servers/ID/history?since=0`): what an embedding app (e.g. a webview
+/// UI) uses to get the same API in-process.
+pub fn call(m: &Manager, method: &str, url: &str, body: &Value) -> Result<Value> {
+    let method: Method = method.to_ascii_uppercase().parse().map_err(|_| Error::Invalid(format!("bad method {method}")))?;
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let q = |k: &str| -> Option<String> {
+        query.split('&').find_map(|kv| {
+            let (a, b) = kv.split_once('=').unwrap_or((kv, ""));
+            (a == k).then(|| percent_decode(b))
+        })
+    };
+    let seg: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    route(m, &method, &seg, body, &q)
 }
 
 fn percent_decode(s: &str) -> String {

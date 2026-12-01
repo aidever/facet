@@ -140,7 +140,12 @@ impl Manager {
             .or_else(viewer::find_binary)
             .ok_or_else(|| Error::NotFound("nvr-client (the viewer) not found; set NVR_CLIENT to its path".into()))?;
         let opts = self.store.settings()?.viewer;
-        let child = viewer::spawn(&bin, &link, &opts, &server.name)?;
+        let log = self.store.dir().join("viewer.log");
+        // Keep it small: start over past 4 MB.
+        if std::fs::metadata(&log).map(|m| m.len() > 4 << 20).unwrap_or(false) {
+            let _ = std::fs::remove_file(&log);
+        }
+        let child = viewer::spawn(&bin, &link, &opts, &server.name, Some(&log))?;
         let info = ViewerInfo { pid: child.id(), server: server.id.clone(), server_name: server.name.clone(), started: now_ms() };
         self.viewers.lock().unwrap().push((child, info.clone()));
         Ok(info)

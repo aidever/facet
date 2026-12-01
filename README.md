@@ -172,9 +172,9 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.2.0/nvr-server-1.2.0-linux-x86_64.tar.gz
-tar xzf nvr-server-1.2.0-linux-x86_64.tar.gz
-cd nvr-server-1.2.0
+curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.3.0/nvr-server-1.3.0-linux-x86_64.tar.gz
+tar xzf nvr-server-1.3.0-linux-x86_64.tar.gz
+cd nvr-server-1.3.0
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
@@ -202,9 +202,40 @@ sudo ./install.sh --uninstall [--purge]                       # 卸载（--purge
 
 > 云服务器请在安全组/防火墙中放行该 TCP 端口。安装脚本会自动在已启用的 ufw 中放行。
 
+### 服务器：Docker
+
+```sh
+docker run -d --name nvr --restart unless-stopped --shm-size 2g \
+  -p 7878:7878 -v nvr-data:/var/lib/nvr \
+  ghcr.io/aidever/nvr-browser:latest
+docker logs -f nvr                     # 首次启动生成指纹，看到 "browser is streaming" 即就绪
+docker exec nvr nvr-entrypoint link    # 客户端链接
+```
+
+环境变量（`NVR_OS`、`NVR_PROXY`、`NVR_PUBLIC_HOST` 等）和 docker compose 示例见 [`docker/README.md`](docker/README.md)。
+
 ### 客户端
 
-从 [Releases](https://github.com/aidever/nvr-browser/releases) 下载：
+从 [Releases](https://github.com/aidever/nvr-browser/releases) 下载。有两种：
+
+**NVR 管理器（推荐）**：服务器管理、指纹配置管理、远端监控，自带浏览器窗口程序。
+
+| 系统 | 文件 |
+|---|---|
+| Windows | `nvr-manager-*-windows-x86_64-setup.exe` |
+| macOS | `nvr-manager-*-macos-universal.dmg`（未签名：第一次请**右键 → 打开**） |
+| Linux | `nvr-manager-*-linux-amd64.deb` 或 `.AppImage` |
+
+- **服务器**：粘贴 `nvr-server link` 的链接添加；实时显示 CPU、内存、磁盘、网络（整机与浏览器进程）、最近 10 分钟曲线、
+  浏览器状态与日志；可重启/停止/启动浏览器、在远端打开网址、管理服务器上各配置的浏览器数据。
+- **指纹配置**：指纹保存在**本机**（`%APPDATA%\nvr-browser\manager`、`~/Library/Application Support/nvr-browser/manager`、
+  `~/.config/nvr-browser/manager`）。新建时由服务器上的 Camoufox 指纹库生成（可选系统、代理、按出口 IP 匹配时区语言）；
+  每个配置可设代理、启动页、分组、标签、备注，可检测代理出口、复制、重新生成、导入/导出（JSON）。
+  **启动**时把指纹和代理发送到服务器，服务器上的浏览器以该身份重启，每个配置有独立的浏览器数据（Cookie、登录状态），
+  切换回来时恢复。服务器重启后保持最后启动的配置。
+- **外部调用接口**：设置里可开启本机 HTTP API（见下文“集成”）。
+
+**单独的窗口程序**（只连接一台服务器，不含管理功能）：
 
 - **Windows**：`nvr-client-windows-x86_64.zip`，解压后运行 `nvr-client.exe`（单文件，无需安装）。
 - **macOS**：`nvr-client-macos-universal.zip`，解压得到 `NVR Browser.app`，拖到“应用程序”。
@@ -227,6 +258,59 @@ hidpi = yes
 
 ---
 
+## 集成与二次开发
+
+管理器的全部功能也可以被其他程序使用，三种方式：
+
+### 1. Rust 库 `nvr-sdk`
+
+```toml
+[dependencies]
+nvr-sdk = { git = "https://github.com/aidever/nvr-browser", tag = "v1.3.0" }   # features = ["controller"] 含 HTTP API
+```
+
+```rust
+use nvr_sdk::{Control, GenerateOptions, LaunchProfile, Link};
+
+let link = Link::parse("nvr://TOKEN@HOST:7878?cert=...").expect("not an nvr:// link");
+let c = Control::connect(&link)?;
+let s = c.stats()?;                                   // CPU、内存、网络、磁盘、浏览器状态
+println!("cpu {:.1}% mem {}/{}", s.cpu, s.mem_used, s.mem_total);
+let fp = c.generate(&GenerateOptions { os: "macos".into(), geoip: true, ..Default::default() })?;
+c.launch(&LaunchProfile { id: "shop-a".into(), name: "店铺 A".into(), fingerprint: fp, proxy: String::new(), url: String::new() })?;
+```
+
+- `Control`：一台服务器的控制连接（监控、日志、启动配置、生成指纹、检测代理、打开网址、管理远端数据）。
+- `Store`：本地的服务器与指纹配置（与管理器共用同一目录格式）；`Manager`：两者合起来，并负责打开窗口（`nvr-client` 进程）。
+- `controller`（feature）：把 `Manager` 作为 HTTP API 提供。
+- 不依赖 WebRender 等渲染代码，编译很快。示例：[`nvr-sdk/examples/nvr-ctl.rs`](nvr-sdk/examples/nvr-ctl.rs)。
+
+### 2. 本机 HTTP API（类似 Clash 的 external-controller）
+
+管理器“设置”里开启，或者不带界面运行窗口程序的 core 模式：
+
+```sh
+nvr-client core --controller 127.0.0.1:9095 --secret 至少8位的密钥 [-d 数据目录]
+```
+
+```sh
+H="Authorization: Bearer 密钥"
+curl -H "$H" -X POST localhost:9095/servers -d '{"name":"美国-1","link":"nvr://..."}'
+curl -H "$H" -X POST localhost:9095/profiles/generate -d '{"name":"店铺 A","os":"windows","proxy":"http://...","geoip":true}'
+curl -H "$H" -X POST localhost:9095/profiles/PROFILE_ID/launch -d '{"viewer":true}'
+curl -H "$H" localhost:9095/servers/SERVER_ID/stats
+```
+
+全部接口（服务器、监控、日志、指纹配置增删改查/生成/导入导出/启动、窗口、设置）见
+[`nvr-sdk/src/controller.rs`](nvr-sdk/src/controller.rs) 开头的表格。JSON 进出；错误为 4xx/5xx 加 `{"error","kind"}`。
+
+### 3. 控制协议
+
+直接连服务器（与窗口相同的 TLS 与令牌，角色 `control`），每行一个 JSON 请求/应答，见
+[`nvr-proto/src/lib.rs`](nvr-proto/src/lib.rs) 中的 `control` 模块。需要服务端 1.3.0 及以上。
+
+---
+
 ## 从源码构建
 
 ```sh
@@ -237,6 +321,9 @@ cargo build --release -p nvr-client -p nvr-server
 scripts/build-windows-gnu.sh
 # macOS 通用 .app：
 scripts/bundle-macos.sh <arm64 nvr-client> <x86_64 nvr-client> out/
+# 管理器（Tauri 2；Linux 需要 libwebkit2gtk-4.1-dev）：先把 nvr-client 复制为
+# nvr-manager/binaries/nvr-client-<目标三元组>，例如 nvr-client-x86_64-unknown-linux-gnu
+cd nvr-manager && npx @tauri-apps/cli@2 build
 ```
 
 浏览器（只在构建服务端发行包时需要，约 1 小时，需要 16 GB 以上内存）：
@@ -255,7 +342,10 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
 | `wr/` | 与浏览器同版本的 WebRender / SWGL 源码（来自 Firefox，MPL-2.0）。 |
 | `nvr-proto/` | 协议常量与链接格式。 |
 | `nvr-server/` | 服务端。 |
-| `nvr-client/` | 客户端（`nvr-client`）与离线回放工具（`nvr-replay`）。 |
+| `nvr-client/` | 窗口程序（`nvr-client`，含 `core` HTTP API 模式）与离线回放工具（`nvr-replay`）。 |
+| `nvr-sdk/` | 给其他程序用的 Rust 库：控制连接、本地存储、HTTP API。 |
+| `nvr-manager/` | 管理器（Tauri 2）。 |
+| `docker/` | Docker 镜像。 |
 | `server/` | 安装脚本、指纹生成器。 |
 | `scripts/` | 构建、打包、测试脚本。 |
 
@@ -263,7 +353,7 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
 
 - 网页视频以 H.264 传输（见上文“视频”），带宽按画面大小约 2–5 Mbit/s；画质低于本地播放，受服务器 CPU 影响（软件编码）。
   Canvas、WebGL 和普通图片以图像传输（较大的为 WebP，见上文），动画多的页面比普通浏览耗带宽。
-- 每个服务器进程是一个浏览器身份；多个身份请运行多个实例（不同端口、不同 `--state` 目录）。
+- 每个服务器进程同一时间运行一个浏览器身份（可在管理器里随时切换配置）；需要同时在线的多个身份请运行多个实例（不同端口、不同 `--state` 目录，或多个容器）。
 - 剪贴板只同步文本；上传不支持选择文件夹。
 - 录制日志达到上限（默认 512 MiB 压缩后大小，持续高强度浏览约 2–3 小时）后，**新的**连接（包括断线重连、电脑睡眠唤醒）
   会让服务器重启浏览器：标签页和登录状态由会话恢复保留，但页面会重新加载，未提交的表单内容会丢失。

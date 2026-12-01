@@ -38,8 +38,9 @@ pub fn find_binary() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(exe_name())).find(|p| p.is_file()))
 }
 
-/// Starts a viewer window for `link`.
-pub fn spawn(binary: &std::path::Path, link: &Link, opts: &ViewerOptions, title: &str) -> std::io::Result<Child> {
+/// Starts a viewer window for `link`. Its messages go to `log` (appended),
+/// if given.
+pub fn spawn(binary: &std::path::Path, link: &Link, opts: &ViewerOptions, title: &str, log: Option<&std::path::Path>) -> std::io::Result<Child> {
     let yn = |b: bool| if b { "yes" } else { "no" };
     let mut c = Command::new(binary);
     c.env("NVR_LINK", link.to_url())
@@ -53,5 +54,8 @@ pub fn spawn(binary: &std::path::Path, link: &Link, opts: &ViewerOptions, title:
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(f) = log.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
+        c.stderr(f);
+    }
     c.spawn()
 }
