@@ -98,7 +98,7 @@ impl AsyncBlobImageRasterizer for BlobReplay {
             .map(|p| {
                 let tile = tiles.get_mut(&p.request).and_then(|q| q.pop_front());
                 let result = match tile {
-                    Some((rect, data)) if !data.is_empty() => RasterizedBlobImage { rasterized_rect: rect, data },
+                    Some((rect, data)) if !data.is_empty() => fit_tile(p, rect, data),
                     // Not rasterized by the browser (or it failed): transparent.
                     _ => {
                         let r = p.descriptor.rect;
@@ -113,6 +113,43 @@ impl AsyncBlobImageRasterizer for BlobReplay {
             })
             .collect()
     }
+}
+
+/// WebRender needs a blob tile's pixels to cover the whole tile it asked for
+/// (`rasterized_rect` only marks the changed part). A tile the browser drew
+/// for an earlier size of the image (the queue can run out of step when an
+/// element is resized) is copied into a buffer of the requested size instead
+/// of tripping the texture cache's length assertion.
+fn fit_tile(p: &BlobImageParams, rect: DeviceIntRect, data: Arc<Vec<u8>>) -> RasterizedBlobImage {
+    let bpp = p.descriptor.format.bytes_per_pixel() as usize;
+    let size = p.descriptor.rect.size();
+    let (w, h) = (size.width.max(0) as usize, size.height.max(0) as usize);
+    let tile_rect = DeviceIntRect::from_size(size.cast_unit());
+    if data.len() == w * h * bpp && tile_rect.contains_box(&rect) {
+        return RasterizedBlobImage { rasterized_rect: rect, data };
+    }
+    // The browser's tile: `data` covers its own whole tile; when the rect
+    // accounts for all of it, that is the rect's size.
+    let src_w = if rect.height() > 0 && data.len() == rect.area() as usize * bpp {
+        rect.width() as usize
+    } else if h > 0 && data.len() % (h * bpp) == 0 {
+        data.len() / (h * bpp)
+    } else {
+        w
+    };
+    let mut out = vec![0u8; w * h * bpp];
+    let row = w.min(src_w) * bpp;
+    for y in 0..h {
+        let src = y * src_w * bpp;
+        if src + row > data.len() {
+            break;
+        }
+        out[y * w * bpp..y * w * bpp + row].copy_from_slice(&data[src..src + row]);
+    }
+    if std::env::var_os("NVR_DEBUG").is_some() {
+        eprintln!("nvr: blob tile {rect:?} ({} bytes) refitted to {w}x{h}", data.len());
+    }
+    RasterizedBlobImage { rasterized_rect: tile_rect, data: Arc::new(out) }
 }
 
 static LOGGER: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
@@ -565,5 +602,48 @@ impl Session {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+
+    fn params(w: i32, h: i32) -> BlobImageParams {
+        BlobImageParams {
+            request: BlobImageRequest {
+                key: BlobImageKey(ImageKey::new(IdNamespace(1), 1)),
+                tile: TileOffset::new(0, 0),
+            },
+            descriptor: BlobImageDescriptor {
+                rect: LayoutIntRect::from_origin_and_size(LayoutIntPoint::new(40, 8), LayoutIntSize::new(w, h)),
+                format: ImageFormat::BGRA8,
+            },
+            dirty_rect: DirtyRect::All,
+        }
+    }
+
+    #[test]
+    fn matching_tile_is_kept() {
+        let data = Arc::new(vec![7u8; 20 * 17 * 4]);
+        let rect = DeviceIntRect::from_origin_and_size(DeviceIntPoint::new(2, 3), DeviceIntSize::new(5, 5));
+        let out = fit_tile(&params(20, 17), rect, data.clone());
+        assert_eq!(out.rasterized_rect, rect);
+        assert!(Arc::ptr_eq(&out.data, &data));
+    }
+
+    #[test]
+    fn tile_for_an_older_size_is_refitted() {
+        // The browser drew 19x17; WebRender now asks for 20x17.
+        let data = Arc::new(vec![9u8; 19 * 17 * 4]);
+        let rect = DeviceIntRect::from_size(DeviceIntSize::new(19, 17));
+        let out = fit_tile(&params(20, 17), rect, data);
+        assert_eq!(out.data.len(), 20 * 17 * 4);
+        assert_eq!(out.rasterized_rect, DeviceIntRect::from_size(DeviceIntSize::new(20, 17)));
+        assert_eq!(&out.data[..19 * 4], &[9u8; 19 * 4][..]);
+        assert_eq!(&out.data[19 * 4..20 * 4], &[0u8; 4][..]);
+        // A bigger old tile is cropped.
+        let big = fit_tile(&params(10, 10), DeviceIntRect::from_size(DeviceIntSize::new(12, 12)), Arc::new(vec![1u8; 12 * 12 * 4]));
+        assert_eq!(big.data.len(), 10 * 10 * 4);
     }
 }

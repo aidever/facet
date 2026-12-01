@@ -104,15 +104,34 @@
       case "kd":
       case "ku": {
         const t = textInput(win);
-        const ev = new win.KeyboardEvent("", { key: m.key, code: m.code || "", repeat: !!m.rep });
-        if (m.t === "kd") {
-          t.keydown(ev);
-        } else {
-          // "quiet": a release the user did not make (focus loss); for
-          // modifiers it only updates the modifier state.
-          // (The flag is an error for non-modifier keys.)
-          const quiet = m.quiet && MODIFIERS.some(([key]) => key === m.key);
-          t.keyup(ev, quiet ? t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT : 0);
+        // "quiet": a release the user did not make (focus loss); for
+        // modifiers it only updates the modifier state.
+        // (The flag is an error for non-modifier keys.)
+        const quiet = m.t === "ku" && m.quiet && MODIFIERS.some(([key]) => key === m.key);
+        const dispatch = (key, code) => {
+          const ev = new win.KeyboardEvent("", { key, code, repeat: !!m.rep });
+          if (m.t === "kd") {
+            t.keydown(ev);
+          } else {
+            t.keyup(ev, quiet ? t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT : 0);
+          }
+        };
+        // Gecko rejects a `code` it does not know and a multi-character
+        // `key` it cannot name (some keyboards and IMEs report such keys):
+        // retry without the code, then as an unidentified key.
+        const tries = [[m.key, m.code || ""], [m.key, ""], ["Unidentified", ""]];
+        for (let i = 0; i < tries.length; i++) {
+          try {
+            dispatch(...tries[i]);
+            if (i > 0) {
+              keyNote(`key ${JSON.stringify(m.key)} code ${JSON.stringify(m.code)} rejected; sent as ${JSON.stringify(tries[i])}`);
+            }
+            break;
+          } catch (e) {
+            if (i === tries.length - 1) {
+              keyNote(`key ${JSON.stringify(m.key)} code ${JSON.stringify(m.code)} dropped: ${e.name || e}`);
+            }
+          }
         }
         break;
       }
@@ -172,6 +191,14 @@
       } catch (e) {
         clients.delete(out);
       }
+    }
+  }
+
+  // Notes about keys the browser would not take (first few only).
+  let keyNotes = 0;
+  function keyNote(s) {
+    if (keyNotes++ < 20) {
+      send({ t: "log", s });
     }
   }
 

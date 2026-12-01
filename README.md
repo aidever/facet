@@ -143,9 +143,9 @@ nvr-server 在启动浏览器时设置 `MOZ_NVR_INPUT_PORT` 和一次性令牌�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.0.0/nvr-server-1.0.0-linux-x86_64.tar.gz
-tar xzf nvr-server-1.0.0-linux-x86_64.tar.gz
-cd nvr-server-1.0.0
+curl -LO https://github.com/aidever/nvr-browser/releases/download/v1.0.1/nvr-server-1.0.1-linux-x86_64.tar.gz
+tar xzf nvr-server-1.0.1-linux-x86_64.tar.gz
+cd nvr-server-1.0.1
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
@@ -232,7 +232,8 @@ cd camoufox-159.0-beta.*/ && git apply /path/to/nvr-browser/gecko/nvr-gecko.patc
 
 ## 已知限制
 
-- 视频、Canvas、WebGL 内容以图像（BGRA + zstd）传输，高帧率视频比普通浏览耗带宽，适合偶尔观看，不适合长时间看高清视频。
+- **网页视频（`<video>`，如 YouTube、B 站）的画面目前不传输**，播放区域显示为纯色块，声音正常；视频通道（H.264 编码）在开发中。
+  Canvas、WebGL 和普通图片以图像（BGRA + zstd）传输，动画多的页面比普通浏览耗带宽。
 - 每个服务器进程是一个浏览器身份；多个身份请运行多个实例（不同端口、不同 `--state` 目录）。
 - 剪贴板只同步文本；上传不支持选择文件夹。
 - 录制日志达到上限（默认 512 MiB 压缩后大小，持续高强度浏览约 2–3 小时）后，**新的**连接（包括断线重连、电脑睡眠唤醒）

@@ -1622,6 +1622,9 @@ impl TextureCacheUpdate {
                 let finish = descriptor.offset +
                     descriptor.size.width * descriptor.format.bytes_per_pixel() +
                     (descriptor.size.height - 1) * descriptor.compute_stride();
+                if bytes.len() < finish as usize {
+                    eprintln!("nvr-debug: short upload {} < {} desc {:?} origin {:?} size {:?} dirty {:?}", bytes.len(), finish, descriptor, origin, size, dirty_rect);
+                }
                 assert!(bytes.len() >= finish as usize);
 
                 TextureUpdateSource::Bytes { data: bytes }
