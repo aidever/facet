@@ -92,6 +92,16 @@ cat > /usr/local/bin/facet-fingerprint <<EOF
 exec "$PREFIX/venv/bin/python" "$PREFIX/facet-fingerprint" --browser "$PREFIX/browser/camoufox-bin" "\$@"
 EOF
 chmod 755 /usr/local/bin/facet-fingerprint
+# The fingerprint data model is downloaded and set up on first use, into the
+# package directory, which the service account cannot write: do that now as
+# root (also on upgrades, where the venv is new but fingerprint.json stays).
+model=$("$PREFIX/venv/bin/python" -c 'import fpgen.pkgman as p; print(p.DATA_DIR)')
+if [ ! -e "$model/.pinned-model" ]; then
+  say "setting up the fingerprint data model"
+  tmp=$(mktemp -d)
+  HOME=/root /usr/local/bin/facet-fingerprint --os windows --out "$tmp/fp.json" >/dev/null
+  rm -rf "$tmp"
+fi
 ln -sf "$PREFIX/facet-server" /usr/local/bin/facet-server
 
 mkdir -p "$ETC" "$STATE"

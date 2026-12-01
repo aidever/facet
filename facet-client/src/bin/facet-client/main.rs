@@ -56,6 +56,8 @@ use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId}
 const APP: &str = "Facet";
 /// `--title`: shown after the page title (e.g. the server's name).
 static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The current connection's engine (wheel turns go there for local scrolling).
+static ENGINE: Mutex<Option<mpsc::Sender<EngineMsg>>> = Mutex::new(None);
 /// macOS: Command acts as Control in the (Windows-identity) browser, so the
 /// usual shortcuts (Cmd+C, Cmd+T, ...) do what a Mac user expects.
 const MAC: bool = cfg!(target_os = "macos");
@@ -83,6 +85,8 @@ enum UserEvent {
     Latency(Option<Duration>),
     /// A temporary title status (download finished) expired.
     ClearStatus(String),
+    /// What the link's token allows: admin, use or view (watch only).
+    Access(String),
 }
 
 fn fail(msg: String) -> ! {
@@ -281,6 +285,7 @@ fn session(
     }
 
     let (tx, rx) = mpsc::channel::<EngineMsg>();
+    *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
     {
         let (tx, proxy, fatal, outbox, pings) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
@@ -349,8 +354,13 @@ fn session(
                                         let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
                                         continue;
                                     }
+                                    "access" => {
+                                        let _ = proxy.send_event(UserEvent::Access(v["access"].as_str().unwrap_or("").into()));
+                                        continue;
+                                    }
                                     "pong" => {
                                         if let Some(rtt) = v["id"].as_u64().and_then(|id| pings.answered(id)) {
+                                            facet::RTT_MS.store(rtt.as_millis() as u64, Ordering::Relaxed);
                                             let _ = proxy.send_event(UserEvent::Latency(Some(rtt)));
                                         }
                                         continue;
@@ -427,7 +437,22 @@ fn engine(
     // Video statistics, logged every 10 s while video plays.
     let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
     loop {
-        let Ok(first) = rx.recv() else { return "engine stopped".into() };
+        let first = if session.scroll_active() {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    session.scroll_tick();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return "engine stopped".into(),
+            }
+        } else {
+            let Ok(m) = rx.recv() else { return "engine stopped".into() };
+            m
+        };
+        if session.scroll_active() {
+            session.scroll_tick();
+        }
         // Apply everything that is already queued before rendering, so a burst
         // of records costs one frame instead of one per record.
         let mut msg = Some(first);
@@ -445,6 +470,11 @@ fn engine(
                 EngineMsg::FrameReady(doc) => {
                     if !dirty.contains(&doc) {
                         dirty.push(doc);
+                    }
+                }
+                EngineMsg::Wheel(dx, dy, mode) => {
+                    if !catching_up {
+                        session.wheel(dx, dy, mode)
                     }
                 }
                 EngineMsg::Image(key, px) => session.image(key, px),
@@ -584,11 +614,15 @@ struct Input {
     held: HashMap<String, String>,
     /// Keyboard diagnostics written to the log so far (capped).
     key_notes: u32,
+    /// The token only allows watching: nothing is sent.
+    view_only: bool,
 }
 
 impl Input {
     fn send(&mut self, v: serde_json::Value) {
-        self.outbox.send(&v);
+        if !self.view_only {
+            self.outbox.send(&v);
+        }
     }
 
     fn mods(&self) -> u32 {
@@ -824,6 +858,13 @@ impl App {
             }
             None => page,
         };
+        let ro;
+        let page = if self.input.view_only {
+            ro = format!("{page} · view only");
+            ro.as_str()
+        } else {
+            page
+        };
         let ms;
         let page = match self.latency.filter(|_| self.show_latency) {
             Some(d) => {
@@ -933,6 +974,14 @@ impl ApplicationHandler<UserEvent> for App {
                     self.push_clipboard();
                 }
             }
+            UserEvent::Access(a) => {
+                let view_only = a == "view";
+                if view_only != self.input.view_only {
+                    log(&format!("access: {a}"));
+                    self.input.view_only = view_only;
+                    self.update_title();
+                }
+            }
             UserEvent::Loading(on) => {
                 self.status = on.then(|| "loading…".to_owned());
                 self.update_title();
@@ -975,6 +1024,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 None => window.set_cursor_visible(false),
             },
+            // Someone else's file picker: only who operates the browser answers.
+            UserEvent::Pick(_) if self.input.view_only => {}
             UserEvent::Pick(req) => {
                 let outbox = self.input.outbox.clone();
                 thread::spawn(move || files::pick_and_upload(outbox, req));
@@ -1082,6 +1133,12 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let ((x, y), m) = (self.input.remote_pos(), self.input.mods());
                 self.input.send(json!({"t": "wh", "x": x, "y": y, "dx": dx, "dy": dy, "mode": mode, "m": m}));
+                // Ctrl+wheel zooms; it does not scroll.
+                if !self.input.view_only && m & 2 == 0 {
+                    if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        let _ = tx.send(EngineMsg::Wheel(dx as f32, dy as f32, mode));
+                    }
+                }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                 if event.logical_key == Key::Named(NamedKey::F11)
@@ -1383,6 +1440,7 @@ fn main() {
             dpr: 1.0,
             held: HashMap::new(),
             key_notes: 0,
+            view_only: false,
         },
         initial: (width, height),
         window: None,

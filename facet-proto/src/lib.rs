@@ -5,19 +5,23 @@
 //! Wire protocol between facet-server and facet-client.
 //!
 //! A client opens two TLS connections to the server, each starting with one
-//! JSON hello line: `{"v": PROTOCOL, "token": "...", "role": "view" | "input"}`.
+//! JSON hello line: `{"v": PROTOCOL, "token": "...", "role": "view" | "input",
+//! "profile": "..."}`. A server runs one browser per launched profile;
+//! `profile` picks one (default: the one launched last).
 //!
 //! - **view**: the server answers with a zstd stream of the recorder's
 //!   `MAGIC` followed by frames `kind: u8, len: u32 LE, payload` (see the
 //!   `KIND_*` constants). WebRender records and browser state events are
 //!   replayed from the start of the browser's run, so a client that connects
 //!   late gets the same picture; audio, files and one-off events are sent
-//!   only to the clients connected at the time.
+//!   only to the clients connected at the time. The first event says what
+//!   the token allows: `{"t":"access","access":"admin"|"use"|"view","profile":"..."}`.
 //! - **input**: the client sends one JSON object per line (mouse, keys, text,
 //!   resize, clipboard, uploads, pings). The server never writes to it; a
 //!   ping with an `"id"` is answered on the view stream with the event
 //!   `{"t":"pong","id":...}` (to every viewer, after what they have queued),
-//!   which clients use to show the latency.
+//!   which clients use to show the latency. With a view-only token only
+//!   pings and keyframe requests are accepted.
 //! - **control**: monitoring and management, see [`control`].
 
 /// Bumped on any incompatible change of the hello, frames or events.
@@ -63,21 +67,28 @@ pub mod video;
 /// | `info` | | `version`, `protocol`, `control`, `hostname`, `os`, `kernel`, `cpu_model`, `cores`, `generator` (bool: can make fingerprints), `server_uptime`, `browser` |
 /// | `stats` | | `t` (Unix ms), `cpu`, `browser_cpu` (% of the machine), `mem_used`, `mem_total`, `browser_rss`, `net_rx`, `net_tx` (bytes/s), `disk_used`, `disk_total`, `load` [3], `cores`, `uptime`, `server_uptime`, `browser` |
 /// | `history` | `since` (Unix ms) | `samples`: the 1 s samples of the last 10 minutes (fields as `stats`, without the totals) |
-/// | `launch` | `profile`: `{"id", "name", "fingerprint": {"env", "prefs"}, "proxy", "url"}` | — the browser restarts as that profile (own profile directory per id; `"id": "default"` is the server's command-line profile) |
-/// | `stop` / `start` / `restart` | | |
+/// | `launch` | `profile`: `{"id", "name", "fingerprint": {"env", "prefs"}, "proxy", "url"}` | — starts a browser for that profile next to the others (own profile directory per id; `"id": "default"` is the server's command-line profile), or restarts its browser with the new settings |
+/// | `stop` / `start` / `restart` | `profile` (id; default: the last launched) | — `stop` keeps the browser listed (stopped) |
+/// | `close` | `profile` | — stops that browser and removes it from the list |
 /// | `generate` | `os` (windows, macos, linux), `proxy`, `geoip` (bool), `locale` | `fingerprint` |
 /// | `check_proxy` | `proxy` (empty: none) | `ip`, `country`, `region`, `city`, `org`, `timezone`, `loc`, `latency_ms` |
 /// | `profiles` | | `profiles`: `[{"id", "size", "modified", "active"}]`, the profile directories on the server |
 /// | `delete_profile` | `profile` (its id) | |
 /// | `logs` | `n` | `lines`: `[[unix ms, text], ...]` |
-/// | `open_url` | `url` | |
+/// | `open_url` | `url`, `profile` | |
+/// | `tokens` | | `tokens`: `[{"id", "name", "access", "profile", "created", "link"}]` (the main token is `"id": "main"`) |
+/// | `create_token` | `name`, `access` (`use`: view and operate; `view`: watch only), `profile` (optional: only that browser) | `token` (as in `tokens`) |
+/// | `revoke_token` | `token` (its id) | — its connections are closed |
+/// | `rotate_token` | | `link`: the new main link; every connection made with the old one is closed (this one after the reply) |
 ///
-/// `browser` is `{"state": "running" | "starting" | "stopped", "pid", "uptime", "generation", "viewers", "log_bytes", "profile": {"id", "name"}, "screen": [w, h]}`.
+/// `browser` is `{"state": "running" | "starting" | "stopped", "pid", "uptime", "generation", "viewers", "log_bytes", "profile": {"id", "name"}, "screen": [w, h], "cpu", "rss"}`
+/// (the browser launched last); `info` and `stats` also have `browsers`, all of them, and `max_browsers`.
+/// Only the main token (access `admin`) may open a control connection.
 pub mod control {}
 
 /// Version of the control commands; servers without the control role close
 /// the connection after the hello.
-pub const CONTROL_VERSION: u64 = 1;
+pub const CONTROL_VERSION: u64 = 2;
 
 /// `data` is JSON `{"name": "...", "size": n}`.
 pub const FILE_BEGIN: u8 = 0;
@@ -92,7 +103,7 @@ pub const AUDIO_FRAME: usize = 960;
 /// Default TCP port.
 pub const DEFAULT_PORT: u16 = 7878;
 
-/// A parsed `facet://TOKEN@HOST:PORT?cert=SHA256` connection link.
+/// A parsed `facet://TOKEN@HOST:PORT?cert=SHA256[&profile=ID]` connection link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     pub token: String,
@@ -100,6 +111,13 @@ pub struct Link {
     pub server: String,
     /// Lower-case hex SHA-256 of the server certificate (DER).
     pub cert: String,
+    /// The browser (profile id) to show; none: the one launched last.
+    pub profile: Option<String>,
+}
+
+/// Profile ids: 1 to 64 letters, digits, `-` and `_`.
+pub fn valid_profile_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Link {
@@ -109,6 +127,10 @@ impl Link {
         let (server, query) = rest.split_once('?')?;
         let server = server.trim_end_matches('/');
         let cert = query.split('&').find_map(|kv| kv.strip_prefix("cert="))?.to_ascii_lowercase();
+        let profile = query.split('&').find_map(|kv| kv.strip_prefix("profile="));
+        if profile.is_some_and(|p| !valid_profile_id(p)) {
+            return None;
+        }
         let ok = !token.is_empty()
             && !server.is_empty()
             && cert.len() == 64
@@ -121,11 +143,22 @@ impl Link {
                 format!("{server}:{DEFAULT_PORT}")
             },
             cert,
+            profile: profile.map(str::to_owned),
         })
     }
 
     pub fn to_url(&self) -> String {
-        format!("facet://{}@{}?cert={}", self.token, self.server, self.cert)
+        let mut s = format!("facet://{}@{}?cert={}", self.token, self.server, self.cert);
+        if let Some(p) = &self.profile {
+            s.push_str("&profile=");
+            s.push_str(p);
+        }
+        s
+    }
+
+    /// The same link for another browser (profile id; none: the last launched).
+    pub fn with_profile(&self, profile: Option<&str>) -> Link {
+        Link { profile: profile.map(str::to_owned), ..self.clone() }
     }
 }
 
@@ -153,6 +186,11 @@ mod tests {
         assert_eq!(l.server, "example.com:7878");
         assert_eq!(l.cert, cert);
         assert!(Link::parse("facet://tok@h:1?cert=zz").is_none());
+        let l = Link::parse(&format!("facet://tok@h:1?cert={cert}&profile=a-1")).unwrap();
+        assert_eq!(l.profile.as_deref(), Some("a-1"));
+        assert_eq!(Link::parse(&l.to_url()), Some(l.clone()));
+        assert_eq!(l.with_profile(None).to_url(), format!("facet://tok@h:1?cert={cert}"));
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&profile=../x")).is_none());
         assert!(Link::parse("http://x").is_none());
     }
 }

@@ -23,6 +23,9 @@ pub struct ViewerInfo {
     pub pid: u32,
     pub server: String,
     pub server_name: String,
+    /// The profile whose browser it shows; none: the one launched last.
+    #[serde(default)]
+    pub profile: Option<String>,
     /// Unix ms.
     pub started: u64,
 }
@@ -87,9 +90,10 @@ impl Manager {
         }
     }
 
-    /// Sends the profile's fingerprint to the server, which restarts its
-    /// browser as that profile; then opens a viewer window (or keeps the
-    /// open one: it reconnects by itself).
+    /// Sends the profile's fingerprint to the server, which starts a browser
+    /// for it next to the others (or restarts its browser with it); then
+    /// opens a viewer window for that browser (or keeps the open one: it
+    /// reconnects by itself).
     pub fn launch(&self, profile_id: &str, server_id: Option<&str>, open_viewer: bool) -> Result<Option<ViewerInfo>> {
         let p = self.store.profile(profile_id)?;
         let server = self.pick_server(&p, server_id)?;
@@ -98,10 +102,26 @@ impl Manager {
         if !open_viewer {
             return Ok(None);
         }
-        if let Some(v) = self.viewers().into_iter().find(|v| v.server == server.id) {
+        if let Some(v) = self.viewers().into_iter().find(|v| v.server == server.id && v.profile.as_deref() == Some(p.id.as_str())) {
             return Ok(Some(v));
         }
-        self.open_viewer(&server.id).map(Some)
+        self.open_viewer(&server.id, Some(&p.id)).map(Some)
+    }
+
+    /// A new main token for a server: the stored link is updated and open
+    /// viewer windows of that server are reopened with it.
+    pub fn rotate_token(&self, server_id: &str) -> Result<Server> {
+        let mut server = self.store.server(server_id)?;
+        let link = self.control(server_id)?.rotate_token()?;
+        server.link = link;
+        let server = self.store.update_server(&server)?;
+        self.disconnect(server_id);
+        let open: Vec<ViewerInfo> = self.viewers().into_iter().filter(|v| v.server == server_id).collect();
+        for v in open {
+            let _ = self.close_viewer(v.pid);
+            let _ = self.open_viewer(server_id, v.profile.as_deref());
+        }
+        Ok(server)
     }
 
     /// Makes a fingerprint on the server and stores it as a new profile.
@@ -129,9 +149,11 @@ impl Manager {
         self.store.save_profile(&p)
     }
 
-    pub fn open_viewer(&self, server_id: &str) -> Result<ViewerInfo> {
+    /// A viewer window for the browser of `profile` (none: the one launched
+    /// last) on a server.
+    pub fn open_viewer(&self, server_id: &str, profile: Option<&str>) -> Result<ViewerInfo> {
         let server = self.store.server(server_id)?;
-        let link = server.parsed_link()?;
+        let link = server.parsed_link()?.with_profile(profile);
         let bin = self
             .viewer_binary
             .lock()
@@ -145,8 +167,18 @@ impl Manager {
         if std::fs::metadata(&log).map(|m| m.len() > 4 << 20).unwrap_or(false) {
             let _ = std::fs::remove_file(&log);
         }
-        let child = viewer::spawn(&bin, &link, &opts, &server.name, Some(&log))?;
-        let info = ViewerInfo { pid: child.id(), server: server.id.clone(), server_name: server.name.clone(), started: now_ms() };
+        let title = match profile.and_then(|id| self.store.profile(id).ok()) {
+            Some(p) if !p.name.is_empty() => format!("{} · {}", p.name, server.name),
+            _ => server.name.clone(),
+        };
+        let child = viewer::spawn(&bin, &link, &opts, &title, Some(&log))?;
+        let info = ViewerInfo {
+            pid: child.id(),
+            server: server.id.clone(),
+            server_name: server.name.clone(),
+            profile: profile.map(str::to_owned),
+            started: now_ms(),
+        };
         self.viewers.lock().unwrap().push((child, info.clone()));
         Ok(info)
     }

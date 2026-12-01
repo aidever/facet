@@ -11,7 +11,6 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -19,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::browser::{Browser, Config};
-use crate::profile::{self, Generator};
+use crate::access::Access;
+use crate::browsers::Browsers;
+use crate::profile;
 use crate::sysstats::{now_ms, Stats};
 
 /// A request line longer than this ends the connection.
@@ -29,12 +29,9 @@ const MAX_LINE: usize = 4 << 20;
 const IDLE: Duration = Duration::from_secs(120);
 
 pub struct Control {
-    pub browser: Arc<Browser>,
+    pub browsers: Arc<Browsers>,
+    pub access: Arc<Access>,
     pub stats: Arc<Stats>,
-    pub state: PathBuf,
-    /// The command-line profile.
-    pub default_cfg: Config,
-    pub generator: Generator,
     pub started: Instant,
 }
 
@@ -93,7 +90,9 @@ impl Control {
     }
 
     fn handle(&self, req: &Value) -> Result<Value, String> {
-        let b = &self.browser;
+        let bs = &self.browsers;
+        // The browser a command is about: `profile`, else the primary one.
+        let target = || req["profile"].as_str().filter(|p| !p.is_empty());
         match req["t"].as_str().unwrap_or("") {
             "ping" => Ok(json!({})),
             "info" => Ok(self.info()),
@@ -103,35 +102,19 @@ impl Control {
                 Ok(json!({"samples": self.stats.history(since).iter().map(|s| s.to_json()).collect::<Vec<_>>()}))
             }
             "launch" => {
-                let p = &req["profile"];
-                let id = p["id"].as_str().unwrap_or("");
-                let cfg = if id == profile::DEFAULT_ID {
-                    profile::clear_active(&self.state);
-                    self.default_cfg.clone()
-                } else {
-                    let cfg = profile::config_for(&self.default_cfg, &self.state, &self.generator, p)?;
-                    profile::save_active(&self.state, p);
-                    cfg
-                };
-                eprintln!("facet-server: a client launched profile {} \"{}\"", cfg.profile_id, cfg.profile_name);
-                b.reconfigure(cfg);
+                bs.launch(&req["profile"])?;
                 Ok(json!({}))
             }
-            "stop" => {
-                b.pause();
-                Ok(json!({}))
-            }
-            "start" => {
-                b.resume();
-                Ok(json!({}))
-            }
+            "stop" => bs.stop(target()).map(|_| json!({})),
+            "start" => bs.start(target()).map(|_| json!({})),
             "restart" => {
-                b.resume();
-                b.request_restart();
+                bs.start(target())?;
+                bs.find(target())?.request_restart();
                 Ok(json!({}))
             }
+            "close" => bs.close(target()).map(|_| json!({})),
             "generate" => {
-                let fp = self.generator.generate(
+                let fp = bs.generator.generate(
                     req["os"].as_str().unwrap_or("windows"),
                     req["proxy"].as_str(),
                     req["geoip"].as_bool().unwrap_or(false),
@@ -141,18 +124,16 @@ impl Control {
             }
             "check_proxy" => check_proxy(req["proxy"].as_str().unwrap_or("")),
             "profiles" => {
-                let active = b.config().profile_id;
-                Ok(json!({"profiles": profile::list(&self.state, &self.default_cfg, &active)}))
+                let active = bs.primary_id();
+                Ok(json!({"profiles": profile::list(&bs.state, &bs.default_cfg, &active)}))
             }
             "delete_profile" => {
                 let id = req["profile"].as_str().unwrap_or("");
                 if !profile::valid_id(id) || id == profile::DEFAULT_ID {
                     return Err(format!("cannot delete profile {id:?}"));
                 }
-                if b.config().profile_id == id {
-                    return Err("the profile is running; launch another one first".into());
-                }
-                let dir = profile::profile_dir(&self.state, &self.default_cfg, id);
+                bs.release(id)?;
+                let dir = profile::profile_dir(&bs.state, &bs.default_cfg, id);
                 match std::fs::remove_dir_all(&dir) {
                     Ok(()) => Ok(json!({})),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
@@ -168,31 +149,35 @@ impl Control {
                 if url.is_empty() {
                     return Err("no url".into());
                 }
-                b.send_input(&json!({"t": "nav", "url": url}));
+                bs.find(target())?.send_input(&json!({"t": "nav", "url": url}));
                 Ok(json!({}))
+            }
+            "tokens" => Ok(json!({"tokens": self.access.list()})),
+            "create_token" => {
+                let t = self.access.create(req["name"].as_str().unwrap_or(""), req["access"].as_str().unwrap_or(""), target())?;
+                Ok(json!({"token": t}))
+            }
+            "revoke_token" => self.access.revoke(req["token"].as_str().unwrap_or("")).map(|_| json!({})),
+            "rotate_token" => {
+                let link = self.access.rotate(Duration::from_millis(1500))?;
+                Ok(json!({"link": link.to_url()}))
             }
             other => Err(format!("unknown command {other:?} (server {})", env!("CARGO_PKG_VERSION"))),
         }
     }
 
-    fn browser_json(&self) -> Value {
-        let b = &self.browser;
-        let cfg = b.config();
-        let hub = b.shared.lock();
-        json!({
-            "state": if b.paused() { "stopped" } else if b.pid().is_some() { "running" } else { "starting" },
-            "pid": b.pid(),
-            "uptime": b.run_time().map(|d| d.as_secs()),
-            "generation": hub.generation,
-            "viewers": hub.viewers.len(),
-            "log_bytes": hub.bytes,
-            "profile": {"id": cfg.profile_id, "name": cfg.profile_name},
-            "screen": [cfg.screen.0, cfg.screen.1],
-        })
+    /// The primary browser, and all of them.
+    fn browsers_json(&self) -> (Value, Value) {
+        let all = self.browsers.json(&self.stats);
+        let primary = all.first().cloned().unwrap_or_else(|| {
+            json!({"state": "stopped", "pid": null, "viewers": 0, "profile": {"id": self.browsers.primary_id(), "name": ""}})
+        });
+        (primary, Value::Array(all))
     }
 
     fn info(&self) -> Value {
         let s = &self.stats;
+        let (primary, all) = self.browsers_json();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": facet_proto::PROTOCOL,
@@ -202,9 +187,11 @@ impl Control {
             "kernel": s.kernel,
             "cpu_model": s.cpu_model,
             "cores": s.cores,
-            "generator": self.generator.available(),
+            "generator": self.browsers.generator.available(),
             "server_uptime": self.started.elapsed().as_secs(),
-            "browser": self.browser_json(),
+            "browser": primary,
+            "browsers": all,
+            "max_browsers": self.browsers.max,
         })
     }
 
@@ -218,7 +205,10 @@ impl Control {
         v["cores"] = s.cores.into();
         v["uptime"] = s.uptime().into();
         v["server_uptime"] = self.started.elapsed().as_secs().into();
-        v["browser"] = self.browser_json();
+        let (primary, all) = self.browsers_json();
+        v["browser"] = primary;
+        v["browsers"] = all;
+        v["max_browsers"] = self.browsers.max.into();
         if v["t"] == 0 {
             v["t"] = now_ms().into();
         }

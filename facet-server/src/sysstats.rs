@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::browser::Browser;
+use crate::browsers::Browsers;
 
 const EVERY: Duration = Duration::from_secs(1);
 const KEEP: usize = 600;
@@ -25,7 +25,7 @@ pub struct Sample {
     pub t: u64,
     /// Whole machine, 0..100.
     pub cpu: f32,
-    /// The browser's processes, in % of the whole machine.
+    /// All browsers' processes, in % of the whole machine.
     pub browser_cpu: f32,
     pub mem_used: u64,
     pub mem_total: u64,
@@ -47,6 +47,8 @@ impl Sample {
 
 pub struct Stats {
     history: Mutex<VecDeque<Sample>>,
+    /// Latest (cpu %, rss) per browser, by profile id.
+    per_browser: Mutex<HashMap<String, (f32, u64)>>,
     pub cores: usize,
     pub cpu_model: String,
     pub hostname: String,
@@ -115,12 +117,17 @@ fn net_bytes() -> (u64, u64) {
     (rx, tx)
 }
 
-/// (cpu jiffies, rss bytes) of `root` and all its descendants.
-fn tree(root: u32) -> (u64, u64) {
+/// Parent and (cpu jiffies, rss bytes) of every process.
+struct Procs {
+    parent: HashMap<u32, u32>,
+    usage: HashMap<u32, (u64, u64)>,
+}
+
+fn procs() -> Procs {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let mut parent: HashMap<u32, u32> = HashMap::new();
     let mut usage: HashMap<u32, (u64, u64)> = HashMap::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else { return (0, 0) };
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Procs { parent, usage } };
     for e in dir.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
         let stat = read(&format!("/proc/{pid}/stat"));
@@ -136,8 +143,14 @@ fn tree(root: u32) -> (u64, u64) {
         parent.insert(pid, ppid);
         usage.insert(pid, (jiffies, rss));
     }
+    Procs { parent, usage }
+}
+
+/// (cpu jiffies, rss bytes) of `root` and all its descendants.
+fn tree(p: &Procs, root: u32) -> (u64, u64) {
+    let (parent, usage) = (&p.parent, &p.usage);
     let mut total = (0, 0);
-    for (&pid, &(j, r)) in &usage {
+    for (&pid, &(j, r)) in usage {
         let mut p = pid;
         for _ in 0..64 {
             if p == root {
@@ -159,7 +172,7 @@ pub fn now_ms() -> u64 {
 }
 
 impl Stats {
-    pub fn start(browser: Arc<Browser>, disk_path: &Path) -> Arc<Stats> {
+    pub fn start(browsers: Arc<Browsers>, disk_path: &Path) -> Arc<Stats> {
         let cpuinfo = read("/proc/cpuinfo");
         let cpu_model = cpuinfo
             .lines()
@@ -171,6 +184,7 @@ impl Stats {
             .unwrap_or_else(|| "Linux".into());
         let stats = Arc::new(Stats {
             history: Mutex::new(VecDeque::with_capacity(KEEP)),
+            per_browser: Mutex::default(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             cpu_model,
             hostname: read("/proc/sys/kernel/hostname").trim().to_string(),
@@ -184,7 +198,8 @@ impl Stats {
             .spawn(move || {
                 let mut last_cpu = cpu_times();
                 let mut last_net = net_bytes();
-                let mut last_browser: Option<(u32, u64)> = None;
+                // Browser pid -> its jiffies at the last sample.
+                let mut last_browser: HashMap<u32, u64> = HashMap::new();
                 loop {
                     std::thread::sleep(EVERY);
                     let cpu = cpu_times();
@@ -198,17 +213,24 @@ impl Stats {
                         ..Default::default()
                     };
                     (sample.mem_used, sample.mem_total) = memory();
-                    match browser.pid() {
-                        Some(pid) => {
-                            let (j, rss) = tree(pid);
-                            sample.browser_rss = rss;
-                            if let Some((_, lj)) = last_browser.filter(|l| l.0 == pid && total > 0) {
-                                sample.browser_cpu = (j.saturating_sub(lj) as f32 * 100.0 / total as f32).min(100.0);
-                            }
-                            last_browser = Some((pid, j));
-                        }
-                        None => last_browser = None,
+                    let table = procs();
+                    let mut now_browser = HashMap::new();
+                    let mut per = HashMap::new();
+                    for b in browsers.all() {
+                        let Some(pid) = b.pid() else { continue };
+                        let (j, rss) = tree(&table, pid);
+                        let cpu = match last_browser.get(&pid) {
+                            Some(&lj) if total > 0 => (j.saturating_sub(lj) as f32 * 100.0 / total as f32).min(100.0),
+                            _ => 0.0,
+                        };
+                        now_browser.insert(pid, j);
+                        sample.browser_rss += rss;
+                        sample.browser_cpu += cpu;
+                        per.insert(b.config().profile_id, (cpu, rss));
                     }
+                    sample.browser_cpu = sample.browser_cpu.min(100.0);
+                    last_browser = now_browser;
+                    *s.per_browser.lock().unwrap() = per;
                     last_cpu = cpu;
                     last_net = net;
                     let mut h = s.history.lock().unwrap();
@@ -220,6 +242,10 @@ impl Stats {
             })
             .expect("stats thread");
         stats
+    }
+
+    pub fn per_browser(&self) -> HashMap<String, (f32, u64)> {
+        self.per_browser.lock().unwrap().clone()
     }
 
     pub fn latest(&self) -> Sample {
@@ -266,7 +292,7 @@ mod tests {
         let (used, total) = memory();
         assert!(total > 0 && used <= total, "{used} {total}");
         // This process and its threads.
-        let (_, rss) = tree(std::process::id());
+        let (_, rss) = tree(&procs(), std::process::id());
         assert!(rss > 0);
     }
 }

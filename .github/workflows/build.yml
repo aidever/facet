@@ -18,8 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: System packages
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev libgtk-3-dev cmake nasm mingw-w64 xvfb
+          scripts/apt-install.sh libasound2-dev libgtk-3-dev cmake nasm mingw-w64 xvfb
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
       - uses: dtolnay/rust-toolchain@stable
@@ -97,6 +96,13 @@ jobs:
           # The cmake crate used by opus does not pass the target arch to CMake.
           CMAKE_OSX_ARCHITECTURES=arm64 cargo build --release -p facet-client --target aarch64-apple-darwin
           CMAKE_OSX_ARCHITECTURES=x86_64 cargo build --release -p facet-client --target x86_64-apple-darwin
+      # The same self-signed certificate every version (scripts/macos-sign-cert.sh):
+      # macOS keeps the permissions given to the previous version.
+      - name: Signing certificate
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: scripts/macos-import-cert.sh
       - name: Bundle
         run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release/facet-client target/x86_64-apple-darwin/release/facet-client out
       - name: Sidecar
@@ -130,7 +136,8 @@ jobs:
           - name: macOS
             os: macos-15
             sidecar: sidecar-macos
-            args: --target universal-apple-darwin --bundles dmg
+            # The .dmg is made below (Tauri's bundle_dmg.sh sometimes fails on the runners).
+            args: --target universal-apple-darwin --bundles app
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -142,9 +149,13 @@ jobs:
           path: facet-manager/binaries
       - name: System packages
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+        run: scripts/apt-install.sh libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Signing certificate
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: scripts/macos-import-cert.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
@@ -154,6 +165,10 @@ jobs:
       - name: Build
         shell: bash
         working-directory: facet-manager
+        env:
+          # Signs the updater files (.sig); the public key is in tauri.conf.json.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           chmod +x binaries/* || true
           # A universal build also builds each architecture, which needs its own name.
@@ -161,7 +176,27 @@ jobs:
             cp binaries/facet-client-universal-apple-darwin binaries/facet-client-aarch64-apple-darwin
             cp binaries/facet-client-universal-apple-darwin binaries/facet-client-x86_64-apple-darwin
           fi
-          npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
+          extra=()
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::no TAURI_SIGNING_PRIVATE_KEY: no updater files"
+            extra=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          npx --yes @tauri-apps/cli@2 build --ci ${{ matrix.args }} "${extra[@]}"
+      - name: DMG
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          cp -R facet-manager/target/universal-apple-darwin/release/bundle/macos/*.app "$dir/"
+          ln -s /Applications "$dir/Applications"
+          codesign -dvv "$dir"/*.app 2>&1 | grep -E '^(Identifier|Authority|Signature)=' || true
+          mkdir -p facet-manager/target/dmg
+          for i in 1 2 3; do
+            hdiutil create -volname "Facet Manager" -srcfolder "$dir" -ov -format UDZO facet-manager/target/dmg/facet-manager.dmg && break
+            [ $i = 3 ] && { echo "::error::hdiutil failed"; exit 1; }
+            echo "hdiutil failed, retrying in 10 s ($i/3)"
+            sleep 10
+          done
       - name: Collect
         shell: bash
         run: |
@@ -169,9 +204,14 @@ jobs:
           mkdir -p out
           b=facet-manager/target
           for f in $b/release/bundle/deb/*.deb; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-linux-amd64.deb; done
+          # Updater files with their .sig (see scripts/updater-manifest.py).
           for f in $b/release/bundle/appimage/*.AppImage; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-linux-x86_64.AppImage; done
+          for f in $b/release/bundle/appimage/*.AppImage.sig; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-linux-x86_64.AppImage.sig; done
           for f in $b/release/bundle/nsis/*.exe; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-windows-x86_64-setup.exe; done
-          for f in $b/universal-apple-darwin/release/bundle/dmg/*.dmg; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-macos-universal.dmg; done
+          for f in $b/release/bundle/nsis/*.exe.sig; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-windows-x86_64-setup.exe.sig; done
+          for f in $b/dmg/*.dmg; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-macos-universal.dmg; done
+          for f in $b/universal-apple-darwin/release/bundle/macos/*.app.tar.gz; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-macos-universal.app.tar.gz; done
+          for f in $b/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig; do [ -e "$f" ] && cp "$f" out/facet-manager-$v-macos-universal.app.tar.gz.sig; done
           ls -l out
           test -n "$(ls out)"
       - uses: actions/upload-artifact@v4
@@ -187,12 +227,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: "{linux-windows,macos,manager-*}"
           merge-multiple: true
+      - name: Updater manifest and checksums
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          # Release notes: docs/release-notes/<tag>.md (also shown by the manager's updater).
+          cp "docs/release-notes/$GITHUB_REF_NAME.md" notes.md 2>/dev/null || echo "Facet $GITHUB_REF_NAME" > notes.md
+          python3 scripts/updater-manifest.py dist "$v" "$GITHUB_REPOSITORY" notes.md
+          (cd dist && sha256sum -- * > SHA256SUMS)
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body_path: notes.md
           draft: true

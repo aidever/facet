@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Facet Manager",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "identifier": "io.github.aidever.facet-manager",
   "build": {
     "frontendDist": "ui"
@@ -18,7 +18,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost https://api.github.com"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
@@ -50,12 +50,29 @@
       "minimumSystemVersion": "11.0"
     },
     "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
       "nsis": {
+        "installMode": "currentUser",
         "languages": [
           "SimpChinese",
           "English"
         ],
         "displayLanguageSelector": false
+      }
+    },
+    "createUpdaterArtifacts": true,
+    "publisher": "aidever"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMwRTFGRjkzNDFFNUM1MTgKUldRWXhlVkJrLy9oTUdxUmxJVjJROUlOYXNnd1RYckhnZExvaU5TeWxCUGxseHltRFpaa3RscHgK",
+      "endpoints": [
+        "https://github.com/aidever/facet/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

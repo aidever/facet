@@ -1,6 +1,7 @@
 #!/bin/bash
 # Makes "Facet.app" (universal: Apple silicon + Intel) from the two
-# facet-client builds, signs it ad hoc and zips it.
+# facet-client builds, signs it (with $MACOS_SIGN_IDENTITY, see
+# scripts/macos-import-cert.sh; ad hoc without it) and zips it.
 #   scripts/bundle-macos.sh <arm64 facet-client> <x86_64 facet-client> <out-dir>
 set -euo pipefail
 arm=$1 x86=$2 out=$3
@@ -26,7 +27,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --deep -s - "$app"
+# The same certificate and identifier every version: macOS keeps the
+# permissions granted to the previous version.
+codesign --force --sign "${MACOS_SIGN_IDENTITY:--}" --identifier io.github.aidever.facet --timestamp=none "$app"
+codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|Signature)=' || true
 (cd "$out" && ditto -c -k --keepParent "Facet.app" facet-client-macos-universal.zip)
 rm -rf "$app"
 ls -la "$out"

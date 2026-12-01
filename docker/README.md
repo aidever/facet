@@ -37,10 +37,11 @@ docker exec facet facet-entrypoint link
 | `FACET_PORT` | `7878` | 容器内监听端口 |
 | `FACET_AUDIO` | `1` | `0`：不传声音 |
 | `FACET_START_URL` | 空 | 浏览器启动页 |
-| `FACET_TOKEN` | 随机 | 固定的连接令牌（默认首次启动随机生成并保存） |
+| `FACET_TOKEN` | 随机 | 固定的主令牌（默认首次启动随机生成并保存；设了它就不能在管理器里更换主令牌） |
+| `FACET_MAX_BROWSERS` | `4` | 同时运行的浏览器数（每个约 0.5–1.5 GB 内存；`--shm-size` 也要相应调大） |
 | `FACET_ARGS` | 空 | 其他 `facet-server` 参数 |
 
-客户端在“指纹管理”里下发的指纹会覆盖 `FACET_OS` 等首次生成的默认指纹，并在容器重启后保持。
+管理器启动的指纹配置各自运行一个浏览器（与默认浏览器并行），容器重启后正在运行的会自动恢复。
 
 ## 其他命令
 
@@ -53,7 +54,7 @@ docker restart facet                                   # 浏览器先保存会�
 ## 自己构建
 
 ```sh
-V=2.0.0
+V=2.1.0
 gh release download v$V -R aidever/facet -p "facet-server-$V-linux-x86_64.tar.gz" -O docker/facet-server.tar.gz
 docker build -t facet docker
 ```

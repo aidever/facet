@@ -75,7 +75,7 @@ fn spawn_daemon(dir: &Path, script: &Path) -> std::io::Result<Child> {
 /// Keeps the daemon and the capture running, restarting either if it dies.
 fn supervise(dir: PathBuf, script: PathBuf, server: String, shared: Arc<Shared>) {
     let mut delay = Duration::from_secs(1);
-    loop {
+    while !shared.closed() {
         let started = Instant::now();
         match spawn_daemon(&dir, &script) {
             Ok(mut daemon) => {
@@ -97,9 +97,13 @@ fn supervise(dir: PathBuf, script: PathBuf, server: String, shared: Arc<Shared>)
         if started.elapsed() > Duration::from_secs(60) {
             delay = Duration::from_secs(1);
         }
+        if shared.closed() {
+            break;
+        }
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_secs(60));
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn capture(server: &str, shared: &Shared) -> std::io::Result<()> {
@@ -121,6 +125,9 @@ fn capture(server: &str, shared: &Shared) -> std::io::Result<()> {
     let mut silent = SILENT_TAIL;
     eprintln!("facet-server: audio capture running");
     let result = loop {
+        if shared.closed() {
+            break Ok(());
+        }
         if let Err(e) = out.read_exact(&mut bytes) {
             break Err(e);
         }

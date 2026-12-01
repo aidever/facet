@@ -134,11 +134,32 @@ pub struct Shared {
     max_log: usize,
     /// Set when some viewer needs a keyframe of every video stream.
     pub want_keyframe: std::sync::atomic::AtomicBool,
+    /// The browser was closed: its sound and video threads end.
+    closed: std::sync::atomic::AtomicBool,
+    /// Times a viewer fell so far behind that its queued video was dropped
+    /// (the encoder lowers the quality when this goes up).
+    pub video_drops: std::sync::atomic::AtomicU32,
 }
 
 impl Shared {
     pub fn new(max_log: usize) -> Self {
-        Shared { hub: Mutex::new(Hub::default()), changed: Condvar::new(), max_log, want_keyframe: Default::default() }
+        Shared {
+            hub: Mutex::new(Hub::default()),
+            changed: Condvar::new(),
+            max_log,
+            want_keyframe: Default::default(),
+            closed: Default::default(),
+            video_drops: Default::default(),
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify();
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Hub> {
@@ -343,6 +364,7 @@ impl Shared {
                 v.video.clear();
                 v.video_synced.clear();
                 want = true;
+                self.video_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if !keyframe {
                     continue;
                 }

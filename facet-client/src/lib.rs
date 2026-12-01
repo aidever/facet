@@ -22,6 +22,11 @@ use webrender::api::*;
 pub use webrender::nvr::{FrameOp, Record, SceneOp, MAGIC};
 use webrender::render_api::*;
 
+pub mod scroll;
+
+/// Latest measured round trip to the server (ms), for the scroll predictor.
+pub static RTT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+
 /// Server -> client frame kinds (see facet-server).
 pub const KIND_RECORD: u8 = 0;
 pub const KIND_EVENT: u8 = 1;
@@ -223,6 +228,8 @@ pub struct Decoder {
     external: std::collections::HashSet<u64>,
     /// Pixels of the next record's images that it carries without data.
     images: HashMap<u64, Arc<Vec<u8>>>,
+    /// Local scroll prediction (see `scroll`).
+    pub scroll: scroll::Predictor,
 }
 
 fn video_external(key: u64) -> ImageData {
@@ -310,6 +317,8 @@ impl Decoder {
     }
 
     pub fn transaction(&mut self, rec: Record) -> Transaction {
+        let server_doc = rec.document_id;
+        let now = std::time::Instant::now();
         for (id, bytes) in rec.font_blobs {
             self.fonts.insert(id, Arc::new(bytes));
         }
@@ -418,7 +427,10 @@ impl Decoder {
         for op in rec.frame_ops {
             match op {
                 FrameOp::UpdateEpoch(p, e) => txn.update_epoch(p, e),
-                FrameOp::SetScrollOffsets(id, o) => txn.set_scroll_offsets(id, o),
+                FrameOp::SetScrollOffsets(id, o) => {
+                    let o = self.scroll.server((server_doc, id), o, now);
+                    txn.set_scroll_offsets(id, o)
+                }
                 FrameOp::ResetDynamicProperties => txn.reset_dynamic_properties(),
                 FrameOp::AppendDynamicProperties(p) => txn.append_dynamic_properties(p),
                 FrameOp::AppendDynamicTransformProperties(t) => txn.append_dynamic_transform_properties(t),
@@ -496,6 +508,8 @@ pub enum EngineMsg {
     Event(String),
     /// A browser document (server-side id) has a frame ready to render.
     FrameReady(DocumentId),
+    /// A wheel turn sent to the browser (for local scroll prediction).
+    Wheel(f32, f32, usize),
     Closed(Option<String>),
 }
 
@@ -815,6 +829,43 @@ impl Session {
         let d = self.docs.get_mut(&server_doc).unwrap();
         let doc = d.doc;
         d.api.send_transaction(doc, txn);
+        self.flush_scroll();
+    }
+
+    /// A wheel turn sent to the browser (`mode` 0: pixels, 1: lines):
+    /// scrolls locally right away when the predictor knows how.
+    pub fn wheel(&mut self, dx: f32, dy: f32, mode: usize) {
+        self.decoder.scroll.wheel(dx, dy, mode, std::time::Instant::now());
+        self.flush_scroll();
+    }
+
+    /// Whether `scroll_tick` should be called (about every 50 ms).
+    pub fn scroll_active(&self) -> bool {
+        self.decoder.scroll.active()
+    }
+
+    pub fn scroll_tick(&mut self) {
+        let rtt = std::time::Duration::from_millis(RTT_MS.load(std::sync::atomic::Ordering::Relaxed));
+        self.decoder.scroll.tick(std::time::Instant::now(), rtt);
+        self.flush_scroll();
+    }
+
+    /// Sends the predictor's offsets and renders the documents again.
+    fn flush_scroll(&mut self) {
+        let updates = self.decoder.scroll.take_updates();
+        if updates.is_empty() {
+            return;
+        }
+        let mut txns: HashMap<DocumentId, Transaction> = HashMap::new();
+        for ((doc, id), o) in updates {
+            txns.entry(doc).or_insert_with(Transaction::new).set_scroll_offsets(id, o);
+        }
+        for (doc, mut txn) in txns {
+            let Some(d) = self.docs.get_mut(&doc) else { continue };
+            txn.generate_frame(self.seqs.get(&doc).copied().unwrap_or(0), true, false, RenderReasons::TESTING);
+            let wr_doc = d.doc;
+            d.api.send_transaction(wr_doc, txn);
+        }
     }
 
     /// Shows decoded video planes: updates their images in the documents

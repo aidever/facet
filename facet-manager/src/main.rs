@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use facet_sdk::controller;
 use facet_sdk::Manager;
 use serde_json::{json, Value};
-use tauri::{Manager as _, RunEvent, State};
+use tauri::{AppHandle, Manager as _, RunEvent, State};
+use tauri_plugin_updater::UpdaterExt;
 
 struct App {
     manager: Arc<Manager>,
@@ -92,6 +93,41 @@ fn read_text(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Whether this copy can update itself: the Linux updater only replaces an
+/// AppImage (a .deb is updated with the package manager).
+fn self_updatable() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_some()
+}
+
+/// A newer release (GitHub `latest.json`), or null.
+#[tauri::command]
+async fn check_update(handle: AppHandle) -> Result<Value, String> {
+    let up = handle.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    Ok(match up {
+        Some(u) => json!({
+            "version": u.version, "current": u.current_version, "notes": u.body,
+            "date": u.date.map(|d| d.to_string()), "installable": self_updatable(),
+        }),
+        None => Value::Null,
+    })
+}
+
+/// Downloads the newer release (checked against the signing key), installs
+/// it and starts again. Viewer windows are closed first: the installer
+/// replaces the viewer program too.
+#[tauri::command]
+async fn install_update(handle: AppHandle, app: State<'_, Arc<App>>) -> Result<(), String> {
+    if !self_updatable() {
+        return Err("这份是用 .deb 安装的：请下载新的 .deb 或 AppImage".into());
+    }
+    let up = handle.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let Some(up) = up else { return Err("已是最新版本".into()) };
+    let bytes = up.download(|_, _| {}, || {}).await.map_err(|e| format!("下载失败：{e}"))?;
+    app.manager.close_all_viewers();
+    up.install(bytes).map_err(|e| format!("安装失败：{e}"))?;
+    handle.restart();
+}
+
 fn main() {
     let manager = match Manager::open_default() {
         Ok(m) => Arc::new(m),
@@ -106,8 +142,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
-        .invoke_handler(tauri::generate_handler![api, app_info, new_secret, write_text, read_text])
+        .invoke_handler(tauri::generate_handler![api, app_info, new_secret, write_text, read_text, check_update, install_update])
         .build(tauri::generate_context!())
         .expect("starting the window")
         .run(move |handle, ev| {

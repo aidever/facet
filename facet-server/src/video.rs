@@ -6,7 +6,9 @@
 //! (see `webrender::nvr::VideoPlane`); they are put together per frame and
 //! encoded as H.264, one encoder per stream, on a worker thread. Only the
 //! newest frame of a stream waits for the encoder: if encoding falls behind,
-//! frames are skipped rather than delayed.
+//! frames are skipped rather than delayed. When viewers fall behind (slow
+//! or distant connections drop queued video), the bitrate goes down, and
+//! back up once they keep up again.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -26,6 +28,8 @@ use crate::hub::Shared;
 const PLANE_HEADER: usize = 28;
 /// Encoder bits per pixel and frame (at 30 fps: 720p ~2.2 Mbit/s).
 const BITS_PER_PIXEL: f64 = 0.08;
+/// Lowest bitrate, as a share of the full one.
+const MIN_QUALITY: f64 = 0.3;
 
 type Plane = (PlaneInfo, Vec<u8>);
 
@@ -97,7 +101,27 @@ impl Video {
         let mut generation = 0;
         let debug = std::env::var_os("FACET_DEBUG").is_some();
         let (mut stats_at, mut encoded, mut keyframes, mut repeats, mut busy) = (Instant::now(), 0u32, 0u32, 0u32, Duration::ZERO);
-        loop {
+        let mut quality = 1.0f64;
+        let mut drops = 0u32;
+        let (mut checked, mut changed) = (Instant::now(), Instant::now());
+        while !shared.closed() {
+            if checked.elapsed() >= Duration::from_secs(2) {
+                checked = Instant::now();
+                let d = shared.video_drops.load(Ordering::Relaxed);
+                let q = if d != drops {
+                    (quality * 0.7).max(MIN_QUALITY)
+                } else if quality < 1.0 && changed.elapsed() >= Duration::from_secs(10) {
+                    (quality * 1.25).min(1.0)
+                } else {
+                    quality
+                };
+                drops = d;
+                if q != quality {
+                    eprintln!("facet-server: video quality {:.0}% ({})", q * 100.0, if q < quality { "viewers fall behind" } else { "viewers keep up" });
+                    quality = q;
+                    changed = Instant::now();
+                }
+            }
             let work = {
                 let mut st = self.state.lock().unwrap();
                 if st.pending.is_empty() {
@@ -128,7 +152,7 @@ impl Video {
                 s.used = Instant::now();
                 s.last = Some(raw.clone());
                 let t = Instant::now();
-                let out = s.encode(key, &raw);
+                let out = s.encode(key, &raw, quality);
                 busy += t.elapsed();
                 if let Some((payload, keyframe)) = out {
                     encoded += 1;
@@ -160,6 +184,7 @@ impl Video {
 
 struct Enc {
     encoder: Encoder,
+    bps: u32,
     layout: Vec<PlaneInfo>,
     size: (u16, u16),
     start: Instant,
@@ -178,14 +203,15 @@ impl Stream {
     }
 
     /// Encodes a frame; the `KIND_VIDEO` payload and whether it is a keyframe.
-    fn encode(&mut self, key: u64, raw: &RawFrame) -> Option<(Vec<u8>, bool)> {
+    fn encode(&mut self, key: u64, raw: &RawFrame, quality: f64) -> Option<(Vec<u8>, bool)> {
         let layout: Vec<PlaneInfo> = raw.planes.iter().map(|(p, _)| *p).collect();
-        if self.enc.as_ref().is_some_and(|e| e.layout != layout) {
+        let size = encoded_size(layout[0].width, layout[0].height);
+        let bps = (size.0 as f64 * size.1 as f64 * 30.0 * BITS_PER_PIXEL * quality).clamp(200_000.0, 8_000_000.0) as u32;
+        // A new bitrate takes a new encoder (and a keyframe).
+        if self.enc.as_ref().is_some_and(|e| e.layout != layout || e.bps.abs_diff(bps) > e.bps / 8) {
             self.enc = None;
         }
         if self.enc.is_none() {
-            let size = encoded_size(layout[0].width, layout[0].height);
-            let bps = (size.0 as f64 * size.1 as f64 * 30.0 * BITS_PER_PIXEL).clamp(300_000.0, 8_000_000.0) as u32;
             let config = EncoderConfig::new()
                 .bitrate(BitRate::from_bps(bps))
                 .max_frame_rate(FrameRate::from_hz(30.0))
@@ -199,7 +225,7 @@ impl Stream {
                 }
             };
             eprintln!("facet-server: video stream {}x{} -> {}x{} at {} kbit/s", layout[0].width, layout[0].height, size.0, size.1, bps / 1000);
-            self.enc = Some(Enc { encoder, layout: layout.clone(), size, start: Instant::now() });
+            self.enc = Some(Enc { encoder, bps, layout: layout.clone(), size, start: Instant::now() });
             self.force_keyframe = true;
         }
         let enc = self.enc.as_mut().unwrap();
@@ -261,7 +287,7 @@ mod tests {
         let raw = video.state.lock().unwrap().pending.remove(&10).expect("assembled");
 
         let mut s = Stream::new();
-        let (payload, keyframe) = s.encode(10, &raw).unwrap();
+        let (payload, keyframe) = s.encode(10, &raw, 1.0).unwrap();
         assert!(keyframe);
         let (head, h264) = VideoHeader::decode(&payload).unwrap();
         assert_eq!((head.width, head.height), (320, 180));
@@ -279,7 +305,7 @@ mod tests {
         assert!(near(u[500], 90) && near(v[500], 170), "chroma {} {}", u[500], v[500]);
         assert!(near(y[(50 * w + 60) as usize], 130), "luma {}", y[(50 * w + 60) as usize]);
         // A second frame is a P frame.
-        let (_, keyframe) = s.encode(10, &raw).unwrap();
+        let (_, keyframe) = s.encode(10, &raw, 1.0).unwrap();
         assert!(!keyframe);
     }
 }

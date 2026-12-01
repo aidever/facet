@@ -53,6 +53,8 @@ pub struct Browser {
     restart: AtomicBool,
     /// Stopped by a client: no browser runs until the next launch.
     paused: AtomicBool,
+    /// Closed for good: the supervisor ends.
+    retired: AtomicBool,
     /// Process id of the running browser, 0 if none.
     pid: AtomicU32,
     run_started: Mutex<Option<Instant>>,
@@ -76,6 +78,7 @@ impl Browser {
             input: Mutex::new(None),
             restart: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             pid: AtomicU32::new(0),
             run_started: Mutex::new(None),
             cfg: Mutex::new(cfg),
@@ -107,6 +110,29 @@ impl Browser {
 
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Stops the browser for good (its sound and video threads end too).
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.shared.close();
+        self.pause();
+    }
+
+    /// For control `info` / `stats`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let cfg = self.config();
+        let hub = self.shared.lock();
+        serde_json::json!({
+            "state": if self.paused() { "stopped" } else if self.pid().is_some() { "running" } else { "starting" },
+            "pid": self.pid(),
+            "uptime": self.run_time().map(|d| d.as_secs()),
+            "generation": hub.generation,
+            "viewers": hub.viewers.len(),
+            "log_bytes": hub.bytes,
+            "profile": {"id": cfg.profile_id, "name": cfg.profile_name},
+            "screen": [cfg.screen.0, cfg.screen.1],
+        })
     }
 
     /// The running browser's process id.
@@ -247,9 +273,9 @@ fn start(cfg: &Config, fifo: &Path, input_port: u16, input_token: &str) -> std::
     cmd.spawn()
 }
 
-/// Runs the browser forever: restarts it when it exits (with back-off when
-/// it keeps crashing) or when a restart is requested.
-pub fn supervise(browser: Arc<Browser>) -> ! {
+/// Runs the browser until it is retired: restarts it when it exits (with
+/// back-off when it keeps crashing) or when a restart is requested.
+pub fn supervise(browser: Arc<Browser>) {
     let mut generation = 0u64;
     let mut delay = Duration::from_secs(1);
     loop {
@@ -258,9 +284,15 @@ pub fn supervise(browser: Arc<Browser>) -> ! {
             generation += 1;
             browser.shared.new_generation(generation);
             *browser.input.lock().unwrap() = None;
+            if browser.retired.load(Ordering::SeqCst) {
+                return;
+            }
             eprintln!("facet-server: browser stopped");
-            while browser.paused() {
+            while browser.paused() && !browser.retired.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(200));
+            }
+            if browser.retired.load(Ordering::SeqCst) {
+                return;
             }
         }
         let cfg = browser.config();

@@ -88,7 +88,8 @@ struct Upload {
 /// Uploads in progress, by file-picker request id.
 pub struct Uploads {
     root: PathBuf,
-    active: Mutex<HashMap<u64, Upload>>,
+    /// By (profile id, file-picker request id).
+    active: Mutex<HashMap<(String, u64), Upload>>,
 }
 
 impl Uploads {
@@ -102,9 +103,11 @@ impl Uploads {
     /// that are not about uploads.
     pub fn handle(&self, browser: &Browser, v: &serde_json::Value) -> bool {
         let id = v["id"].as_u64().unwrap_or(0);
+        let profile = browser.config().profile_id;
+        let key = (profile.clone(), id);
         match v["t"].as_str().unwrap_or("") {
             "upload-begin" => {
-                let dir = self.root.join(format!("{id}-{}", std::process::id()));
+                let dir = self.root.join(format!("{profile}-{id}-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&dir);
                 let mut files = Vec::new();
                 if std::fs::create_dir_all(&dir).is_ok() {
@@ -118,11 +121,11 @@ impl Uploads {
                         }
                     }
                 }
-                self.active.lock().unwrap().insert(id, Upload { dir, files });
+                self.active.lock().unwrap().insert(key, Upload { dir, files });
             }
             "upload" => {
                 let mut active = self.active.lock().unwrap();
-                if let Some(up) = active.get_mut(&id) {
+                if let Some(up) = active.get_mut(&key) {
                     let i = v["i"].as_u64().unwrap_or(u64::MAX) as usize;
                     let data = base64::engine::general_purpose::STANDARD.decode(v["d"].as_str().unwrap_or(""));
                     match (up.files.get_mut(i), data) {
@@ -136,7 +139,7 @@ impl Uploads {
                 }
             }
             "upload-end" => {
-                let up = self.active.lock().unwrap().remove(&id);
+                let up = self.active.lock().unwrap().remove(&key);
                 let paths: Vec<String> = up
                     .map(|u| u.files.into_iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect())
                     .unwrap_or_default();
@@ -144,7 +147,7 @@ impl Uploads {
                 browser.send_input(&serde_json::json!({"t": "picked", "id": id, "paths": paths}));
             }
             "upload-cancel" => {
-                if let Some(up) = self.active.lock().unwrap().remove(&id) {
+                if let Some(up) = self.active.lock().unwrap().remove(&key) {
                     let _ = std::fs::remove_dir_all(up.dir);
                 }
                 browser.send_input(&serde_json::json!({"t": "picked", "id": id, "paths": []}));

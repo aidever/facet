@@ -19,13 +19,17 @@
 //! | `GET /servers/ID/ping` | | `{"rtt_ms"}` |
 //! | `GET /servers/ID/history` | `?since=UNIX_MS` | 1 s samples, last 10 min |
 //! | `GET /servers/ID/logs` | `?n=200` | log lines |
-//! | `POST /servers/ID/restart`, `/stop`, `/start` | | |
-//! | `POST /servers/ID/open-url` | `{"url"}` | |
+//! | `POST /servers/ID/restart`, `/stop`, `/start`, `/close` | `{"profile"?}` (default: the browser launched last) | |
+//! | `POST /servers/ID/open-url` | `{"url", "profile"?}` | |
+//! | `GET /servers/ID/tokens` | | the server's tokens with their links |
+//! | `POST /servers/ID/tokens` | `{"name", "access": "use" \| "view", "profile"?}` | the new token and its link |
+//! | `DELETE /servers/ID/tokens/TID` | | revokes it |
+//! | `POST /servers/ID/rotate-token` | | a new main token (stored; viewers reopened) |
 //! | `POST /servers/ID/check-proxy` | `{"proxy"}` | exit IP and location |
 //! | `POST /servers/ID/generate` | `{"os", "proxy", "geoip", "locale"}` | a fingerprint (not stored) |
 //! | `GET /servers/ID/remote-profiles` | | browser data directories on the server |
 //! | `DELETE /servers/ID/remote-profiles/PID` | | deletes one |
-//! | `POST /servers/ID/viewer` | | opens a viewer window |
+//! | `POST /servers/ID/viewer` | `{"profile"?}` | opens a viewer window |
 //! | `GET /profiles` | | profiles with a fingerprint summary |
 //! | `POST /profiles` | a profile | the stored profile |
 //! | `GET`, `PUT`, `PATCH`, `DELETE /profiles/ID` | | |
@@ -52,7 +56,7 @@ use crate::store::{Profile, Settings};
 use crate::{Error, Result};
 
 /// Bumped when routes change incompatibly.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 pub struct Controller {
     server: Arc<tiny_http::Server>,
@@ -244,6 +248,11 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// The `profile` a request is about (none: the browser launched last).
+fn prof(body: &Value) -> Option<&str> {
+    body["profile"].as_str().filter(|p| !p.is_empty())
+}
+
 fn route(m: &Manager, method: &Method, seg: &[&str], body: &Value, q: &dyn Fn(&str) -> Option<String>) -> Result<Value> {
     use Method::*;
     let st = m.store();
@@ -284,15 +293,23 @@ fn route(m: &Manager, method: &Method, seg: &[&str], body: &Value, q: &dyn Fn(&s
             to(m.control(id)?.history(q("since").and_then(|v| v.parse().ok()).unwrap_or(0))?)
         }
         (Get, ["servers", id, "logs"]) => to(m.control(id)?.logs(q("n").and_then(|v| v.parse().ok()).unwrap_or(200))?),
-        (Post, ["servers", id, "restart"]) => m.control(id)?.restart().map(|_| json!({})),
-        (Post, ["servers", id, "stop"]) => m.control(id)?.stop().map(|_| json!({})),
-        (Post, ["servers", id, "start"]) => m.control(id)?.start().map(|_| json!({})),
-        (Post, ["servers", id, "open-url"]) => m.control(id)?.open_url(&s("url")).map(|_| json!({})),
+        (Post, ["servers", id, "restart"]) => m.control(id)?.restart(prof(body)).map(|_| json!({})),
+        (Post, ["servers", id, "stop"]) => m.control(id)?.stop(prof(body)).map(|_| json!({})),
+        (Post, ["servers", id, "start"]) => m.control(id)?.start(prof(body)).map(|_| json!({})),
+        (Post, ["servers", id, "close"]) => m.control(id)?.close(prof(body)).map(|_| json!({})),
+        (Post, ["servers", id, "open-url"]) => m.control(id)?.open_url(&s("url"), prof(body)).map(|_| json!({})),
+        (Get, ["servers", id, "tokens"]) => to(m.control(id)?.tokens()?),
+        (Post, ["servers", id, "tokens"]) => to(m.control(id)?.create_token(&s("name"), &s("access"), prof(body))?),
+        (Delete, ["servers", id, "tokens", tid]) => m.control(id)?.revoke_token(tid).map(|_| json!({})),
+        (Post, ["servers", id, "rotate-token"]) => {
+            let x = m.rotate_token(id)?;
+            Ok(json!({"id": x.id, "name": x.name, "address": x.address()}))
+        }
         (Post, ["servers", id, "check-proxy"]) => to(m.control(id)?.check_proxy(&s("proxy"))?),
         (Post, ["servers", id, "generate"]) => to(m.control(id)?.generate(&gen_opts(body)?)?),
         (Get, ["servers", id, "remote-profiles"]) => to(m.control(id)?.profiles()?),
         (Delete, ["servers", id, "remote-profiles", pid]) => m.control(id)?.delete_profile(pid).map(|_| json!({})),
-        (Post, ["servers", id, "viewer"]) => to(m.open_viewer(id)?),
+        (Post, ["servers", id, "viewer"]) => to(m.open_viewer(id, prof(body))?),
 
         (Get, ["profiles"]) => Ok(Value::Array(st.profiles()?.iter().map(listed).collect())),
         (Post, ["profiles"]) => {

@@ -63,6 +63,9 @@ pub struct BrowserState {
     pub log_bytes: u64,
     pub profile: ProfileRef,
     pub screen: [u32; 2],
+    /// This browser's processes, percent of the whole machine.
+    pub cpu: f32,
+    pub rss: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -86,7 +89,11 @@ pub struct ServerInfo {
     /// The server can make fingerprints (`generate`).
     pub generator: bool,
     pub server_uptime: u64,
+    /// The browser launched last.
     pub browser: BrowserState,
+    /// All browsers on the server, the one launched last first.
+    pub browsers: Vec<BrowserState>,
+    pub max_browsers: usize,
 }
 
 /// One sample (`history`) or the current state (`stats`, which also has
@@ -114,8 +121,29 @@ pub struct Stats {
     pub uptime: u64,
     pub server_uptime: u64,
     pub browser: Option<BrowserState>,
+    pub browsers: Vec<BrowserState>,
+    pub max_browsers: usize,
     /// Round trip of this request, ms (measured by the SDK, `stats` only).
     pub rtt_ms: Option<f64>,
+}
+
+/// A token of the server: the main one (`id` "main", access "admin") or a
+/// shared one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenInfo {
+    pub id: String,
+    pub name: String,
+    /// admin, use (view and operate) or view (watch only)
+    pub access: String,
+    /// Only this profile's browser.
+    pub profile: Option<String>,
+    /// Unix ms.
+    pub created: Option<u64>,
+    /// The client link with this token.
+    pub link: String,
+    /// The main token is set on the server's command line and cannot be rotated.
+    pub fixed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -186,7 +214,7 @@ impl Control {
             Ok(v) => *c.info.lock().unwrap() = Some(decode(v)?),
             Err(Error::Disconnected) => {
                 return Err(Error::Unsupported(
-                    "the server closed the control connection: it is older than 1.3.0 (upgrade it) or the link's token is wrong".into(),
+                    "the server closed the control connection: the link's token is wrong, or it is a shared link (only the main link can manage a server), or the server is older than 1.3.0".into(),
                 ))
             }
             Err(e) => return Err(e),
@@ -266,22 +294,51 @@ impl Control {
         decode(v["samples"].clone())
     }
 
-    /// Restarts the remote browser as this profile.
+    /// Starts a browser for this profile next to the others (or restarts
+    /// its browser with these settings).
     pub fn launch(&self, p: &LaunchProfile) -> Result<()> {
         // The server may first make the font configuration of a new OS.
         self.request("launch", json!({"profile": p}), Duration::from_secs(200)).map(|_| ())
     }
 
-    pub fn stop(&self) -> Result<()> {
-        self.request("stop", json!({}), TIMEOUT).map(|_| ())
+    /// `profile`: the browser of that profile id; none: the one launched last.
+    pub fn stop(&self, profile: Option<&str>) -> Result<()> {
+        self.request("stop", json!({"profile": profile}), TIMEOUT).map(|_| ())
     }
 
-    pub fn start(&self) -> Result<()> {
-        self.request("start", json!({}), TIMEOUT).map(|_| ())
+    pub fn start(&self, profile: Option<&str>) -> Result<()> {
+        self.request("start", json!({"profile": profile}), TIMEOUT).map(|_| ())
     }
 
-    pub fn restart(&self) -> Result<()> {
-        self.request("restart", json!({}), TIMEOUT).map(|_| ())
+    pub fn restart(&self, profile: Option<&str>) -> Result<()> {
+        self.request("restart", json!({"profile": profile}), TIMEOUT).map(|_| ())
+    }
+
+    /// Stops a browser and removes it from the server's list.
+    pub fn close(&self, profile: Option<&str>) -> Result<()> {
+        self.request("close", json!({"profile": profile}), TIMEOUT).map(|_| ())
+    }
+
+    pub fn tokens(&self) -> Result<Vec<TokenInfo>> {
+        decode(self.request("tokens", json!({}), TIMEOUT)?["tokens"].clone())
+    }
+
+    /// A token to share: `access` "use" (view and operate) or "view" (watch
+    /// only), optionally only for one profile's browser.
+    pub fn create_token(&self, name: &str, access: &str, profile: Option<&str>) -> Result<TokenInfo> {
+        decode(self.request("create_token", json!({"name": name, "access": access, "profile": profile}), TIMEOUT)?["token"].clone())
+    }
+
+    /// Revokes a shared token; its connections are closed.
+    pub fn revoke_token(&self, id: &str) -> Result<()> {
+        self.request("revoke_token", json!({"token": id}), TIMEOUT).map(|_| ())
+    }
+
+    /// A new main token. The old link stops working and every connection
+    /// made with it, this one included, is closed: connect with the new link.
+    pub fn rotate_token(&self) -> Result<String> {
+        let v = self.request("rotate_token", json!({}), TIMEOUT)?;
+        v["link"].as_str().map(str::to_owned).ok_or_else(|| crate::Error::Server("no link in the reply".into()))
     }
 
     /// A new fingerprint, made by the server (takes a few seconds; longer
@@ -317,9 +374,9 @@ impl Control {
         decode(v["lines"].clone())
     }
 
-    /// Opens `url` in the remote browser's current tab.
-    pub fn open_url(&self, url: &str) -> Result<()> {
-        self.request("open_url", json!({"url": url}), TIMEOUT).map(|_| ())
+    /// Opens `url` in the current tab of a browser (none: the one launched last).
+    pub fn open_url(&self, url: &str, profile: Option<&str>) -> Result<()> {
+        self.request("open_url", json!({"url": url, "profile": profile}), TIMEOUT).map(|_| ())
     }
 }
 

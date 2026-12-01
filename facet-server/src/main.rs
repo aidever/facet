@@ -9,14 +9,16 @@
 //! ```text
 //! facet-server --browser <browser-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
 //!            [--state /var/lib/facet] [--public-host HOST] [--token T | $FACET_TOKEN]
-//!            [--width W --height H] [--max-log-mb N] [--no-audio] [URL]
+//!            [--width W --height H] [--max-log-mb N] [--max-browsers N] [--no-audio] [URL]
 //! facet-server link [--state DIR]        print the client link of an installed server
 //! ```
 //!
 //! See `facet_proto` for the wire protocol.
 
+mod access;
 mod audio;
 mod browser;
+mod browsers;
 mod compact;
 mod control;
 mod files;
@@ -40,8 +42,10 @@ use std::time::{Duration, Instant};
 
 use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, PROTOCOL};
 
+use access::{Access, Grant, Level};
 use browser::{Browser, MAGIC};
-use hub::{Frame, Out, Shared, Viewer};
+use browsers::Browsers;
+use hub::{Frame, Out, Viewer};
 
 /// A viewer that has received nothing for this long gets a ping, so NAT
 /// routers keep the connection and the client knows the server is alive.
@@ -74,9 +78,9 @@ extern "C" fn on_terminate(_: libc::c_int) {
     TERMINATE.store(true, Ordering::SeqCst);
 }
 
-/// SIGTERM / SIGINT (systemctl stop, docker stop, Ctrl+C): the browser
-/// quits first (saving its session), then the server.
-fn exit_on_signal(browser: Arc<Browser>) {
+/// SIGTERM / SIGINT (systemctl stop, docker stop, Ctrl+C): the browsers
+/// quit first (saving their sessions), then the server.
+fn exit_on_signal(browsers: Arc<Browsers>) {
     unsafe {
         libc::signal(libc::SIGTERM, on_terminate as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_terminate as *const () as libc::sighandler_t);
@@ -86,12 +90,7 @@ fn exit_on_signal(browser: Arc<Browser>) {
             thread::sleep(Duration::from_millis(200));
         }
         eprintln!("facet-server: stopping");
-        browser.pause();
-        let end = Instant::now() + Duration::from_secs(15);
-        thread::sleep(Duration::from_millis(500));
-        while browser.pid().is_some() && Instant::now() < end {
-            thread::sleep(Duration::from_millis(100));
-        }
+        browsers.shutdown(Duration::from_secs(15));
         std::process::exit(0);
     });
 }
@@ -112,10 +111,6 @@ fn parse_hash(s: &str) -> Option<[u8; 32]> {
         *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
     Some(h)
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// The address other machines most likely reach this one at: the source
@@ -141,11 +136,21 @@ fn read_line(r: &mut impl Read, max: usize) -> std::io::Result<String> {
 }
 
 struct Server {
-    browser: Arc<Browser>,
+    browsers: Arc<Browsers>,
     control: Arc<control::Control>,
     uploads: files::Uploads,
-    token: String,
+    access: Arc<Access>,
     tls: Arc<rustls::ServerConfig>,
+}
+
+type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+/// Ends a view stream with an error the client shows.
+fn view_error(tls: Tls, msg: &str) -> std::io::Result<()> {
+    let mut z = zstd::stream::write::Encoder::new(tls, 3)?;
+    z.write_all(MAGIC)?;
+    z.write_all(&frame(KIND_EVENT, serde_json::json!({"t": "error", "s": msg}).to_string().as_bytes()))?;
+    z.finish()?.flush()
 }
 
 impl Server {
@@ -156,14 +161,33 @@ impl Server {
         let conn = rustls::ServerConnection::new(self.tls.clone()).map_err(std::io::Error::other)?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         let hello: serde_json::Value = serde_json::from_str(&read_line(&mut tls, 64 << 10)?).unwrap_or_default();
-        if !ct_eq(hello["token"].as_str().unwrap_or("").as_bytes(), self.token.as_bytes()) {
+        let Some(grant) = self.access.check(hello["token"].as_str().unwrap_or("")) else {
             eprintln!("facet-server: {peer}: bad token");
             return Ok(());
-        }
+        };
+        // Revoking the token closes this connection.
+        let _conn = self.access.register(&grant.id, &tls.sock);
         let version = hello["v"].as_u64().unwrap_or(0);
+        // The browser: the one asked for, else the token's, else the primary.
+        let asked = hello["profile"].as_str().filter(|p| !p.is_empty());
+        let profile = match (&grant.profile, asked) {
+            (Some(g), Some(a)) if g != a => None,
+            (Some(g), _) => Some(Some(g.as_str())),
+            (None, a) => Some(a),
+        };
+        let who = if grant.id == access::MAIN_ID { String::new() } else { format!(", token {}", grant.id) };
         match hello["role"].as_str() {
             Some("view") if version == PROTOCOL => {
-                eprintln!("facet-server: {peer}: viewer connected ({})", hello["client"].as_str().unwrap_or("?"));
+                let browser = match profile.map(|p| self.browsers.find(p)) {
+                    None => return view_error(tls, "This link is for another browser."),
+                    Some(Err(e)) => return view_error(tls, &e),
+                    Some(Ok(b)) => b,
+                };
+                eprintln!(
+                    "facet-server: {peer}: viewer connected ({}, profile {}{who})",
+                    hello["client"].as_str().unwrap_or("?"),
+                    browser.config().profile_id
+                );
                 tls.sock.set_read_timeout(None)?;
                 // Font files the client has cached (see KIND_FONT_DATA).
                 let have: HashSet<[u8; 32]> = hello["fonts"]
@@ -172,7 +196,7 @@ impl Server {
                     .flatten()
                     .filter_map(|h| parse_hash(h.as_str()?))
                     .collect();
-                let r = self.serve_view(tls, have);
+                let r = self.serve_view(&browser, &grant, tls, have);
                 eprintln!("facet-server: {peer}: viewer disconnected");
                 r
             }
@@ -182,10 +206,11 @@ impl Server {
                     env!("CARGO_PKG_VERSION")
                 );
                 eprintln!("facet-server: {peer}: {msg}");
-                let mut z = zstd::stream::write::Encoder::new(tls, 3)?;
-                z.write_all(MAGIC)?;
-                z.write_all(&frame(KIND_EVENT, serde_json::json!({"t": "error", "s": msg}).to_string().as_bytes()))?;
-                z.finish()?.flush()
+                view_error(tls, &msg)
+            }
+            Some("control") if grant.level != Level::Admin => {
+                eprintln!("facet-server: {peer}: control connection refused (token {} is not the main one)", grant.id);
+                Ok(())
             }
             Some("control") => {
                 eprintln!("facet-server: {peer}: control connection ({})", hello["client"].as_str().unwrap_or("?"));
@@ -194,19 +219,22 @@ impl Server {
                 r
             }
             Some("input") if version == PROTOCOL => {
+                let Some(Ok(browser)) = profile.map(|p| self.browsers.find(p)) else { return Ok(()) };
                 tls.sock.set_read_timeout(Some(INPUT_TIMEOUT))?;
-                self.serve_input(tls);
+                self.serve_input(&browser, grant.level, tls);
                 // Keys the client still held (it crashed or was closed
                 // mid-shortcut) must not stay down in the browser.
-                self.browser.send_input(&serde_json::json!({"t": "reset"}));
+                if grant.level != Level::View {
+                    browser.send_input(&serde_json::json!({"t": "reset"}));
+                }
                 Ok(())
             }
             _ => Ok(()),
         }
     }
 
-    fn serve_view(&self, tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>, mut sent_fonts: HashSet<[u8; 32]>) -> std::io::Result<()> {
-        let shared = &self.browser.shared;
+    fn serve_view(&self, browser: &Browser, grant: &Grant, tls: Tls, mut sent_fonts: HashSet<[u8; 32]>) -> std::io::Result<()> {
+        let shared = &browser.shared;
         let mut hub = shared.lock();
         if hub.truncated {
             // The log no longer holds the whole scene: start a fresh run (the
@@ -214,7 +242,7 @@ impl Server {
             let old = hub.generation;
             drop(hub);
             eprintln!("facet-server: a client joined after the replay log was dropped; restarting the browser");
-            self.browser.request_restart();
+            browser.request_restart();
             let deadline = Instant::now() + Duration::from_secs(60);
             hub = shared.lock();
             while hub.generation == old && Instant::now() < deadline {
@@ -240,6 +268,8 @@ impl Server {
         let result = (|| -> std::io::Result<()> {
             let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?;
             w.raw(MAGIC)?;
+            let access = serde_json::json!({"t": "access", "access": grant.level.name(), "profile": browser.config().profile_id});
+            w.raw(&frame(KIND_EVENT, access.to_string().as_bytes()))?;
             // The client renders nothing between "replay" and "live": the
             // first batch below is the whole stored log, i.e. the past.
             w.raw(&frame(KIND_EVENT, br#"{"t":"replay"}"#))?;
@@ -315,7 +345,7 @@ impl Server {
         result
     }
 
-    fn serve_input(&self, tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>) {
+    fn serve_input(&self, browser: &Browser, level: Level, tls: Tls) {
         for line in BufReader::new(tls).lines() {
             // A client that crashes resets the connection; that must still
             // reach the cleanup in the caller.
@@ -323,25 +353,27 @@ impl Server {
             let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
             match v["t"].as_str() {
                 None => {}
+                // Watch-only tokens: latency probes and keyframes only.
+                Some(t) if level == Level::View && !matches!(t, "ping" | "keyframe") => {}
                 Some("ping") => {
                     // Latency probe: answered on the view stream, behind
                     // whatever the viewers still have to receive, so the
                     // client measures input -> picture, not just the network.
                     if let Some(id) = v["id"].as_u64() {
                         let pong = serde_json::json!({"t": "pong", "id": id}).to_string();
-                        self.browser.shared.broadcast(Arc::new(frame(KIND_EVENT, pong.as_bytes())), false);
+                        browser.shared.broadcast(Arc::new(frame(KIND_EVENT, pong.as_bytes())), false);
                     }
                 }
-                Some("keyframe") => self.browser.shared.want_keyframe.store(true, Ordering::Relaxed),
+                Some("keyframe") => browser.shared.want_keyframe.store(true, Ordering::Relaxed),
                 Some("resize") => {
-                    let (w, h) = self.browser.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
+                    let (w, h) = browser.clamp_size(v["w"].as_u64().unwrap_or(0), v["h"].as_u64().unwrap_or(0));
                     v["w"] = w.into();
                     v["h"] = h.into();
-                    self.browser.send_input(&v);
+                    browser.send_input(&v);
                 }
                 Some(_) => {
-                    if !self.uploads.handle(&self.browser, &v) {
-                        self.browser.send_input(&v);
+                    if !self.uploads.handle(browser, &v) {
+                        browser.send_input(&v);
                     }
                 }
             }
@@ -360,6 +392,7 @@ struct Args {
     width: Option<u32>,
     height: Option<u32>,
     max_log_mb: usize,
+    max_browsers: usize,
     audio: bool,
     profile: Option<PathBuf>,
     url: Option<String>,
@@ -367,7 +400,7 @@ struct Args {
 
 const USAGE: &str = "usage: facet-server --browser <browser-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
                   [--state /var/lib/facet] [--public-host HOST] [--public-port P] [--token T]
-                  [--width W --height H] [--max-log-mb 512] [--no-audio] [--profile DIR] [URL]
+                  [--width W --height H] [--max-log-mb 512] [--max-browsers 4] [--no-audio] [--profile DIR] [URL]
        facet-server link [--state DIR]";
 
 fn parse_args() -> (Option<String>, Args) {
@@ -387,6 +420,7 @@ fn parse_args() -> (Option<String>, Args) {
         width: None,
         height: None,
         max_log_mb: 512,
+        max_browsers: std::env::var("FACET_MAX_BROWSERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
         audio: true,
         profile: None,
         url: None,
@@ -404,6 +438,7 @@ fn parse_args() -> (Option<String>, Args) {
             "--width" => a.width = Some(val().parse().unwrap_or_else(|_| die("--width"))),
             "--height" => a.height = Some(val().parse().unwrap_or_else(|_| die("--height"))),
             "--max-log-mb" => a.max_log_mb = val().parse().unwrap_or_else(|_| die("--max-log-mb")),
+            "--max-browsers" => a.max_browsers = val().parse().unwrap_or_else(|_| die("--max-browsers")),
             "--no-audio" => a.audio = false,
             "--profile" => a.profile = Some(val().into()),
             "-V" | "--version" => {
@@ -441,6 +476,7 @@ fn main() {
     let binary = args.browser.clone().unwrap_or_else(|| die(&format!("--browser is required\n{USAGE}")));
     std::fs::create_dir_all(&args.state).unwrap_or_else(|e| die(&format!("state dir {}: {e}", args.state.display())));
 
+    let fixed_token = args.token.is_some();
     let token = args.token.clone().unwrap_or_else(|| {
         let path = args.state.join("token");
         match std::fs::read_to_string(&path) {
@@ -470,69 +506,49 @@ fn main() {
     );
     eprintln!("facet-server {}: headless screen {}x{}", env!("CARGO_PKG_VERSION"), screen.0, screen.1);
 
-    let shared = Arc::new(Shared::new(args.max_log_mb << 20));
-    let pulse = if args.audio { audio::start(&args.state.join("audio"), shared.clone()) } else { None };
-    let downloads = args.state.join("downloads");
-    let dl_dir = downloads.clone();
-    let on_event = Box::new(move |b: &Browser, v: serde_json::Value| match v["t"].as_str() {
-        Some("download") => files::send_download(b.shared.clone(), &dl_dir, v["path"].as_str().unwrap_or("")),
-        Some("pick") if b.shared.lock().viewers.is_empty() => {
-            b.send_input(&serde_json::json!({"t": "picked", "id": v["id"], "paths": []}));
-        }
-        _ => b.shared.broadcast(Arc::new(frame(KIND_EVENT, v.to_string().as_bytes())), false),
-    });
     let default_cfg = browser::Config {
         binary: binary.clone(),
         profile: args.profile.clone().unwrap_or_else(|| args.state.join("profile")),
-        run_dir: args.state.join("run"),
-        downloads,
+        run_dir: args.state.join("run").join(profile::DEFAULT_ID),
+        downloads: args.state.join("downloads").join(profile::DEFAULT_ID),
         env: fp.env,
         prefs: fp.prefs,
         screen,
         start_url: args.url.clone(),
-        pulse_server: pulse.map(|p| p.server),
+        pulse_server: None,
         profile_id: profile::DEFAULT_ID.into(),
         profile_name: "default".into(),
     };
-    let generator = profile::Generator::new(&args.state, &binary);
-    // The profile a client launched last, unless it no longer works.
-    let cfg = match profile::load_active(&args.state) {
-        Some(p) => match profile::config_for(&default_cfg, &args.state, &generator, &p) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("facet-server: the last launched profile cannot start ({e}); using the default");
-                default_cfg.clone()
-            }
-        },
-        None => default_cfg.clone(),
-    };
-    let browser = Arc::new(Browser::new(shared.clone(), cfg, on_event));
-    {
-        let b = browser.clone();
-        thread::Builder::new().name("browser".into()).spawn(move || browser::supervise(b)).unwrap();
+    // Single-browser servers kept these directly in the state directory.
+    for old in ["run", "downloads", "audio"] {
+        let dir = args.state.join(old);
+        if dir.join("wr.fifo").exists() || dir.join("pulse.sock").exists() || dir.join("facet.pa").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
-    exit_on_signal(browser.clone());
-    let control = Arc::new(control::Control {
-        browser: browser.clone(),
-        stats: sysstats::Stats::start(browser.clone(), &args.state),
-        state: args.state.clone(),
-        default_cfg,
-        generator,
-        started: Instant::now(),
-    });
+    let generator = profile::Generator::new(&args.state, &binary);
+    let browsers = Browsers::new(args.state.clone(), default_cfg, generator, args.audio, args.max_log_mb << 20, args.max_browsers);
+    browsers.restore();
+    exit_on_signal(browsers.clone());
 
     let listener = TcpListener::bind(&args.listen).unwrap_or_else(|e| die(&format!("listen on {}: {e}", args.listen)));
     // The port clients reach (differs behind NAT or a Docker port mapping).
     let port = args.public_port.or(listener.local_addr().ok().map(|a| a.port())).unwrap_or(facet_proto::DEFAULT_PORT);
     let host = args.public_host.clone().or_else(guess_public_host).unwrap_or_else(|| "SERVER-IP".into());
     let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
-    let link = Link { token: token.clone(), server: format!("{host}:{port}"), cert: identity.fingerprint.clone() };
-    let _ = write_private(&args.state.join("link.txt"), format!("{}\n", link.to_url()).as_bytes());
-    eprintln!("facet-server: listening on {} (TLS)", args.listen);
+    let base = Link { token: String::new(), server: format!("{host}:{port}"), cert: identity.fingerprint.clone(), profile: None };
+    let access = Arc::new(Access::new(token, fixed_token, args.state.clone(), base));
+    eprintln!("facet-server: listening on {} (TLS), at most {} browsers", args.listen, browsers.max);
     eprintln!("facet-server: client link (keep it secret, it grants control of the browser):");
-    eprintln!("    {}", link.to_url());
+    eprintln!("    {}", access.main_link().to_url());
+    let control = Arc::new(control::Control {
+        stats: sysstats::Stats::start(browsers.clone(), &args.state),
+        browsers: browsers.clone(),
+        access: access.clone(),
+        started: Instant::now(),
+    });
 
-    let server = Arc::new(Server { browser, control, uploads: files::Uploads::new(args.state.join("uploads")), token, tls: identity.config });
+    let server = Arc::new(Server { browsers, control, uploads: files::Uploads::new(args.state.join("uploads")), access, tls: identity.config });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let s = server.clone();

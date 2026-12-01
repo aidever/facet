@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! FACET_LINK=facet://... cargo run -p facet-sdk --example facet-ctl -- COMMAND
-//!   info | stats | history | logs [N] | profiles | restart | stop | start
+//!   info | stats | history | logs [N] | profiles | restart|stop|start|close [PROFILE]
+//!   tokens | create-token NAME use|view [PROFILE] | revoke-token ID | rotate-token
 //!   generate [OS] [PROXY]        prints a fingerprint
 //!   launch FINGERPRINT.json ID [PROXY]
 //!   check-proxy [PROXY] | open-url URL | delete-profile ID
@@ -18,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let link = Link::parse(&std::env::var("FACET_LINK")?).ok_or("FACET_LINK is not a valid link")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+    let opt = |i: usize| args.get(i).cloned().filter(|a| !a.is_empty());
     let c = Control::connect(&link)?;
     let pretty = |v: &dyn erased::Ser| println!("{}", v.json());
     match arg(0).as_str() {
@@ -30,9 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "profiles" => pretty(&c.profiles()?),
-        "restart" => c.restart()?,
-        "stop" => c.stop()?,
-        "start" => c.start()?,
+        "restart" => c.restart(opt(1).as_deref())?,
+        "stop" => c.stop(opt(1).as_deref())?,
+        "start" => c.start(opt(1).as_deref())?,
+        "close" => c.close(opt(1).as_deref())?,
+        "tokens" => pretty(&c.tokens()?),
+        "create-token" => pretty(&c.create_token(&arg(1), &arg(2), opt(3).as_deref())?),
+        "revoke-token" => c.revoke_token(&arg(1))?,
+        "rotate-token" => println!("{}", c.rotate_token()?),
         "generate" => {
             let o = GenerateOptions {
                 os: if arg(1).is_empty() { "windows".into() } else { arg(1) },
@@ -50,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c.launch(&p)?;
         }
         "check-proxy" => pretty(&c.check_proxy(&arg(1))?),
-        "open-url" => c.open_url(&arg(1))?,
+        "open-url" => c.open_url(&arg(1), opt(2).as_deref())?,
         "delete-profile" => c.delete_profile(&arg(1))?,
         other => return Err(format!("unknown command {other:?}").into()),
     }

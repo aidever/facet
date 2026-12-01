@@ -1092,6 +1092,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "facet-client"
+version = "2.1.0"
+dependencies = [
+ "arboard",
+ "base64",
+ "bincode",
+ "cpal",
+ "dirs",
+ "dwrote",
+ "facet-proto",
+ "facet-sdk",
+ "gleam",
+ "image-webp",
+ "openh264",
+ "opus",
+ "png 0.17.16",
+ "pollster",
+ "rfd",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "softbuffer",
+ "swgl",
+ "webrender",
+ "windows-sys 0.59.0",
+ "winit",
+ "zstd",
+]
+
+[[package]]
+name = "facet-proto"
+version = "2.1.0"
+
+[[package]]
+name = "facet-sdk"
+version = "2.1.0"
+dependencies = [
+ "dirs",
+ "facet-proto",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tiny_http",
+]
+
+[[package]]
+name = "facet-server"
+version = "2.1.0"
+dependencies = [
+ "base64",
+ "bincode",
+ "facet-proto",
+ "image-webp",
+ "libc",
+ "libwebp-sys",
+ "openh264",
+ "opus",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "webrender",
+ "zstd",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2336,74 +2405,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.100",
-]
-
-[[package]]
-name = "facet-client"
-version = "1.3.0"
-dependencies = [
- "arboard",
- "base64",
- "bincode",
- "cpal",
- "dirs",
- "dwrote",
- "gleam",
- "image-webp",
- "facet-proto",
- "facet-sdk",
- "openh264",
- "opus",
- "png 0.17.16",
- "pollster",
- "rfd",
- "rustls",
- "serde_json",
- "sha2",
- "softbuffer",
- "swgl",
- "webrender",
- "windows-sys 0.59.0",
- "winit",
- "zstd",
-]
-
-[[package]]
-name = "facet-proto"
-version = "1.3.0"
-
-[[package]]
-name = "facet-sdk"
-version = "1.3.0"
-dependencies = [
- "dirs",
- "facet-proto",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tiny_http",
-]
-
-[[package]]
-name = "facet-server"
-version = "1.3.0"
-dependencies = [
- "base64",
- "bincode",
- "image-webp",
- "libc",
- "libwebp-sys",
- "facet-proto",
- "openh264",
- "opus",
- "rcgen",
- "rustls",
- "serde_json",
- "sha2",
- "webrender",
- "zstd",
 ]
 
 [[package]]

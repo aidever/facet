@@ -5,8 +5,8 @@
 //! Profiles: a fingerprint (`{"env": {...}, "prefs": {...}}` as made by
 //! `facet-fingerprint`), a proxy and a start page, run in a browser profile
 //! directory of their own (`STATE/profiles/ID`). Clients keep their
-//! profiles and send one when they launch it; the server remembers the last
-//! launched one (`STATE/active.json`) across restarts.
+//! profiles and send one when they launch it; the server starts the
+//! launched ones again after a restart (`browsers`).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -178,7 +178,13 @@ impl Generator {
             c.arg(format!("--locale={l}"));
         }
         c.arg(format!("--out={}", out.display()));
-        let result = run(&mut c, Duration::from_secs(180));
+        let result = run(&mut c, Duration::from_secs(180)).map_err(|e| {
+            if e.contains("fpgen") || e.contains("FpgenModel") {
+                "the fingerprint data model is not set up on the server: run install.sh again as root".to_string()
+            } else {
+                e
+            }
+        });
         let text = std::fs::read_to_string(&out);
         let _ = std::fs::remove_file(&out);
         result?;
@@ -317,14 +323,7 @@ pub fn profile_dir(state: &Path, default: &Config, id: &str) -> PathBuf {
     }
 }
 
-pub fn save_active(state: &Path, p: &Value) {
-    let path = state.join("active.json");
-    let tmp = state.join("active.json.tmp");
-    if crate::write_private(&tmp, p.to_string().as_bytes()).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-        eprintln!("facet-server: cannot write {}", path.display());
-    }
-}
-
+/// Where servers before 2.1 kept the profile launched last.
 pub fn load_active(state: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(state.join("active.json")).ok()?).ok()
 }
@@ -398,7 +397,11 @@ mod tests {
             "prefs": {"a.b": 1, "general.config.filename": "x.cfg", "c": {"x": 1}, "d\"": true},
         }));
         let fp = sanitize(fp, &gen);
-        assert_eq!(fp.env.keys().collect::<Vec<_>>(), vec!["CAMOU_CONFIG_1"]);
+        // FONTCONFIG_FILE is this machine's own, if it has one (/etc/facet).
+        let mut keys: Vec<_> = fp.env.keys().filter(|k| *k != "FONTCONFIG_FILE").collect();
+        keys.sort();
+        assert_eq!(keys, vec!["CAMOU_CONFIG_1"]);
+        assert!(fp.env.get("FONTCONFIG_FILE").is_none_or(|p| !p.starts_with("/root/x")));
         assert_eq!(fp.prefs.keys().collect::<Vec<_>>(), vec!["a.b"]);
         assert_eq!(screen(&fp.env), Some((1440, 900)));
         assert!(valid_id("a-B_9") && !valid_id("../x") && !valid_id(""));
