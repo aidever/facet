@@ -163,7 +163,11 @@ ReadWritePaths=$STATE
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now facet >/dev/null 2>&1
+systemctl enable facet >/dev/null 2>&1
+# An upgrade restarts the running server with the new version (the browsers
+# save their sessions and start again); link.txt shows when it is back.
+rm -f "$STATE/link.txt"
+systemctl restart facet
 
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
   ufw allow "${port}/tcp" >/dev/null && say "opened port $port/tcp in ufw"
