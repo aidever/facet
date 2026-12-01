@@ -380,6 +380,10 @@ Facet 的开发需要反复编译整个浏览器（Gecko + 补丁）：在 16 �
 - 形式：云服务器额度、独立服务器、长期可用的实例都可以
 - 联系：在 [Issues](https://github.com/aidever/facet/issues) 留言
 
+也可以用微信扫码赞赏，金额随意：
+
+<img src="docs/images/wechat-reward.png" alt="微信赞赏码" width="260">
+
 ## 致谢
 
 Facet 建立在这些开源项目之上，感谢它们的作者和贡献者：
