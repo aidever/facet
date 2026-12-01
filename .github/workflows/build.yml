@@ -156,6 +156,11 @@ jobs:
         working-directory: nvr-manager
         run: |
           chmod +x binaries/* || true
+          # A universal build also builds each architecture, which needs its own name.
+          if [ -e binaries/nvr-client-universal-apple-darwin ]; then
+            cp binaries/nvr-client-universal-apple-darwin binaries/nvr-client-aarch64-apple-darwin
+            cp binaries/nvr-client-universal-apple-darwin binaries/nvr-client-x86_64-apple-darwin
+          fi
           npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
       - name: Collect
         shell: bash
