@@ -6,17 +6,18 @@
 #
 #   docker build -t nvr-browser docker/
 #   docker run -d --name nvr -p 7878:7878 --shm-size 2g -v nvr-data:/var/lib/nvr nvr-browser
-#   docker exec nvr nvr-server link
+#   docker exec nvr nvr-entrypoint link
 #
 # See docker/README.md for the settings (environment variables).
-FROM debian:bookworm-slim
+# Ubuntu 24.04: the release binaries are built against its glibc (2.39).
+FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       ca-certificates curl tini python3 python3-venv \
       pulseaudio pulseaudio-utils fontconfig \
-      libgtk-3-0 libdbus-glib-1-2 libxtst6 libx11-xcb1 libpci3 libegl1 libasound2 \
+      libgtk-3-0t64 libdbus-glib-1-2 libxtst6 libx11-xcb1 libpci3 libegl1 libasound2t64 \
  && rm -rf /var/lib/apt/lists/*
 
 RUN --mount=type=bind,source=nvr-server.tar.gz,target=/tmp/nvr.tar.gz \
@@ -29,7 +30,7 @@ RUN --mount=type=bind,source=nvr-server.tar.gz,target=/tmp/nvr.tar.gz \
  && ln -s /opt/nvr/nvr-server /usr/local/bin/nvr-server \
  # Downloads the fingerprint data model into the (read-only at run time)
  # package directory once.
- && HOME=/tmp/fphome nvr-fingerprint --os windows --out /tmp/fp/fp.json \
+ && mkdir -p /tmp/fp && HOME=/tmp/fphome nvr-fingerprint --os windows --out /tmp/fp/fp.json \
  && rm -rf /tmp/fp /tmp/fphome \
  && useradd --system --uid 999 --home-dir /var/lib/nvr --shell /usr/sbin/nologin nvr \
  && mkdir -p /var/lib/nvr && chown nvr:nvr /var/lib/nvr

@@ -23,7 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          # A manual run uses its own branch (Dockerfile fixes), the release its tag.
+          ref: ${{ github.event_name == 'release' && env.TAG || github.ref }}
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Server tarball
@@ -47,15 +48,15 @@ jobs:
             org.opencontainers.image.version=${{ env.V }}
       - name: Smoke test
         run: |
-          docker run -d --name t --shm-size 2g -e NVR_PUBLIC_HOST=127.0.0.1 -e NVR_GEOIP=0 -p 7878:7878 nvr-browser:test
+          docker run -d --name nvrtest --shm-size 2g -e NVR_PUBLIC_HOST=127.0.0.1 -e NVR_GEOIP=0 -p 7878:7878 nvr-browser:test
           for i in $(seq 1 90); do
-            docker logs t 2>&1 | grep -q "browser is streaming" && break
+            docker logs nvrtest 2>&1 | grep -q "browser is streaming" && break
             sleep 2
           done
-          docker logs t 2>&1 | tail -30
-          docker logs t 2>&1 | grep -q "browser is streaming"
-          docker exec t nvr-entrypoint link | grep -q '^nvr://'
-          docker rm -f t
+          docker logs nvrtest 2>&1 | tail -30
+          docker logs nvrtest 2>&1 | grep -q "browser is streaming"
+          docker exec nvrtest nvr-entrypoint link | grep -q '^nvr://'
+          docker rm -f nvrtest
       - name: Push
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
