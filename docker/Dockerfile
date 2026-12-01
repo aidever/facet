@@ -13,7 +13,12 @@
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update -qq \
+# Optional Ubuntu mirror, e.g. --build-arg UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu
+ARG UBUNTU_MIRROR=
+RUN if [ -n "$UBUNTU_MIRROR" ]; then \
+      sed -i "s#http://archive.ubuntu.com/ubuntu#$UBUNTU_MIRROR#g; s#http://security.ubuntu.com/ubuntu#$UBUNTU_MIRROR#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi \
+ && apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       ca-certificates curl tini python3 python3-venv \
       pulseaudio pulseaudio-utils fontconfig \

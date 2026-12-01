@@ -41,6 +41,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: docker
+          # The runners' own mirror: archive.ubuntu.com is sometimes unreachable from Actions.
+          build-args: UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu
           load: true
           tags: facet:test
           labels: |
