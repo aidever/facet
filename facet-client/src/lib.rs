@@ -213,6 +213,9 @@ fn note(s: &str) {
 #[derive(Default)]
 pub struct Decoder {
     fonts: HashMap<u64, Arc<Vec<u8>>>,
+    /// Fonts the server loaded as a named instance of a variable font
+    /// (see `named_instance`), with that instance's axis values.
+    named: HashMap<FontKey, Vec<FontVariation>>,
     pub tiles: BlobTiles,
     /// (font id, face index) pairs already checked against the local font
     /// rasterizer, and how many loaded / failed.
@@ -288,6 +291,39 @@ fn font_loads(_bytes: &Arc<Vec<u8>>, _index: u32) -> bool {
     true
 }
 
+/// The axis values of named instance `instance` (0-based) of face `face`,
+/// from the font's `fvar` table.
+fn named_instance(data: &[u8], face: u32, instance: u32) -> Option<Vec<FontVariation>> {
+    let u16_at = |o: usize| Some(u16::from_be_bytes(data.get(o..o + 2)?.try_into().ok()?) as usize);
+    let u32_at = |o: usize| Some(u32::from_be_bytes(data.get(o..o + 4)?.try_into().ok()?));
+    let mut sfnt = 0usize;
+    if data.get(..4)? == b"ttcf" {
+        if face >= u32_at(8)? {
+            return None;
+        }
+        sfnt = u32_at(12 + 4 * face as usize)? as usize;
+    }
+    let tables = u16_at(sfnt + 4)?;
+    let fvar = (0..tables)
+        .map(|i| sfnt + 12 + 16 * i)
+        .find(|&r| data.get(r..r + 4) == Some(b"fvar"))
+        .and_then(|r| u32_at(r + 8))? as usize;
+    let (axes, axis_count, axis_size) = (fvar + u16_at(fvar + 4)?, u16_at(fvar + 8)?, u16_at(fvar + 10)?);
+    let (instance_count, instance_size) = (u16_at(fvar + 12)?, u16_at(fvar + 14)?);
+    if instance as usize >= instance_count || instance_size < 4 + 4 * axis_count {
+        return None;
+    }
+    let coords = axes + axis_count * axis_size + instance as usize * instance_size + 4;
+    let mut v = (0..axis_count)
+        .map(|i| {
+            let value = u32_at(coords + 4 * i)? as i32 as f32 / 65536.0;
+            Some(FontVariation { tag: u32_at(axes + i * axis_size)?, value })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    v.sort_by_key(|a| a.tag);
+    Some(v)
+}
+
 impl Decoder {
     /// `data` for image `key`, or its video texture in place of the
     /// placeholder the record carries.
@@ -341,9 +377,31 @@ impl Decoder {
             rec.resource_updates
                 .into_iter()
                 .map(|u| match u {
-                    ResourceUpdate::AddFont(AddFont::Raw(key, bytes, index)) => {
+                    ResourceUpdate::AddFont(AddFont::Raw(key, bytes, mut index)) => {
                         let id = font_refs.get(&key).copied();
                         let bytes = id.and_then(|id| self.fonts.get(&id)).cloned().unwrap_or(bytes);
+                        // Fontconfig lists each named instance of a variable
+                        // font ("Segoe UI Variable Semibold Text") as face
+                        // `instance << 16 | face`. Only FreeType takes that;
+                        // DirectWrite and Core Text reject it and WebRender
+                        // falls back to another font, so the server's glyph
+                        // ids show the wrong letters. Load the plain face and
+                        // give its instances the named instance's axis values.
+                        if index > 0xffff {
+                            let (face, instance) = (index & 0xffff, index >> 16);
+                            match named_instance(&bytes, face, instance - 1) {
+                                Some(v) => {
+                                    if self.checked_fonts.insert((id.unwrap_or(u64::MAX), index)) {
+                                        note(&format!("font {key:?}: named instance {instance} of face {face}: {v:?}"));
+                                    }
+                                    self.named.insert(key, v);
+                                }
+                                None => note(&format!("font {key:?}: named instance {instance} of face {face} not found")),
+                            }
+                            index = face;
+                        } else {
+                            self.named.remove(&key);
+                        }
                         if bytes.is_empty() {
                             note(&format!("font {key:?}: no data from the server (font id {id:?})"));
                         } else if self.checked_fonts.insert((id.unwrap_or(u64::MAX), index)) {
@@ -369,6 +427,16 @@ impl Decoder {
                         ResourceUpdate::AddFont(AddFont::Raw(key, bytes, index))
                     }
                     ResourceUpdate::AddFontInstance(mut inst) => {
+                        if let Some(named) = self.named.get(&inst.font_key) {
+                            // The browser's own variations win over the
+                            // named instance's defaults.
+                            for a in named {
+                                if !inst.variations.iter().any(|b| b.tag == a.tag) {
+                                    inst.variations.push(*a);
+                                }
+                            }
+                            inst.variations.sort_by_key(|a| a.tag);
+                        }
                         if let Some(o) = inst.options.as_mut() {
                             let local = local_font_flags(o.flags);
                             // WebRender still drops to grayscale where text
