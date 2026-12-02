@@ -251,11 +251,40 @@ impl FontContext {
             return;
         }
 
-        assert_eq!(index, 0);
         let data = CFData::from_arc(bytes);
-        let ct_font_desc = match font_manager::create_font_descriptor_with_data(data) {
-            Err(_) => return,
-            Ok(cg_font) => cg_font,
+        let ct_font_desc = if index == 0 {
+            match font_manager::create_font_descriptor_with_data(data) {
+                Err(_) => return,
+                Ok(cg_font) => cg_font,
+            }
+        } else {
+            // Remote Linux servers can send TrueType Collections (.ttc) with
+            // face index > 0; load all descriptors and pick the requested face.
+            extern "C" {
+                fn CTFontManagerCreateFontDescriptorsFromData(
+                    data: core_foundation::data::CFDataRef,
+                ) -> core_foundation::array::CFArrayRef;
+            }
+            let arr_ref = unsafe {
+                CTFontManagerCreateFontDescriptorsFromData(data.as_concrete_TypeRef())
+            };
+            if arr_ref.is_null() {
+                match font_manager::create_font_descriptor_with_data(data) {
+                    Err(_) => return,
+                    Ok(cg_font) => cg_font,
+                }
+            } else {
+                let arr: core_foundation::array::CFArray<CTFontDescriptor> =
+                    unsafe { TCFType::wrap_under_create_rule(arr_ref) };
+                if arr.is_empty() {
+                    return;
+                }
+                let idx = (index as isize).min(arr.len() - 1);
+                match arr.get(idx) {
+                    Some(desc) => (*desc).clone(),
+                    None => return,
+                }
+            }
         };
         self.ct_font_descs.insert(*font_key, ct_font_desc);
     }
