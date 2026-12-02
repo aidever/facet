@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "facet-client"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "arboard",
  "base64",
@@ -1123,11 +1123,11 @@ dependencies = [
 
 [[package]]
 name = "facet-proto"
-version = "2.1.0"
+version = "2.1.1"
 
 [[package]]
 name = "facet-sdk"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "dirs",
  "facet-proto",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "facet-server"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "base64",
  "bincode",

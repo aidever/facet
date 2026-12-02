@@ -54,7 +54,7 @@ docker restart facet                                   # 浏览器先保存会�
 ## 自己构建
 
 ```sh
-V=2.1.0
+V=2.1.1
 gh release download v$V -R aidever/facet -p "facet-server-$V-linux-x86_64.tar.gz" -O docker/facet-server.tar.gz
 docker build -t facet docker
 ```

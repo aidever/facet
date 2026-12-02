@@ -92,9 +92,9 @@ Facet 在 Linux 服务器上运行指纹浏览器，客户端显示的不是视�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/facet/releases/download/v2.1.0/facet-server-2.1.0-linux-x86_64.tar.gz
-tar xzf facet-server-2.1.0-linux-x86_64.tar.gz
-cd facet-server-2.1.0
+curl -LO https://github.com/aidever/facet/releases/download/v2.1.1/facet-server-2.1.1-linux-x86_64.tar.gz
+tar xzf facet-server-2.1.1-linux-x86_64.tar.gz
+cd facet-server-2.1.1
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
@@ -199,7 +199,7 @@ Facet 在服务器的浏览器里记录送进 WebRender 的每一个事务，客
 
 ```toml
 [dependencies]
-facet-sdk = { git = "https://github.com/aidever/facet", tag = "v2.1.0" }   # features = ["controller"] 含 HTTP API
+facet-sdk = { git = "https://github.com/aidever/facet", tag = "v2.1.1" }   # features = ["controller"] 含 HTTP API
 ```
 
 ```rust
