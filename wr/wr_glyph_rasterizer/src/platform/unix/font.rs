@@ -26,7 +26,7 @@ use crate::gamma_lut::{ColorLut, GammaLut};
 use crate::rasterizer::{FontInstance, GlyphFormat, GlyphKey};
 use crate::rasterizer::{GlyphRasterError, GlyphRasterResult, RasterizedGlyph};
 use crate::types::FastHashMap;
-#[cfg(any(not(target_os = "android"), feature = "dynamic_freetype"))]
+#[cfg(any(feature = "dynamic_freetype", not(any(target_os = "android", feature = "static_freetype"))))]
 use libc::{dlsym, RTLD_DEFAULT};
 use libc::free;
 use std::{cmp, mem, ptr, slice};
@@ -76,7 +76,11 @@ pub fn unimplemented(error: FT_Error) -> bool {
 }
 
 // Use dlsym to check for symbols. If not available. just return an unimplemented error.
-#[cfg(any(not(target_os = "android"), feature = "dynamic_freetype"))]
+// Only when FreeType is the system's shared library: with a statically linked
+// FreeType, dlsym finds the system copy that GTK/fontconfig load into the
+// process, which must not be handed faces made by the static copy (their
+// structs differ: it crashed in the TrueType driver on variable fonts).
+#[cfg(any(feature = "dynamic_freetype", not(any(target_os = "android", feature = "static_freetype"))))]
 macro_rules! ft_dyn_fn {
     ($func_name:ident($($arg_name:ident:$arg_type:ty),*) -> FT_Error) => {
         #[allow(non_snake_case)]
@@ -98,8 +102,8 @@ macro_rules! ft_dyn_fn {
     }
 }
 
-// On Android, just statically link in the symbols...
-#[cfg(all(target_os = "android", not(feature = "dynamic_freetype")))]
+// On Android, and with a statically linked FreeType, just link in the symbols...
+#[cfg(all(any(target_os = "android", feature = "static_freetype"), not(feature = "dynamic_freetype")))]
 macro_rules! ft_dyn_fn {
     ($($proto:tt)+) => { extern "C" { fn $($proto)+; } }
 }

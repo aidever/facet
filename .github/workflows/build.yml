@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: System packages
         run: |
-          scripts/apt-install.sh libasound2-dev libgtk-3-dev cmake nasm mingw-w64 xvfb
+          scripts/apt-install.sh libasound2-dev libgtk-3-dev libfreetype-dev cmake nasm mingw-w64 xvfb
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
       - uses: dtolnay/rust-toolchain@stable
