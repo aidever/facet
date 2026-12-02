@@ -62,6 +62,7 @@ pub fn run(args: Vec<String>) {
     let manager = Arc::new(Manager::new(store));
     // Viewer windows are this program.
     manager.set_viewer_binary(std::env::current_exe().ok());
+    manager.spawn_auto_sync();
     let (c, addr) = facet_sdk::controller::Controller::bind(&listen, &secret).unwrap_or_else(|e| fail(e.to_string()));
     println!("facet-client {} core: API on http://{addr}  (data in {})", env!("CARGO_PKG_VERSION"), dir.display());
     println!("Authorization: Bearer {secret}");

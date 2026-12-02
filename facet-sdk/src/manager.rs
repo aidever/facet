@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::control::{Control, GenerateOptions};
-use crate::store::{now_ms, Profile, Server, Store};
+use crate::store::{now_ms, DataSnapshot, Profile, Server, Store};
 use crate::viewer;
 use crate::{Error, Result};
 
@@ -30,16 +30,37 @@ pub struct ViewerInfo {
     pub started: u64,
 }
 
+/// What syncing a profile's browser data is doing or did last.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SyncStatus {
+    /// `download` (server to here), `upload` (here to server), or empty
+    /// when idle.
+    pub active: String,
+    pub done: u64,
+    pub total: u64,
+    pub server: String,
+    /// Unix ms of the last attempt, and its error if it failed.
+    pub last_attempt: u64,
+    pub error: Option<String>,
+}
+
 pub struct Manager {
     store: Store,
     conns: Mutex<HashMap<String, Arc<Control>>>,
     viewers: Mutex<Vec<(Child, ViewerInfo)>>,
     viewer_binary: Mutex<Option<PathBuf>>,
+    sync: Mutex<HashMap<String, SyncStatus>>,
 }
 
 impl Manager {
     pub fn new(store: Store) -> Manager {
-        Manager { store, conns: Mutex::new(HashMap::new()), viewers: Mutex::new(Vec::new()), viewer_binary: Mutex::new(None) }
+        Manager {
+            store,
+            conns: Mutex::new(HashMap::new()),
+            viewers: Mutex::new(Vec::new()),
+            viewer_binary: Mutex::new(None),
+            sync: Mutex::new(HashMap::new()),
+        }
     }
 
     /// With the store in the per-user default directory.
@@ -97,6 +118,7 @@ impl Manager {
     pub fn launch(&self, profile_id: &str, server_id: Option<&str>, open_viewer: bool) -> Result<Option<ViewerInfo>> {
         let p = self.store.profile(profile_id)?;
         let server = self.pick_server(&p, server_id)?;
+        self.restore_if_missing(&p.id, &server)?;
         self.control(&server.id)?.launch(&p.to_launch())?;
         self.store.mark_launched(&p.id, &server.id)?;
         if !open_viewer {
@@ -106,6 +128,176 @@ impl Manager {
             return Ok(Some(v));
         }
         self.open_viewer(&server.id, Some(&p.id)).map(Some)
+    }
+
+    // Browser data sync.
+
+    /// Sync status of every profile that synced (or tried) since start.
+    pub fn sync_status(&self) -> HashMap<String, SyncStatus> {
+        self.sync.lock().unwrap().clone()
+    }
+
+    /// Marks a profile busy for `what`; an error if it already is.
+    fn begin_sync(&self, profile: &str, what: &str, server: &str) -> Result<()> {
+        let mut m = self.sync.lock().unwrap();
+        let st = m.entry(profile.to_string()).or_default();
+        if !st.active.is_empty() {
+            return Err(Error::Invalid(format!("the browser data of this profile is already being synced ({})", st.active)));
+        }
+        *st = SyncStatus { active: what.into(), server: server.into(), last_attempt: now_ms(), ..Default::default() };
+        Ok(())
+    }
+
+    fn end_sync<T>(&self, profile: &str, r: &Result<T>) {
+        if let Some(st) = self.sync.lock().unwrap().get_mut(profile) {
+            st.active.clear();
+            st.error = r.as_ref().err().map(|e| e.to_string());
+        }
+    }
+
+    fn sync_progress(&self, profile: &str) -> impl Fn(u64, u64) + Sync + '_ {
+        let profile = profile.to_string();
+        move |done, total| {
+            if let Some(st) = self.sync.lock().unwrap().get_mut(&profile) {
+                st.done = done;
+                st.total = total;
+            }
+        }
+    }
+
+    /// The server whose copy of a profile's data counts: `server_id`, else
+    /// the one it launched on last.
+    fn data_server(&self, p: &Profile, server_id: Option<&str>) -> Result<Server> {
+        self.pick_server(p, server_id)
+    }
+
+    /// Copies a profile's browser data from the server to this computer
+    /// (the copy before is kept as the previous one).
+    pub fn pull_data(&self, profile_id: &str, server_id: Option<&str>) -> Result<DataSnapshot> {
+        let p = self.store.profile(profile_id)?;
+        let server = self.data_server(&p, server_id)?;
+        self.begin_sync(&p.id, "download", &server.id)?;
+        let r = (|| {
+            let c = self.control(&server.id)?;
+            let tmp = self.store.data_temp_path(&p.id)?;
+            let start = std::time::Instant::now();
+            let a = c.download_data(&p.id, &tmp, &self.sync_progress(&p.id));
+            let a = match a {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            };
+            self.store.save_data(
+                &p.id,
+                DataSnapshot {
+                    time: now_ms(),
+                    size: a.size,
+                    sha256: a.sha256,
+                    files: a.files,
+                    server: server.id.clone(),
+                    server_name: server.name.clone(),
+                    took_ms: start.elapsed().as_millis() as u64,
+                    previous: None,
+                },
+            )
+        })();
+        self.end_sync(&p.id, &r);
+        r
+    }
+
+    /// Sends this computer's copy of a profile's browser data to a server,
+    /// replacing what it has there (its browser, if running, restarts).
+    pub fn push_data(&self, profile_id: &str, server_id: Option<&str>) -> Result<()> {
+        let p = self.store.profile(profile_id)?;
+        let server = self.data_server(&p, server_id)?;
+        self.push_to(&p.id, &server)
+    }
+
+    fn push_to(&self, profile_id: &str, server: &Server) -> Result<()> {
+        if self.store.data(profile_id)?.is_none() {
+            return Err(Error::NotFound("this profile has no browser data copy on this computer; sync it first".into()));
+        }
+        self.begin_sync(profile_id, "upload", &server.id)?;
+        let r = (|| {
+            let path = self.store.data_path(profile_id)?;
+            self.control(&server.id)?.upload_data(profile_id, &path, &self.sync_progress(profile_id))
+        })();
+        self.end_sync(profile_id, &r);
+        r
+    }
+
+    /// Before a launch: sends the local copy when the server lacks the
+    /// profile's data, or has data older than a copy made on another
+    /// server (the profile moved).
+    fn restore_if_missing(&self, profile_id: &str, server: &Server) -> Result<()> {
+        if !self.store.settings()?.sync.restore_on_launch {
+            return Ok(());
+        }
+        let Some(snap) = self.store.data(profile_id)? else { return Ok(()) };
+        let remote = match self.control(&server.id)?.profiles() {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+        let needed = match remote.iter().find(|r| r.id == profile_id) {
+            None => true,
+            Some(r) => snap.server != server.id && snap.time > r.modified,
+        };
+        if !needed {
+            return Ok(());
+        }
+        self.push_to(profile_id, server).map_err(|e| match e {
+            Error::Unsupported(m) => Error::Unsupported(m),
+            e => Error::Invalid(format!("restoring the browser data on {} failed: {e}", server.name)),
+        })
+    }
+
+    /// One round of automatic sync: copies the data of profiles whose copy
+    /// is older than the interval and that ran since (or are running).
+    /// Answers how many were copied.
+    pub fn auto_sync_once(&self, force: bool) -> usize {
+        let Ok(settings) = self.store.settings() else { return 0 };
+        if !force && (!settings.sync.auto || settings.sync.interval_min == 0) {
+            return 0;
+        }
+        let interval = u64::from(settings.sync.interval_min.max(1)) * 60_000;
+        let (Ok(servers), Ok(profiles)) = (self.store.servers(), self.store.profiles()) else { return 0 };
+        let mut n = 0;
+        for server in servers {
+            let mine: Vec<&Profile> = profiles.iter().filter(|p| p.server == server.id && p.last_launched > 0).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let Ok(c) = self.control(&server.id) else { continue };
+            let (Ok(remote), Ok(info)) = (c.profiles(), c.info()) else { continue };
+            let now = now_ms();
+            for p in mine {
+                let Some(r) = remote.iter().find(|r| r.id == p.id) else { continue };
+                let snap = self.store.data(&p.id).ok().flatten();
+                let tried = self.sync.lock().unwrap().get(&p.id).map_or(0, |s| s.last_attempt);
+                let running = info.browsers.iter().any(|b| b.profile.id == p.id && b.state != "stopped");
+                let due = match &snap {
+                    None => true,
+                    Some(s) => force || (now.saturating_sub(s.time) >= interval && (running || r.modified > s.time || s.server != server.id)),
+                };
+                if due && (force || now.saturating_sub(tried) >= interval.min(10 * 60_000)) && self.pull_data(&p.id, Some(&server.id)).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Runs [`Manager::auto_sync_once`] every minute, for the life of the
+    /// process.
+    pub fn spawn_auto_sync(self: &Arc<Self>) {
+        let m = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("facet-sync".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let Some(m) = m.upgrade() else { return };
+            m.auto_sync_once(false);
+        });
     }
 
     /// A new main token for a server: the stored link is updated and open

@@ -26,6 +26,7 @@ mod hub;
 mod images;
 mod logbuf;
 mod profile;
+mod profiledata;
 mod sysstats;
 mod tls;
 mod video;
@@ -546,6 +547,7 @@ fn main() {
         browsers: browsers.clone(),
         access: access.clone(),
         started: Instant::now(),
+        transfers: profiledata::Transfers::new(args.state.join("xfer")),
     });
 
     let server = Arc::new(Server { browsers, control, uploads: files::Uploads::new(args.state.join("uploads")), access, tls: identity.config });

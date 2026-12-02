@@ -119,11 +119,50 @@ impl Default for ControllerSettings {
     }
 }
 
+/// Keeping a copy of each profile's browser data (cookies, logins...) on
+/// this computer, so that the profile can move to another server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncSettings {
+    /// Copy the data of profiles in use every `interval_min` minutes.
+    pub auto: bool,
+    pub interval_min: u32,
+    /// When a profile launches on a server that lacks its data (or has
+    /// older data than the copy made on another server), send the copy
+    /// first.
+    pub restore_on_launch: bool,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        SyncSettings { auto: true, interval_min: 30, restore_on_launch: true }
+    }
+}
+
+/// The local copy of a profile's browser data.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DataSnapshot {
+    /// When it was taken, Unix ms.
+    pub time: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub files: u64,
+    /// The server it came from.
+    pub server: String,
+    pub server_name: String,
+    /// How long the download took, ms.
+    pub took_ms: u64,
+    /// The previous copy is kept too.
+    pub previous: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub viewer: ViewerOptions,
     pub controller: ControllerSettings,
+    pub sync: SyncSettings,
     /// Free-form settings of the application using the library.
     pub app: Value,
 }
@@ -173,6 +212,7 @@ impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Store> {
         let dir = dir.into();
         std::fs::create_dir_all(dir.join("profiles"))?;
+        std::fs::create_dir_all(dir.join("data"))?;
         Ok(Store { dir, lock: Mutex::new(()) })
     }
 
@@ -305,6 +345,7 @@ impl Store {
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
+        self.delete_data(id)?;
         match std::fs::remove_file(self.profile_path(id)?) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -361,6 +402,95 @@ impl Store {
             out.push(self.save_profile(&p)?);
         }
         Ok(out)
+    }
+
+    // Browser data copies: `data/ID.tar.zst` (and `ID.prev.tar.zst`, the
+    // one before) with `data/ID.json`.
+
+    fn data_file(&self, id: &str, suffix: &str) -> Result<PathBuf> {
+        if !valid_id(id) {
+            return Err(Error::Invalid(format!("bad profile id {id:?}")));
+        }
+        Ok(self.dir.join("data").join(format!("{id}{suffix}")))
+    }
+
+    /// The archive of the local copy of a profile's browser data.
+    pub fn data_path(&self, id: &str) -> Result<PathBuf> {
+        self.data_file(id, ".tar.zst")
+    }
+
+    /// Where a new copy is downloaded before [`Store::save_data`].
+    pub fn data_temp_path(&self, id: &str) -> Result<PathBuf> {
+        self.data_file(id, ".part")
+    }
+
+    /// The local copy of a profile's browser data, if any.
+    pub fn data(&self, id: &str) -> Result<Option<DataSnapshot>> {
+        let meta = self.data_file(id, ".json")?;
+        if !self.data_path(id)?.exists() {
+            return Ok(None);
+        }
+        match std::fs::read_to_string(meta) {
+            Ok(s) => Ok(Some(serde_json::from_str(&s)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Makes the downloaded [`Store::data_temp_path`] the current copy (the
+    /// current one becomes the previous).
+    pub fn save_data(&self, id: &str, mut snap: DataSnapshot) -> Result<DataSnapshot> {
+        let _g = self.lock.lock().unwrap();
+        let (cur, prev, tmp) = (self.data_path(id)?, self.data_file(id, ".prev.tar.zst")?, self.data_temp_path(id)?);
+        let old = std::fs::read_to_string(self.data_file(id, ".json")?).ok().and_then(|s| serde_json::from_str::<DataSnapshot>(&s).ok());
+        if cur.exists() {
+            std::fs::rename(&cur, &prev)?;
+            snap.previous = old.map(|o| o.time);
+        }
+        std::fs::rename(&tmp, &cur)?;
+        write_atomic(&self.data_file(id, ".json")?, serde_json::to_string_pretty(&snap)?.as_bytes())?;
+        Ok(snap)
+    }
+
+    /// Copies the local copy of a profile's browser data to a file.
+    pub fn export_data(&self, id: &str, dest: &Path) -> Result<DataSnapshot> {
+        let snap = self.data(id)?.ok_or_else(|| Error::NotFound("this profile has no browser data copy on this computer; sync it first".into()))?;
+        std::fs::copy(self.data_path(id)?, dest)?;
+        Ok(snap)
+    }
+
+    /// Makes a file exported by [`Store::export_data`] the local copy of a
+    /// profile's browser data.
+    pub fn import_data(&self, id: &str, src: &Path) -> Result<DataSnapshot> {
+        self.profile(id)?;
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(&mut std::fs::File::open(src)?, &mut magic)
+            .map_err(|_| Error::Invalid("not a Facet browser data file".into()))?;
+        if magic != [0x28, 0xb5, 0x2f, 0xfd] {
+            return Err(Error::Invalid("not a Facet browser data file".into()));
+        }
+        let tmp = self.data_temp_path(id)?;
+        std::fs::copy(src, &tmp)?;
+        let (size, sha256) = match crate::control::hash_file(&tmp) {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.save_data(id, DataSnapshot { time: now_ms(), size, sha256, files: 0, server: String::new(), server_name: format!("文件 {name}"), took_ms: 0, previous: None })
+    }
+
+    /// Removes the local copies of a profile's browser data.
+    pub fn delete_data(&self, id: &str) -> Result<()> {
+        for suffix in [".tar.zst", ".prev.tar.zst", ".json", ".part"] {
+            match std::fs::remove_file(self.data_file(id, suffix)?) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     // Settings.

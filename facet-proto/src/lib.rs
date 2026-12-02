@@ -74,6 +74,12 @@ pub mod video;
 /// | `check_proxy` | `proxy` (empty: none) | `ip`, `country`, `region`, `city`, `org`, `timezone`, `loc`, `latency_ms` |
 /// | `profiles` | | `profiles`: `[{"id", "size", "modified", "active"}]`, the profile directories on the server |
 /// | `delete_profile` | `profile` (its id) | |
+/// | `data_export` | `profile` | `xfer`, `size`, `sha256`, `files`: a snapshot (tar, zstd) of the profile's browser data (cookies, logins, storage, history, tabs; no caches), also of a running browser |
+/// | `data_read` | `xfer`, `offset`, `len` (at most 1 MiB) | `data` (base64), `len` |
+/// | `data_done` | `xfer` | — drops the snapshot (unused ones go after 15 minutes) |
+/// | `data_import` | `profile`, `size`, `sha256` | `xfer`, `chunk` (largest `data_write`) |
+/// | `data_write` | `xfer`, `offset`, `data` (base64) | — chunks may come in any order and at once |
+/// | `data_commit` | `xfer` | `files` — checks the archive and replaces the profile's browser data with it; its browser is stopped meanwhile and started again |
 /// | `logs` | `n` | `lines`: `[[unix ms, text], ...]` |
 /// | `open_url` | `url`, `profile` | |
 /// | `tokens` | | `tokens`: `[{"id", "name", "access", "profile", "created", "link"}]` (the main token is `"id": "main"`) |
@@ -88,7 +94,7 @@ pub mod control {}
 
 /// Version of the control commands; servers without the control role close
 /// the connection after the hello.
-pub const CONTROL_VERSION: u64 = 2;
+pub const CONTROL_VERSION: u64 = 3;
 
 /// `data` is JSON `{"name": "...", "size": n}`.
 pub const FILE_BEGIN: u8 = 0;

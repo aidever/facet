@@ -39,12 +39,21 @@
 //! | `POST /profiles/ID/regenerate` | `{"server"?, "os", "proxy", "geoip", "locale"}` | the profile |
 //! | `POST /profiles/import` | export, profile(s) or fingerprint; `?name=` | imported profiles |
 //! | `GET /profiles/export` | `?ids=a,b` (default all) | export |
+//! | `GET /profiles/ID/data` | | the local copy of its browser data (cookies, logins, storage...) or null, and `sync` (status) |
+//! | `POST /profiles/ID/data/pull` | `{"server"?}` | copies the browser data from the server here (default: its server) |
+//! | `POST /profiles/ID/data/push` | `{"server"?}` | sends the local copy to a server, replacing its data there |
+//! | `POST /profiles/ID/data/export` | `{"path"}` | writes the local copy to a file on this computer |
+//! | `POST /profiles/ID/data/import` | `{"path"}` | makes a file written by export the local copy |
+//! | `DELETE /profiles/ID/data` | | deletes the local copies |
+//! | `GET /sync` | | sync status per profile id |
+//! | `POST /sync` | | copies the data of every launched profile now: `{"synced": n}` |
 //! | `GET /viewers`, `DELETE /viewers/PID` | | |
 //! | `GET`, `PUT /settings` | | |
 //!
 //! Errors: HTTP 4xx/5xx with `{"error": "...", "kind": "..."}`.
 
 use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -230,12 +239,14 @@ fn gen_opts(body: &Value) -> Result<GenerateOptions> {
     Ok(o)
 }
 
-/// A profile for lists: the fingerprint replaced by its summary.
-fn listed(p: &Profile) -> Value {
+/// A profile for lists: the fingerprint replaced by its summary, with its
+/// local data copy.
+fn listed(m: &Manager, p: &Profile) -> Value {
     let mut v = serde_json::to_value(p).unwrap_or_default();
     if let Value::Object(o) = &mut v {
         o.remove("fingerprint");
         o.insert("summary".into(), serde_json::to_value(p.summary()).unwrap_or_default());
+        o.insert("data".into(), serde_json::to_value(m.store().data(&p.id).ok().flatten()).unwrap_or_default());
     }
     v
 }
@@ -311,7 +322,7 @@ fn route(m: &Manager, method: &Method, seg: &[&str], body: &Value, q: &dyn Fn(&s
         (Delete, ["servers", id, "remote-profiles", pid]) => m.control(id)?.delete_profile(pid).map(|_| json!({})),
         (Post, ["servers", id, "viewer"]) => to(m.open_viewer(id, prof(body))?),
 
-        (Get, ["profiles"]) => Ok(Value::Array(st.profiles()?.iter().map(listed).collect())),
+        (Get, ["profiles"]) => Ok(Value::Array(st.profiles()?.iter().map(|p| listed(m, p)).collect())),
         (Post, ["profiles"]) => {
             let mut p: Profile = serde_json::from_value(body.clone())?;
             p.id = String::new();
@@ -355,6 +366,26 @@ fn route(m: &Manager, method: &Method, seg: &[&str], body: &Value, q: &dyn Fn(&s
             to(m.launch(id, server, body["viewer"].as_bool().unwrap_or(true))?)
         }
         (Post, ["profiles", id, "regenerate"]) => to(m.regenerate(id, body["server"].as_str(), &gen_opts(body)?)?),
+
+        (Get, ["profiles", id, "data"]) => {
+            st.profile(id)?;
+            Ok(json!({"data": st.data(id)?, "sync": m.sync_status().get(*id)}))
+        }
+        (Post, ["profiles", id, "data", "pull"]) => to(m.pull_data(id, body["server"].as_str().filter(|s| !s.is_empty()))?),
+        (Post, ["profiles", id, "data", "push"]) => {
+            m.push_data(id, body["server"].as_str().filter(|s| !s.is_empty())).map(|_| json!({}))
+        }
+        (Delete, ["profiles", id, "data"]) => st.delete_data(id).map(|_| json!({})),
+        (Post, ["profiles", id, "data", "export"]) => {
+            let path = body["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("path is required".into()))?;
+            to(st.export_data(id, Path::new(path))?)
+        }
+        (Post, ["profiles", id, "data", "import"]) => {
+            let path = body["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("path is required".into()))?;
+            to(st.import_data(id, Path::new(path))?)
+        }
+        (Get, ["sync"]) => to(m.sync_status()),
+        (Post, ["sync"]) => Ok(json!({"synced": m.auto_sync_once(true)})),
 
         (Get, ["viewers"]) => to(m.viewers()),
         (Delete, ["viewers", pid]) => m.close_viewer(pid.parse().map_err(|_| Error::Invalid("bad pid".into()))?).map(|_| json!({})),

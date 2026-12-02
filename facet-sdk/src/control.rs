@@ -18,12 +18,14 @@
 //! at once; requests run concurrently on the server.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use facet_proto::Link;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -197,6 +199,47 @@ pub struct LaunchProfile {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogLine(pub u64, pub String);
 
+/// Snapshot chunks in flight at once, and their size.
+const PARALLEL: usize = 4;
+const CHUNK: usize = 1 << 20;
+
+/// A browser data archive (see [`Control::download_data`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DataArchive {
+    pub size: u64,
+    pub sha256: String,
+    pub files: u64,
+}
+
+/// Servers before 2.1.3 have no `data_*` commands.
+fn too_old(e: Error) -> Error {
+    match e {
+        Error::Server(m) if m.contains("unknown command") => {
+            Error::Unsupported("the server is too old to sync browser data; update facet-server to 2.1.3 or newer".into())
+        }
+        e => e,
+    }
+}
+
+/// Size and SHA-256 (hex) of a file.
+pub fn hash_file(path: &Path) -> Result<(u64, String)> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 << 10];
+    let mut n = 0u64;
+    loop {
+        let k = f.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        n += k as u64;
+    }
+    Ok((n, h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
+}
+
 fn decode<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|e| Error::Invalid(format!("unexpected answer: {e}")))
 }
@@ -366,6 +409,120 @@ impl Control {
     /// Deletes a profile's browser data (cookies, history...) on the server.
     pub fn delete_profile(&self, id: &str) -> Result<()> {
         self.request("delete_profile", json!({"profile": id}), Duration::from_secs(60)).map(|_| ())
+    }
+
+    /// Downloads a snapshot of a profile's browser data (cookies, logins,
+    /// site storage, history, open tabs; tar + zstd) to `dest`, also while
+    /// its browser runs. `progress(done, total)` is called as bytes arrive.
+    pub fn download_data(&self, profile: &str, dest: &Path, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<DataArchive> {
+        let v = self.request("data_export", json!({"profile": profile}), Duration::from_secs(600)).map_err(too_old)?;
+        let a = DataArchive {
+            size: v["size"].as_u64().unwrap_or(0),
+            sha256: v["sha256"].as_str().unwrap_or("").to_string(),
+            files: v["files"].as_u64().unwrap_or(0),
+        };
+        let xfer = v["xfer"].as_str().unwrap_or("").to_string();
+        let result = self.read_chunks(&xfer, a.size, dest, progress);
+        let _ = self.request("data_done", json!({"xfer": xfer}), TIMEOUT);
+        result?;
+        let (size, sha) = hash_file(dest)?;
+        if size != a.size || sha != a.sha256 {
+            return Err(Error::Invalid("the browser data arrived damaged (checksum mismatch)".into()));
+        }
+        Ok(a)
+    }
+
+    fn read_chunks(&self, xfer: &str, size: u64, dest: &Path, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<()> {
+        let mut f = std::fs::File::create(dest)?;
+        let next = AtomicU64::new(0);
+        let done = AtomicU64::new(0);
+        let (tx, rx) = mpsc::channel::<Result<(u64, Vec<u8>)>>();
+        std::thread::scope(|sc| -> Result<()> {
+            for _ in 0..PARALLEL {
+                let tx = tx.clone();
+                let (next, done) = (&next, &done);
+                sc.spawn(move || loop {
+                    let off = next.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                    if off >= size {
+                        return;
+                    }
+                    let r = self
+                        .request("data_read", json!({"xfer": xfer, "offset": off, "len": CHUNK}), Duration::from_secs(120))
+                        .and_then(|v| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(v["data"].as_str().unwrap_or(""))
+                                .map_err(|e| Error::Invalid(format!("bad chunk: {e}")))
+                        });
+                    let failed = r.is_err();
+                    if let Ok(d) = &r {
+                        progress(done.fetch_add(d.len() as u64, Ordering::SeqCst) + d.len() as u64, size);
+                    }
+                    if tx.send(r.map(|d| (off, d))).is_err() || failed {
+                        // Stop the others too.
+                        next.store(u64::MAX / 2, Ordering::SeqCst);
+                        return;
+                    }
+                });
+            }
+            drop(tx);
+            for r in rx {
+                let (off, d) = r?;
+                f.seek(SeekFrom::Start(off))?;
+                f.write_all(&d)?;
+            }
+            Ok(())
+        })?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Replaces a profile's browser data on the server with an archive
+    /// from [`Control::download_data`] (its browser, if running, is stopped
+    /// meanwhile and started again).
+    pub fn upload_data(&self, profile: &str, src: &Path, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<()> {
+        let (size, sha) = hash_file(src)?;
+        let v = self.request("data_import", json!({"profile": profile, "size": size, "sha256": sha}), TIMEOUT).map_err(too_old)?;
+        let xfer = v["xfer"].as_str().unwrap_or("").to_string();
+        let chunk = v["chunk"].as_u64().unwrap_or(CHUNK as u64).min(CHUNK as u64).max(4096);
+        let next = AtomicU64::new(0);
+        let done = AtomicU64::new(0);
+        let failed: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|sc| {
+            for _ in 0..PARALLEL {
+                let (next, done, failed, xfer) = (&next, &done, &failed, &xfer);
+                sc.spawn(move || {
+                    let mut f = match std::fs::File::open(src) {
+                        Ok(f) => f,
+                        Err(e) => return *failed.lock().unwrap() = Some(e.into()),
+                    };
+                    loop {
+                        let off = next.fetch_add(chunk, Ordering::SeqCst);
+                        if off >= size || failed.lock().unwrap().is_some() {
+                            return;
+                        }
+                        let len = chunk.min(size - off) as usize;
+                        let mut buf = vec![0u8; len];
+                        let r = f
+                            .seek(SeekFrom::Start(off))
+                            .and_then(|_| f.read_exact(&mut buf))
+                            .map_err(Error::from)
+                            .and_then(|_| {
+                                let data = base64::engine::general_purpose::STANDARD.encode(&buf);
+                                self.request("data_write", json!({"xfer": xfer, "offset": off, "data": data}), Duration::from_secs(120))
+                            });
+                        match r {
+                            Ok(_) => progress(done.fetch_add(len as u64, Ordering::SeqCst) + len as u64, size),
+                            Err(e) => return *failed.lock().unwrap() = Some(e),
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap() {
+            let _ = self.request("data_done", json!({"xfer": xfer}), TIMEOUT);
+            return Err(e);
+        }
+        self.request("data_commit", json!({"xfer": xfer}), Duration::from_secs(300)).map(|_| ())
     }
 
     /// The server's last `n` log lines.

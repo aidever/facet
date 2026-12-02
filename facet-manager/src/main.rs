@@ -136,6 +136,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    manager.spawn_auto_sync();
     let app = Arc::new(App { manager, api: Mutex::new(None), api_error: Mutex::new(String::new()) });
     app.apply_api_settings();
     let state = app.clone();

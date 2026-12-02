@@ -40,9 +40,9 @@ pub mod viewer;
 /// This library's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub use control::{BrowserState, Control, GenerateOptions, LaunchProfile, ProxyCheck, RemoteProfile, ServerInfo, Stats, TokenInfo};
+pub use control::{BrowserState, Control, DataArchive, GenerateOptions, LaunchProfile, ProxyCheck, RemoteProfile, ServerInfo, Stats, TokenInfo};
 pub use error::{Error, Result};
 pub use fingerprint::{Fingerprint, Summary};
-pub use manager::{Manager, ViewerInfo};
+pub use manager::{Manager, SyncStatus, ViewerInfo};
 pub use facet_proto::Link;
-pub use store::{Profile, Server, Settings, Store, ViewerOptions};
+pub use store::{DataSnapshot, Profile, Server, Settings, Store, SyncSettings, ViewerOptions};

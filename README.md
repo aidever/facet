@@ -66,6 +66,8 @@ Facet 在 Linux 服务器上运行指纹浏览器，客户端显示的不是视�
 
 指纹配置保存在**本机**：每个配置是一套指纹加上代理、启动页、分组、标签和备注，可以搜索、复制、重新生成、导入导出。点“启动”时发送到服务器，服务器为它启动一个浏览器。
 
+浏览器数据（Cookie、登录状态、网站存储、标签页）也会**备份到本机**：管理器定时（默认每 30 分钟）把用过的配置的数据同步回来，也可以随时手动同步、导出成备份文件。服务器挂了或换了新实例，在新服务器上启动配置时会先用本机备份自动恢复，登录状态不丢；也可以手动“恢复到服务器”。（需要 2.1.3 或更新的服务端。）
+
 <table>
 <tr>
 <td width="42%"><img src="docs/images/manager-new-profile.png" alt="新建指纹配置：选择服务器、系统、语言、代理，按出口 IP 匹配时区"></td>
@@ -92,9 +94,9 @@ Facet 在 Linux 服务器上运行指纹浏览器，客户端显示的不是视�
 
 ```sh
 # 在服务器上，以 root 身份：
-curl -LO https://github.com/aidever/facet/releases/download/v2.1.2/facet-server-2.1.2-linux-x86_64.tar.gz
-tar xzf facet-server-2.1.2-linux-x86_64.tar.gz
-cd facet-server-2.1.2
+curl -LO https://github.com/aidever/facet/releases/download/v2.1.3/facet-server-2.1.3-linux-x86_64.tar.gz
+tar xzf facet-server-2.1.3-linux-x86_64.tar.gz
+cd facet-server-2.1.3
 ./install.sh                      # Windows 身份，时区/语言按服务器 IP
 # 或：./install.sh --proxy http://1.2.3.4:8080   # 浏览器走代理，时区/语言按代理 IP
 #     ./install.sh --os macos --port 443 --start-url https://example.com
@@ -199,7 +201,7 @@ Facet 在服务器的浏览器里记录送进 WebRender 的每一个事务，客
 
 ```toml
 [dependencies]
-facet-sdk = { git = "https://github.com/aidever/facet", tag = "v2.1.2" }   # features = ["controller"] 含 HTTP API
+facet-sdk = { git = "https://github.com/aidever/facet", tag = "v2.1.3" }   # features = ["controller"] 含 HTTP API
 ```
 
 ```rust

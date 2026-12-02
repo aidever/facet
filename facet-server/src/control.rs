@@ -33,6 +33,7 @@ pub struct Control {
     pub access: Arc<Access>,
     pub stats: Arc<Stats>,
     pub started: Instant,
+    pub transfers: crate::profiledata::Transfers,
 }
 
 type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
@@ -139,6 +140,9 @@ impl Control {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
                     Err(e) => Err(e.to_string()),
                 }
+            }
+            t @ ("data_export" | "data_read" | "data_done" | "data_import" | "data_write" | "data_commit") => {
+                self.transfers.handle(bs, t, req)
             }
             "logs" => {
                 let n = req["n"].as_u64().unwrap_or(200).min(3000) as usize;
