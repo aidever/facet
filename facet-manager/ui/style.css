@@ -47,6 +47,8 @@ body {
 }
 h2 { font-size: 17px; margin: 0; font-weight: 600; }
 h3 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+/* A heading after other content in a dialog or card starts a new section. */
+* + h3 { margin-top: 18px; }
 code, .mono { font-family: ui-monospace, "SF Mono", Consolas, "DejaVu Sans Mono", monospace; font-size: 12.5px; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
