@@ -13,6 +13,14 @@
     return;
   }
   const token = getenv("MOZ_NVR_INPUT_TOKEN") || "";
+  // Input is injected at the top of the window, past APZ hit testing, which
+  // is what routes events into out-of-process (cross-origin) iframes: they
+  // went to the <iframe> element of the parent document instead, so nothing
+  // inside e.g. a captcha frame could be clicked or dragged. Keep iframes in
+  // their parent's process, as Juggler does whenever a driver is attached
+  // (the configuration Camoufox normally runs in); fission.autostart stays
+  // on, so top-level sites are still isolated per process.
+  defaultPref("fission.webContentIsolationStrategy", 0);
   // Headless mode has no desktop theme, and the stand-ins for system colors
   // that nsXPLookAndFeel has no entry for are white: the toolbars
   // (-moz-headerbar*: menu bar, inactive tab titles, toolbar buttons), the
@@ -575,6 +583,17 @@
     for (const type of ["popupshown", "popuphidden", "popuppositioned"]) {
       win.addEventListener(type, track, true);
     }
+    // A headless browser has no drag service, so no drag of the browser's
+    // own UI can complete. A tab drag used to switch the tab strip into
+    // moving-tab mode and never leave it (its recovery asks the missing drag
+    // service and throws every second): the strip then covered the toolbar
+    // with pointer-events: none and the reload button, address bar ... no
+    // longer took clicks. Do not let such drags start. (Page content is in
+    // other processes; its drags never reach this window.)
+    win.addEventListener("dragstart", e => {
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
     win.addEventListener("sizemodechange", () => checkFullscreen(win));
     win.addEventListener("fullscreen", () => win.setTimeout(() => checkFullscreen(win), 0));
   }

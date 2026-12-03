@@ -201,6 +201,10 @@ fn facet_prefs(cfg: &Config) -> Vec<(&'static str, serde_json::Value)> {
         ("browser.startup.page", json!(3)),
         ("browser.sessionstore.resume_from_crash", json!(true)),
         ("browser.sessionstore.max_resumed_crashes", json!(-1)),
+        // Keep session cookies (and sessionStorage) across those restarts:
+        // Camoufox sets 2, under which every restart signed the user out of
+        // sites whose login lives in a session cookie (no "remember me").
+        ("browser.sessionstore.privacy_level", json!(0)),
         // One window: links and scripts that open windows open tabs instead
         // (the client shows one window).
         ("browser.link.open_newwindow", json!(3)),
