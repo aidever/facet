@@ -686,6 +686,20 @@ fn dom_code(key: PhysicalKey) -> String {
     }
 }
 
+/// Text typed by a key event whose key does not produce that text: on
+/// Windows, characters injected as Unicode (VK_PACKET: phone remote-desktop
+/// apps, on-screen keyboards, some IMEs and automation tools) come with a
+/// physical key made up from the character code, so `,` arrives as KeyZ,
+/// `?` as F5, `、` as Escape. Such an event is forwarded as text; sending its
+/// key would type the wrong character or press a function key.
+fn injected_text(event: &winit::event::KeyEvent) -> Option<String> {
+    let text = event.text.as_ref()?;
+    if text.is_empty() || text.chars().any(char::is_control) || dom_key(&event.logical_key) == text.as_str() {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 /// DOM `key` from winit's logical key.
 fn dom_key(key: &Key) -> String {
     match key {
@@ -1141,7 +1155,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if event.logical_key == Key::Named(NamedKey::F11)
+                if injected_text(&event).is_none() && event.logical_key == Key::Named(NamedKey::F11)
                     || (MAC && self.input.modifiers.super_key() && event.logical_key == Key::Character("q".into())) =>
             {
                 if event.state != ElementState::Pressed || event.repeat {
@@ -1184,6 +1198,18 @@ impl ApplicationHandler<UserEvent> for App {
                         format!("key {} {key} ({code}){}{}", if down { "down" } else { "up" },
                             if event.repeat { " repeat" } else { "" }, if is_synthetic { " synthetic" } else { "" })
                     });
+                }
+                if !is_synthetic {
+                    if let Some(text) = injected_text(&event) {
+                        // Typed as a character, not a key: send the text.
+                        // (The release finds nothing held and is dropped.)
+                        if down {
+                            self.input.key_note(|| format!("injected character typed as text (key was {key}, {code})"));
+                            self.input.last_key_text = Some((Instant::now(), text.clone()));
+                            self.input.send(json!({"t": "text", "s": text}));
+                        }
+                        return;
+                    }
                 }
                 if is_synthetic {
                     // Windows reports keys held while the window gains focus
