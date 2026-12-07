@@ -1,0 +1,27 @@
+[package]
+name = "facet-web-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "On-demand Linux bridge that turns any facet:// link into an isolated Xvfb + facet-client + Selkies web session."
+
+[lib]
+name = "facet_web_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "facet-web-bridge"
+path = "src/main.rs"
+required-features = ["daemon"]
+
+[features]
+default = ["daemon"]
+daemon = ["dep:tiny_http"]
+
+[dependencies]
+facet-proto = { path = "../facet-proto" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = { version = "0.12", optional = true }

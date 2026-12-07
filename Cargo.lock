@@ -1163,6 +1163,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "facet-web-bridge"
+version = "2.1.5"
+dependencies = [
+ "facet-proto",
+ "libc",
+ "serde",
+ "serde_json",
+ "tiny_http",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
