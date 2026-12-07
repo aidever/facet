@@ -520,15 +520,29 @@ impl SessionManager {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--enable_resize",
+                "--enable-basic-auth=false",
+                "--enable-resize",
                 "false",
-                "--enable_clipboard",
+                "--enable-clipboard",
                 "true",
+                "--gamepad-enabled",
+                "false",
+                "--microphone-enabled",
+                "false",
+                "--webcam-enabled",
+                "false",
+                "--printing-enabled",
+                "false",
+                "--allowed-origins",
+                "*",
             ])
             .env("DISPLAY", format!(":{display}"))
             .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("SELKIES_ENABLE_BASIC_AUTH", "false")
             .env("SELKIES_ENABLE_RESIZE", "false")
             .env("SELKIES_ENABLE_CLIPBOARD", "true")
+            .env("SELKIES_ALLOWED_ORIGINS", "*")
+            .env("SELKIES_FRAME_ANCESTORS", "*")
             .env("SELKIES_IS_MANUAL_RESOLUTION_MODE", "true")
             .env("SELKIES_MANUAL_WIDTH", width.to_string())
             .env("SELKIES_MANUAL_HEIGHT", height.to_string())
