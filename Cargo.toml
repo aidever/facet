@@ -1,5 +1,5 @@
 [workspace]
-members = ["facet-proto", "facet-sdk", "facet-client", "facet-server", "facet-web-bridge"]
+members = ["facet-proto", "facet-sdk", "facet-client", "facet-server", "facet-relay", "facet-web-bridge"]
 exclude = ["facet-manager"]
 resolver = "2"
 

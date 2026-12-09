@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the server release tarball:
-#   facet-server-VERSION/{facet-server, facet-fingerprint, install.sh, browser/, camoufox-python/, README.md, LICENSE}
+#   facet-server-VERSION/{facet-server, facet-relay, facet-fingerprint, install.sh, browser/, camoufox-python/, README.md, LICENSE}
 #
 #   scripts/package-server.sh <browser package .zip or dir> <camoufox repo>/python [out-dir]
 #
@@ -15,8 +15,8 @@ name=facet-server-$version
 stage=$out/$name
 rm -rf "$stage" && mkdir -p "$stage"
 
-cargo build --release -p facet-server
-install -m 755 target/release/facet-server "$stage/"
+cargo build --release -p facet-server -p facet-relay
+install -m 755 target/release/facet-server target/release/facet-relay "$stage/"
 install -m 755 server/install.sh server/facet-fingerprint "$stage/"
 cp README.md LICENSE "$stage/"
 

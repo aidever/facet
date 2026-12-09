@@ -1,0 +1,9 @@
+[package]
+name = "facet-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Forwards Facet connections (TCP and UDP) from a server near the user to facet-server."
+
+[dependencies]
+libc = "0.2"

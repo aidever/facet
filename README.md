@@ -154,6 +154,19 @@ sudo ./install.sh --uninstall [--purge]   # 卸载（--purge 同时删除数据�
 打开管理器，点“添加”，粘贴服务器上 `facet-server link` 输出的链接，然后点“打开窗口”。
 
 <details>
+<summary>就近中继（跨境、线路差时）</summary>
+
+服务器离你远、或者直连线路差时，可以在离你近（或到服务器线路好）的机器上运行 `facet-relay`，转发 TCP 和 UDP。TLS 仍然是端到端的：链接固定了服务器证书，中继只能看到加密后的字节。
+
+```sh
+facet-relay --listen 0.0.0.0:7878 --to 服务器地址:7878
+```
+
+然后把链接中的 `@服务器地址:7878` 换成 `@中继地址:7878`。中继只在客户端接得住时才往前转发，不会替服务器囤积画面，所以服务器仍然能按客户端的实际速度只发最新画面。中继机器需要放行该端口的 TCP 和 UDP。
+
+</details>
+
+<details>
 <summary>只要一个窗口程序（不含管理功能）</summary>
 
 - **Windows**：`facet-client-windows-x86_64.zip`，解压后运行 `facet-client.exe`（单文件，无需安装）。
