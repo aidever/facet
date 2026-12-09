@@ -27,6 +27,29 @@
   defaultPref("signon.rememberSignons", true);
   defaultPref("signon.autofillForms", true);
   defaultPref("signon.formlessCapture.enabled", true);
+  // More of what Camoufox turns off for automation and people miss, back to
+  // Firefox's defaults. All of it is browser UI that pages cannot see, and
+  // none of it makes requests of its own.
+  // Address bar: suggest history, bookmarks and open tabs; complete URLs.
+  defaultPref("browser.urlbar.suggest.history", true);
+  defaultPref("browser.urlbar.suggest.bookmark", true);
+  defaultPref("browser.urlbar.suggest.openpage", true);
+  defaultPref("browser.urlbar.autoFill", true);
+  // Reopen closed tabs and windows (Ctrl+Shift+T, History > Recently closed).
+  defaultPref("browser.sessionstore.max_tabs_undo", 25);
+  defaultPref("browser.sessionstore.max_windows_undo", 3);
+  // Text fields remember what was typed in them.
+  defaultPref("browser.formfill.enable", true);
+  // Bookmarks are backed up (bookmarkbackups/ in the profile).
+  defaultPref("browser.bookmarks.max_backups", 15);
+  // Reader view, the screenshot tool and the JSON viewer.
+  defaultPref("reader.parse-on-load.enabled", true);
+  defaultPref("screenshots.browser.component.enabled", true);
+  defaultPref("devtools.jsonview.enabled", true);
+  // New tab page with the most visited sites; its sponsored, news and weather
+  // feeds stay off (Camoufox's settings).
+  defaultPref("browser.newtabpage.enabled", true);
+  defaultPref("browser.newtabpage.activity-stream.feeds.topsites", true);
   // Headless mode has no desktop theme, and the stand-ins for system colors
   // that nsXPLookAndFeel has no entry for are white: the toolbars
   // (-moz-headerbar*: menu bar, inactive tab titles, toolbar buttons), the
