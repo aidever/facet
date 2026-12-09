@@ -21,6 +21,8 @@ path = "src/bin/facet-replay.rs"
 webrender = { path = "../wr/webrender", features = ["capture", "replay", "sw_compositor"] }
 swgl = { path = "../wr/swgl" }
 gleam = { workspace = true }
+glutin = { version = "0.32", default-features = false, features = ["egl", "wgl", "x11", "wayland"] }
+raw-window-handle = "0.6"
 bincode = "1.0"
 png = "0.17"
 serde_json = "1"

@@ -39,11 +39,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use diag::log;
 use net::Outbox;
 use facet::webrender::api::DocumentId;
+use facet::gpu::{Gpu, GpuTarget};
 use facet::{EngineMsg, Frame, Session};
 use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_RECORD, KIND_VIDEO};
 use serde_json::json;
@@ -163,16 +165,60 @@ enum End {
     Fatal(String),
 }
 
+/// The `gpu` setting: `auto` (the GPU unless its driver renders in
+/// software), `on`, `off` (SWGL).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum GpuMode {
+    Auto,
+    On,
+    Off,
+}
+
+/// The GPU context for the renderers, made on this (the engine) thread;
+/// None: SWGL.
+fn start_gpu(mode: GpuMode, target: Option<GpuTarget>) -> Option<Rc<Gpu>> {
+    if mode == GpuMode::Off {
+        log("rendering: SWGL (gpu = off)");
+        return None;
+    }
+    let Some(target) = target else {
+        log("rendering: SWGL (no window handles for a GPU context)");
+        return None;
+    };
+    match Gpu::new(target) {
+        Ok(g) if mode == GpuMode::Auto && g.is_software() => {
+            log(&format!("rendering: SWGL (the GPU driver renders in software: {}; gpu = on uses it anyway)", g.renderer));
+            None
+        }
+        Ok(g) => {
+            log(&format!("rendering: GPU, {} ({})", g.renderer, g.version));
+            Some(Rc::new(g))
+        }
+        Err(e) => {
+            log(&format!("rendering: SWGL (no GPU context: {e})"));
+            None
+        }
+    }
+}
+
 /// Keeps the client connected: connects, streams until the connection
 /// ends, and reconnects with back-off. Runs the WebRender engine, so it
 /// needs a large stack.
-fn connection(link: Link, outbox: Arc<Outbox>, proxy: EventLoopProxy<UserEvent>, latest: Arc<Mutex<Option<Frame>>>, audio: Option<audio::Audio>) {
+fn connection(
+    link: Link,
+    outbox: Arc<Outbox>,
+    proxy: EventLoopProxy<UserEvent>,
+    latest: Arc<Mutex<Option<Frame>>>,
+    audio: Option<audio::Audio>,
+    gpu: (GpuMode, Option<GpuTarget>),
+) {
     let audio = audio.map(Arc::new);
+    let gpu = start_gpu(gpu.0, gpu.1);
     let mut delay = Duration::from_secs(1);
     let mut rejected = 0;
     loop {
         let started = Instant::now();
-        let end = session(&link, &outbox, &proxy, &latest, audio.clone());
+        let end = session(&link, &outbox, &proxy, &latest, audio.clone(), gpu.clone());
         outbox.set(None);
         let why = match end {
             End::Fatal(msg) => {
@@ -261,6 +307,7 @@ fn session(
     proxy: &EventLoopProxy<UserEvent>,
     latest: &Arc<Mutex<Option<Frame>>>,
     audio: Option<Arc<audio::Audio>>,
+    gpu: Option<Rc<Gpu>>,
 ) -> End {
     let classify = |e: std::io::Error| {
         let s = e.to_string();
@@ -483,7 +530,7 @@ fn session(
             })
             .unwrap_or_else(|e| fail(format!("network thread: {e}")));
     }
-    let why = engine(tx, rx, proxy, latest, &backlog, outbox);
+    let why = engine(tx, rx, proxy, latest, &backlog, outbox, gpu);
     alive.store(false, Ordering::Relaxed);
     let _ = view_sock.shutdown(std::net::Shutdown::Both);
     if let Some(msg) = fatal.lock().unwrap().take() {
@@ -501,6 +548,7 @@ fn engine(
     latest: &Arc<Mutex<Option<Frame>>>,
     backlog: &Backlog,
     outbox: &Outbox,
+    gpu: Option<Rc<Gpu>>,
 ) -> String {
     // Live records drawn (a running total), reported to the server, which
     // keeps only a round trip's worth of pictures on the way.
@@ -518,7 +566,7 @@ fn engine(
     let mut building: HashMap<DocumentId, (VecDeque<(u64, u64)>, Instant)> = HashMap::new();
     let mut released = 0usize;
     let mut first_frame = true;
-    let mut session = Session::new(tx);
+    let mut session = Session::with_gpu(tx, gpu);
     let mut last_view = None;
     let mut dirty = Vec::new();
     // Open popups as reported by the browser: (x, y, w, h) in window pixels.
@@ -1119,6 +1167,10 @@ struct App {
     sized: bool,
     hidpi: bool,
     audio: bool,
+    gpu: GpuMode,
+    /// Windows: the hidden window the GPU context is made with (WGL needs
+    /// one; the visible window keeps its own presentation).
+    gl_window: Option<Arc<Window>>,
     /// Window size not yet sent to the browser, and when it was last changed.
     pending_resize: Option<(PhysicalSize<u32>, Instant)>,
     /// Size (CSS pixels) and scale (percent) last sent to the browser.
@@ -1323,17 +1375,18 @@ impl ApplicationHandler<UserEvent> for App {
         let ctx = softbuffer::Context::new(window.clone()).unwrap_or_else(|e| fail(format!("softbuffer: {e}")));
         self.surface = Some(softbuffer::Surface::new(&ctx, window.clone()).unwrap_or_else(|e| fail(format!("surface: {e}"))));
         self.window_resized(window.inner_size());
-        self.window = Some(window);
+        self.window = Some(window.clone());
         self.status = Some("connecting…".into());
         self.update_title();
         let link = self.link.take().unwrap();
         let (outbox, proxy, latest) = (self.input.outbox.clone(), self.proxy.clone(), self.latest.clone());
         let audio = self.audio.then(audio::Audio::start);
+        let gpu = (self.gpu, self.gpu_target(el, &window.clone()));
         // WebRender/SWGL use deep stacks; Windows threads default to 1-2 MB.
         thread::Builder::new()
             .name("engine".into())
             .stack_size(64 << 20)
-            .spawn(move || connection(link, outbox, proxy, latest, audio))
+            .spawn(move || connection(link, outbox, proxy, latest, audio, gpu))
             .unwrap_or_else(|e| fail(format!("engine thread: {e}")));
     }
 
@@ -1745,6 +1798,28 @@ fn spans(src: usize, dst: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
 }
 
 impl App {
+    /// What the engine thread makes its GPU context with.
+    fn gpu_target(&mut self, el: &ActiveEventLoop, window: &Window) -> Option<GpuTarget> {
+        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+        if self.gpu == GpuMode::Off {
+            return None;
+        }
+        let display = window.display_handle().ok()?.as_raw();
+        let mut gl_window = None;
+        if cfg!(windows) {
+            let attrs = Window::default_attributes().with_visible(false).with_inner_size(PhysicalSize::new(1, 1));
+            match el.create_window(attrs) {
+                Ok(w) => {
+                    let w = Arc::new(w);
+                    gl_window = Some(w.window_handle().ok()?.as_raw());
+                    self.gl_window = Some(w);
+                }
+                Err(e) => log(&format!("GPU helper window: {e}")),
+            }
+        }
+        Some(GpuTarget { display, window: gl_window })
+    }
+
     fn present(&mut self) {
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return };
         let size = window.inner_size();
@@ -1881,9 +1956,14 @@ fn main() {
     let hidpi = cfg.flag("hidpi", true);
     let audio = cfg.flag("audio", true);
     let show_latency = cfg.flag("latency", true);
+    let gpu = match cfg.get("gpu").as_deref() {
+        Some("on" | "yes" | "true" | "1") => GpuMode::On,
+        Some("off" | "no" | "false" | "0") => GpuMode::Off,
+        _ => GpuMode::Auto,
+    };
     facet::set_subpixel_text(cleartype);
     log(&format!(
-        "settings: fullscreen {start_fullscreen}, cleartype {cleartype}, clipboard {share_clipboard}, hidpi {hidpi}, audio {audio}, latency {show_latency}"
+        "settings: fullscreen {start_fullscreen}, cleartype {cleartype}, clipboard {share_clipboard}, hidpi {hidpi}, audio {audio}, latency {show_latency}, gpu {gpu:?}"
     ));
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap_or_else(|e| fail(format!("event loop: {e}")));
@@ -1916,6 +1996,8 @@ fn main() {
         sized,
         hidpi,
         audio,
+        gpu,
+        gl_window: None,
         pending_resize: None,
         sent_size: None,
         keep_maximized: None,

@@ -22,6 +22,7 @@ use webrender::api::*;
 pub use webrender::nvr::{FrameOp, Record, SceneOp, MAGIC};
 use webrender::render_api::*;
 
+pub mod gpu;
 pub mod scroll;
 
 /// Latest measured round trip to the server (ms), for the scroll predictor.
@@ -634,9 +635,28 @@ impl ExternalImageHandler for VideoTextures {
     fn unlock(&mut self, _key: ExternalImageId, _channel: u8) {}
 }
 
-/// One browser document mirrored by a WebRender instance on SWGL.
+/// Where a document's WebRender instance draws.
+enum Backend {
+    /// SWGL: into `DocRenderer::fb` directly.
+    Swgl(swgl::Context),
+    /// The GPU context (current on this thread): into a framebuffer object
+    /// with color and depth renderbuffers (0 until sized), read back into
+    /// `DocRenderer::fb` where it changed.
+    Gl { _gpu: Rc<gpu::Gpu>, fbo: u32, color: u32, depth: u32 },
+}
+
+impl Backend {
+    fn make_current(&self) {
+        if let Backend::Swgl(ctx) = self {
+            ctx.make_current();
+        }
+    }
+}
+
+/// One browser document mirrored by a WebRender instance, on the GPU or
+/// SWGL.
 struct DocRenderer {
-    ctx: swgl::Context,
+    backend: Backend,
     gl: Rc<dyn gleam::gl::Gl>,
     renderer: Option<webrender::Renderer>,
     api: RenderApi,
@@ -651,10 +671,18 @@ struct DocRenderer {
 }
 
 impl DocRenderer {
-    fn new(size: DeviceIntSize, notifier: Notifier, tiles: BlobTiles) -> Self {
-        let ctx = swgl::Context::create();
-        ctx.make_current();
-        let gl: Rc<dyn gleam::gl::Gl> = Rc::new(ctx);
+    fn new(size: DeviceIntSize, notifier: Notifier, tiles: BlobTiles, gpu: Option<Rc<gpu::Gpu>>) -> Self {
+        let (backend, gl): (Backend, Rc<dyn gleam::gl::Gl>) = match gpu {
+            Some(g) => {
+                let gl = g.gl.clone();
+                (Backend::Gl { _gpu: g, fbo: 0, color: 0, depth: 0 }, gl)
+            }
+            None => {
+                let ctx = swgl::Context::create();
+                ctx.make_current();
+                (Backend::Swgl(ctx), Rc::new(ctx))
+            }
+        };
         let video = VideoTextures::default();
         let published = notifier.published.clone();
         let opts = webrender::WebRenderOptions {
@@ -686,7 +714,7 @@ impl DocRenderer {
         let mut renderer = renderer;
         renderer.set_external_image_handler(Box::new(video.clone()));
         DocRenderer {
-            ctx,
+            backend,
             gl,
             renderer: Some(renderer),
             api,
@@ -709,7 +737,7 @@ impl DocRenderer {
             ImageFormat::RG16 => (gl::RG16, gl::RG, gl::UNSIGNED_SHORT),
             _ => return false,
         };
-        self.ctx.make_current();
+        self.backend.make_current();
         let mut map = self.video.0.lock().unwrap();
         let id = match map.get(&key) {
             Some(t) if t.size == size && t.format == format => t.id,
@@ -746,18 +774,18 @@ impl DocRenderer {
             .collect();
         drop(map);
         if !ids.is_empty() {
-            self.ctx.make_current();
+            self.backend.make_current();
             self.gl.delete_textures(&ids);
         }
     }
 
     fn update(&mut self) {
-        self.ctx.make_current();
+        self.backend.make_current();
         self.renderer.as_mut().unwrap().update();
     }
 
     fn render(&mut self, size: DeviceIntSize) -> Frame {
-        self.ctx.make_current();
+        self.backend.make_current();
         // Partial present only redraws what changed between the last two
         // frames. A frame replaced before it was rendered (frames came faster
         // than we draw, or the document was not shown) takes its changes
@@ -770,7 +798,34 @@ impl DocRenderer {
             full = true;
             self.fb = vec![0u32; size.area() as usize];
             self.fb_size = size;
-            self.ctx.init_default_framebuffer(0, 0, size.width, size.height, size.width * 4, self.fb.as_mut_ptr() as *mut _);
+            match &mut self.backend {
+                Backend::Swgl(ctx) => {
+                    ctx.init_default_framebuffer(0, 0, size.width, size.height, size.width * 4, self.fb.as_mut_ptr() as *mut _)
+                }
+                Backend::Gl { fbo, color, depth, .. } => {
+                    use gleam::gl;
+                    let g = &self.gl;
+                    if *fbo != 0 {
+                        g.delete_framebuffers(&[*fbo]);
+                        g.delete_renderbuffers(&[*color, *depth]);
+                    }
+                    let rb = g.gen_renderbuffers(2);
+                    (*color, *depth) = (rb[0], rb[1]);
+                    g.bind_renderbuffer(gl::RENDERBUFFER, *color);
+                    g.renderbuffer_storage(gl::RENDERBUFFER, gl::RGBA8, size.width, size.height);
+                    g.bind_renderbuffer(gl::RENDERBUFFER, *depth);
+                    g.renderbuffer_storage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT24, size.width, size.height);
+                    g.bind_renderbuffer(gl::RENDERBUFFER, 0);
+                    *fbo = g.gen_framebuffers(1)[0];
+                    g.bind_framebuffer(gl::FRAMEBUFFER, *fbo);
+                    g.framebuffer_renderbuffer(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::RENDERBUFFER, *color);
+                    g.framebuffer_renderbuffer(gl::FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::RENDERBUFFER, *depth);
+                }
+            }
+        }
+        // WebRender draws into the framebuffer bound when a frame starts.
+        if let Backend::Gl { fbo, .. } = &self.backend {
+            self.gl.bind_framebuffer(gleam::gl::FRAMEBUFFER, *fbo);
         }
         let t0 = std::time::Instant::now();
         let renderer = self.renderer.as_mut().unwrap();
@@ -783,7 +838,29 @@ impl DocRenderer {
         if let Err(e) = &results {
             eprintln!("render error: {e:?}");
         }
-        self.gl.finish();
+        match &self.backend {
+            Backend::Swgl(_) => self.gl.finish(),
+            Backend::Gl { fbo, .. } => {
+                // Rows come top-down (surface_origin_is_top_left).
+                let rects: Vec<DeviceIntRect> = match &results {
+                    Ok(r) if !full => r.dirty_rects.clone(),
+                    _ => vec![DeviceIntRect::from_size(size)],
+                };
+                self.gl.bind_framebuffer(gleam::gl::READ_FRAMEBUFFER, *fbo);
+                for r in rects {
+                    let Some(r) = r.intersection(&DeviceIntRect::from_size(size)) else { continue };
+                    let px = self.gl.read_pixels(r.min.x, r.min.y, r.width(), r.height(), gleam::gl::BGRA, gleam::gl::UNSIGNED_BYTE);
+                    let w = r.width() as usize;
+                    for (row, y) in (r.min.y..r.max.y).enumerate() {
+                        let src = &px[row * w * 4..(row + 1) * w * 4];
+                        let at = y as usize * size.width as usize + r.min.x as usize;
+                        for (d, s) in self.fb[at..at + w].iter_mut().zip(src.chunks_exact(4)) {
+                            *d = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                        }
+                    }
+                }
+            }
+        }
         self.free_unused_video();
         if std::env::var_os("FACET_PROFILE").is_some() {
             if let Ok(r) = &results {
@@ -806,7 +883,7 @@ impl DocRenderer {
                 US.store(0, Relaxed);
             }
         }
-        // SWGL writes BGRA8, i.e. 0xAARRGGBB little-endian words.
+        // BGRA8, i.e. 0xAARRGGBB little-endian words.
         Frame {
             width: size.width as u32,
             height: size.height as u32,
@@ -821,11 +898,19 @@ impl Drop for DocRenderer {
         // a backend still holding this window would send results to the
         // dropped renderer and panic.
         self.api.shut_down(true);
-        self.ctx.make_current();
+        self.backend.make_current();
         if let Some(r) = self.renderer.take() {
             r.deinit();
         }
-        self.ctx.destroy();
+        match &self.backend {
+            Backend::Swgl(ctx) => ctx.destroy(),
+            Backend::Gl { fbo, color, depth, .. } => {
+                if *fbo != 0 {
+                    self.gl.delete_framebuffers(&[*fbo]);
+                    self.gl.delete_renderbuffers(&[*color, *depth]);
+                }
+            }
+        }
     }
 }
 
@@ -842,12 +927,20 @@ pub struct Session {
     images: HashMap<u64, (DocumentId, ImageDescriptor)>,
     /// Latest record sequence number per document.
     seqs: HashMap<DocumentId, u64>,
+    /// Render on the GPU (else SWGL).
+    gpu: Option<Rc<gpu::Gpu>>,
 }
 
 impl Session {
     /// `tx` receives `EngineMsg::FrameReady` when a document can be rendered.
     pub fn new(tx: Sender<EngineMsg>) -> Self {
+        Self::with_gpu(tx, None)
+    }
+
+    /// Renders on `gpu` (its context current on this thread), or SWGL.
+    pub fn with_gpu(tx: Sender<EngineMsg>, gpu: Option<Rc<gpu::Gpu>>) -> Self {
         Session {
+            gpu,
             decoder: Decoder::default(),
             docs: HashMap::new(),
             views: HashMap::new(),
@@ -891,7 +984,7 @@ impl Session {
             let size = self.views.get(&server_doc).map_or(DeviceIntSize::new(1920, 1080), |r| r.size());
             if std::env::var_os("FACET_DEBUG").is_some() { eprintln!("facet: new document {}:{} {}x{}", server_doc.namespace_id.0, server_doc.id, size.width, size.height); }
             let notifier = Notifier { tx: self.tx.clone(), doc: server_doc, published: Default::default() };
-            self.docs.insert(server_doc, DocRenderer::new(size, notifier, self.decoder.tiles.clone()));
+            self.docs.insert(server_doc, DocRenderer::new(size, notifier, self.decoder.tiles.clone(), self.gpu.clone()));
         }
         let txn = self.decoder.transaction(rec);
         let d = self.docs.get_mut(&server_doc).unwrap();

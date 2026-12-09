@@ -75,6 +75,11 @@ impl Config {
         Config { values: HashMap::new(), path: user }
     }
 
+    /// The value as written, lower case.
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.values.get(key).map(|v| v.trim().to_ascii_lowercase())
+    }
+
     /// `no`/`off`/`false`/`0` -> false, anything else -> true.
     pub fn flag(&self, key: &str, default: bool) -> bool {
         self.values
