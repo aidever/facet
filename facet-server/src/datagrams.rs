@@ -101,6 +101,36 @@ impl InputPath {
     }
 }
 
+/// A client's QUIC connection, for copies of its view stream (see
+/// `facet_proto::dup`).
+#[derive(Default)]
+pub struct Downlink {
+    pub conn: Mutex<Option<quinn::Connection>>,
+    /// Segments copied, and their datagram bytes.
+    pub segments: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+impl Downlink {
+    /// Sends a compressed segment; false without a connection or room.
+    pub fn send(&self, epoch: u32, segment: u32, data: &[u8]) -> bool {
+        let Some(conn) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
+        let Some(max) = conn.max_datagram_size() else { return false };
+        let parts = facet_proto::dup::fragments(epoch, segment, data, max);
+        if parts.is_empty() {
+            return false;
+        }
+        for p in parts {
+            self.bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
+            if conn.send_datagram(p.into()).is_err() {
+                return false;
+            }
+        }
+        self.segments.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
 /// Input connections that take datagrams, by session id.
 pub type Paths = Mutex<HashMap<String, Arc<InputPath>>>;
 
@@ -111,6 +141,8 @@ pub trait Host: Send + Sync + 'static {
     fn paths(&self) -> &Paths;
     /// Applies a datagram's events of `session` (see `InputPath::from_datagram`).
     fn datagram(&self, session: &str, path: &InputPath, data: &[u8]) -> bool;
+    /// The session's view stream may send copies on `conn`.
+    fn attach(&self, session: &str, conn: &quinn::Connection);
 }
 
 /// Serves QUIC on `addr` (UDP) in the background.
@@ -177,6 +209,7 @@ async fn serve(incoming: quinn::Incoming, host: Arc<dyn Host>) -> Result<(), Str
     }
     let Some(path) = path.filter(|p| p.grant == grant) else { return refuse("no such input connection") };
     eprintln!("facet-server: {peer}: input datagrams on");
+    host.attach(&session, &conn);
     loop {
         match conn.read_datagram().await {
             Ok(d) => {

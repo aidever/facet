@@ -23,6 +23,7 @@
 
 mod audio;
 mod clip;
+mod merge;
 mod config;
 mod diag;
 mod files;
@@ -286,6 +287,16 @@ fn connection(
     }
 }
 
+/// What the network thread merges (see `merge`).
+enum Incoming {
+    /// A frame from the view connection.
+    Frame(u8, Vec<u8>),
+    /// A copied segment: epoch, number, compressed bytes.
+    Copy(u32, u32, Vec<u8>),
+    /// The view connection ended.
+    End(std::io::Result<()>),
+}
+
 /// Latency probes in flight: ids unique to this process (pongs go to every
 /// viewer of the server), sent times.
 struct Pings {
@@ -384,13 +395,24 @@ fn session(
     // Nothing is held down yet, whatever an earlier connection left.
     outbox.send(&json!({"t": "reset"}));
     log("connected");
+    // The view stream's frames from TCP and, on the QUIC connection, copies
+    // of its small pieces (see `merge`). Bounded: a busy client stops
+    // reading, which slows the server down.
+    let (ftx, frx) = mpsc::sync_channel::<Incoming>(256);
     // Pointer and key events also as QUIC datagrams, where UDP gets through.
     if std::env::var_os("FACET_NO_QUIC").is_none() {
         let (link, outbox, session_id, generation) = (link.clone(), outbox.clone(), session_id.clone(), outbox.generation());
+        let ftx = ftx.clone();
         thread::spawn(move || match net::datagrams(&link, &session_id) {
             Ok(c) => {
-                if outbox.set_datagrams(generation, c) {
+                if outbox.set_datagrams(generation, c.clone()) {
                     log("input datagrams: on (QUIC)");
+                    let mut parts = facet_proto::dup::Reassembly::default();
+                    net::receive(c, move |d| {
+                        if let Some((e, n, data)) = parts.add(d) {
+                            let _ = ftx.try_send(Incoming::Copy(e, n, data));
+                        }
+                    });
                 }
             }
             Err(e) => log(&format!("input datagrams: off ({e}); input goes over TCP only")),
@@ -436,6 +458,28 @@ fn session(
         });
     }
 
+    // TCP frames into the merge.
+    thread::Builder::new()
+        .name("view".into())
+        .spawn(move || {
+            let r = (|| -> std::io::Result<()> {
+                loop {
+                    let mut kind = [0u8; 1];
+                    if let Err(e) = z.read_exact(&mut kind) {
+                        return match e.kind() {
+                            std::io::ErrorKind::UnexpectedEof => Ok(()),
+                            _ => Err(e),
+                        };
+                    }
+                    let Some(payload) = facet::read_chunk(&mut z)? else { return Ok(()) };
+                    if ftx.send(Incoming::Frame(kind[0], payload)).is_err() {
+                        return Ok(());
+                    }
+                }
+            })();
+            let _ = ftx.send(Incoming::End(r));
+        })
+        .unwrap_or_else(|e| fail(format!("view thread: {e}")));
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     let backlog = Arc::new(Backlog::default());
     *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
@@ -451,16 +495,21 @@ fn session(
                 let result = (|| -> std::io::Result<()> {
                     // The records received lately (see KIND_RECORD_XOR).
                     let mut records = facet_proto::xor::History::default();
+                    let mut merge = merge::Merge::default();
+                    let mut copies_noted = 0;
                     loop {
-                        let mut kind = [0u8; 1];
-                        if let Err(e) = z.read_exact(&mut kind) {
-                            return match e.kind() {
-                                std::io::ErrorKind::UnexpectedEof => Ok(()),
-                                _ => Err(e),
-                            };
-                        }
-                        let Some(payload) = facet::read_chunk(&mut z)? else { return Ok(()) };
-                        let msg = match kind[0] {
+                    let frames = match frx.recv() {
+                        Ok(Incoming::Frame(k, p)) => merge.tcp(k, p),
+                        Ok(Incoming::Copy(e, n, d)) => merge.copy(e, n, d),
+                        Ok(Incoming::End(r)) => return r,
+                        Err(_) => return Ok(()),
+                    };
+                    if merge.from_copies > copies_noted && copies_noted == 0 {
+                        log("view: a datagram copy arrived before TCP (lost or late packets)");
+                    }
+                    copies_noted = merge.from_copies;
+                    for (kind, payload) in frames {
+                        let msg = match kind {
                             KIND_RECORD => {
                                 let rec = facet::decode_record(&payload)?;
                                 records.push(payload);
@@ -582,6 +631,7 @@ fn session(
                         if tx.send(msg).is_err() {
                             return Ok(());
                         }
+                    }
                     }
                 })();
                 let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));

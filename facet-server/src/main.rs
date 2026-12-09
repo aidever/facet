@@ -308,6 +308,12 @@ impl datagrams::Host for Server {
         &self.fast
     }
 
+    fn attach(&self, session: &str, conn: &quinn::Connection) {
+        if let Some(s) = self.sessions.lock().unwrap().get(session) {
+            *s.down.conn.lock().unwrap() = Some(conn.clone());
+        }
+    }
+
     fn datagram(&self, session: &str, path: &datagrams::InputPath, data: &[u8]) -> bool {
         let Some(browser) = &path.browser else { return false };
         // Drawn reports (running totals) count whenever they come.
@@ -338,6 +344,8 @@ struct Session {
     drawn: Option<Arc<Drawn>>,
     /// Its input events the pictures reflect, if it numbers them.
     echo: Option<Arc<browser::Echo>>,
+    /// Its QUIC connection, for copies of the view stream.
+    down: Arc<datagrams::Downlink>,
 }
 
 /// A client session id from a hello (random, chosen by the client).
@@ -466,13 +474,21 @@ impl Server {
                 let session = session_id(&hello).filter(|_| cap("drawn") || cap("echo"));
                 let mut drawn = None;
                 let mut echo = None;
+                let mut down: Option<Arc<datagrams::Downlink>> = None;
                 if let Some(s) = &session {
                     drawn = cap("drawn").then(|| Arc::new(Drawn::default()));
                     echo = cap("echo").then(|| browser.watch_echo());
-                    let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone() });
+                    down = cap("dup").then(Default::default);
+                    let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone(), down: down.clone().unwrap_or_default() });
                     self.sessions.lock().unwrap().insert(s.clone(), entry);
                 }
-                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo, cap("xor"));
+                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo, cap("xor"), down.clone());
+                if let Some(d) = &down {
+                    let n = d.segments.load(Ordering::Relaxed);
+                    if n > 0 {
+                        eprintln!("facet-server: {peer}: {n} small pieces also sent as datagrams ({} KiB)", d.bytes.load(Ordering::Relaxed) >> 10);
+                    }
+                }
                 if let Some(s) = &session {
                     self.sessions.lock().unwrap().remove(s);
                 }
@@ -521,6 +537,7 @@ impl Server {
         mut credit: Option<Credit>,
         echo: Option<Arc<browser::Echo>>,
         xor: bool,
+        down: Option<Arc<datagrams::Downlink>>,
     ) -> std::io::Result<()> {
         let shared = &browser.shared;
         let mut hub = shared.lock();
@@ -562,6 +579,9 @@ impl Server {
         let result = (|| -> std::io::Result<()> {
             let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?.with_xor(xor);
             w.raw(MAGIC)?;
+            if let Some(d) = down {
+                w.segments(d);
+            }
             let access = serde_json::json!({"t": "access", "access": grant.level.name(), "profile": browser.config().profile_id});
             w.raw(&frame(KIND_EVENT, access.to_string().as_bytes()))?;
             // The client renders nothing between "replay" and "live": the
@@ -761,6 +781,8 @@ impl Server {
                 if !live_sent {
                     live_sent = true;
                     w.raw(&frame(KIND_EVENT, br#"{"t":"live"}"#))?;
+                    // The past is not worth copying; the present is.
+                    w.copy_segments(true);
                 }
                 w.flush()?;
                 stats.maybe_log();
@@ -1059,11 +1081,78 @@ struct ViewWriter<W: Write> {
     out: Option<W>,
     /// The viewer takes `KIND_RECORD_XOR`: the records it has.
     xor: Option<facet_proto::xor::History>,
+    /// Copies of small segments as datagrams (see `facet_proto::dup`).
+    seg: Option<Segmenter>,
+}
+
+/// Cuts the view stream into segments and copies the small ones (and those
+/// answering input) to the client's QUIC connection.
+struct Segmenter {
+    down: Arc<datagrams::Downlink>,
+    copy: bool,
+    epoch: u32,
+    n: u32,
+    cur: facet_proto::dup::SegmentBytes,
+    prev: facet_proto::dup::SegmentBytes,
+    /// The segment carries an input echo: the page's answer to input.
+    echo: bool,
+}
+
+/// Copied segments: at most this big compressed, or this when they answer input.
+const COPY_MAX: usize = 3 << 10;
+const COPY_ECHO_MAX: usize = 16 << 10;
+
+impl Segmenter {
+    fn note(&mut self, frame: &[u8]) {
+        let Some(&kind) = frame.first() else { return };
+        self.cur.push(frame);
+        if kind == KIND_EVENT && frame.windows(10).any(|w| w == br#""t":"echo""#) {
+            self.echo = true;
+        }
+        if !facet_proto::dup::ends_segment(kind) {
+            return;
+        }
+        if self.copy && self.cur.whole() {
+            let max = if self.echo { COPY_ECHO_MAX } else { COPY_MAX };
+            let dict = self.prev.dict();
+            let c = if dict.is_empty() {
+                zstd::bulk::compress(&self.cur.bytes, 3).ok()
+            } else {
+                zstd::bulk::Compressor::with_dictionary(3, dict).and_then(|mut c| c.compress(&self.cur.bytes)).ok()
+            };
+            if let Some(c) = c.filter(|c| c.len() <= max) {
+                self.down.send(self.epoch, self.n, &c);
+            }
+        }
+        self.prev = std::mem::take(&mut self.cur);
+        self.n = self.n.wrapping_add(1);
+        self.echo = false;
+    }
 }
 
 impl<W: Write> ViewWriter<W> {
     fn new(w: W) -> std::io::Result<Self> {
-        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None })
+        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None, seg: None })
+    }
+
+    /// Counts segments from here on (after `MAGIC`), copying them to `down`
+    /// once `copy_segments`.
+    fn segments(&mut self, down: Arc<datagrams::Downlink>) {
+        self.seg = Some(Segmenter {
+            down,
+            copy: false,
+            epoch: 0,
+            n: 0,
+            cur: Default::default(),
+            prev: Default::default(),
+            echo: false,
+        });
+    }
+
+    fn copy_segments(&mut self, on: bool) {
+        if let Some(s) = &mut self.seg {
+            s.copy = on;
+        }
     }
 
     /// Sends records as the XOR with a recent one where that pays.
@@ -1105,7 +1194,11 @@ impl<W: Write> ViewWriter<W> {
             let w = self.out.take().expect("writer");
             self.enc = Some(Self::encoder(w)?);
         }
-        self.enc.as_mut().unwrap().write_all(data)
+        self.enc.as_mut().unwrap().write_all(data)?;
+        if let Some(s) = &mut self.seg {
+            s.note(data);
+        }
+        Ok(())
     }
 
     fn sealed(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -1116,7 +1209,19 @@ impl<W: Write> ViewWriter<W> {
         if let Some(e) = self.enc.take() {
             self.out = Some(e.finish()?);
         }
-        self.out.as_mut().unwrap().write_all(data)
+        self.out.as_mut().unwrap().write_all(data)?;
+        // The client sees frames this writer does not: a new epoch.
+        if let Some(mut s) = self.seg.take() {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.n = 0;
+            s.cur.clear();
+            s.prev.clear();
+            s.echo = false;
+            let e = s.epoch;
+            self.raw(&frame(KIND_EVENT, format!(r#"{{"t":"epoch","e":{e}}}"#).as_bytes()))?;
+            self.seg = Some(s);
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
