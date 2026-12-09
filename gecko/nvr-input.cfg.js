@@ -94,13 +94,22 @@
   // the frame's chrome event handler and it sees the page through Xrays,
   // so pages cannot notice it.
   let caretFont = null;
+  // The next report follows the frame script's: its line goes with the
+  // caret position (other reports may be ahead of the text).
+  let caretLine = false;
   let fontSeen = false;
   const FONT_SCRIPT = `let last = "";
+let pending = false;
 function report(e) {
-  const el = e.target;
-  const doc = el && el.ownerDocument;
+  const t = e.target;
+  const doc = t && (t.ownerDocument || t);
   const w = doc && doc.defaultView;
-  if (!w) {
+  // The focused element (selectionchange comes from the document).
+  let el = doc && doc.activeElement;
+  while (el && el.openOrClosedShadowRoot && el.openOrClosedShadowRoot.activeElement) {
+    el = el.openOrClosedShadowRoot.activeElement;
+  }
+  if (!w || !el) {
     return;
   }
   const field = el.localName === "textarea" ||
@@ -131,16 +140,49 @@ function report(e) {
         italic: cs.fontStyle !== "normal", color: cs.color, background: cs.backgroundColor,
         dpr: w.devicePixelRatio,
       };
+      // The caret's line in plain text fields, for guessing edits (typing
+      // replaces a selection: nothing is guessed then).
+      try {
+        if (el.isContentEditable) {
+          if (!w.getSelection().isCollapsed) {
+            font = null;
+          }
+        } else {
+          const v = el.value, a = el.selectionStart;
+          if (a !== el.selectionEnd) {
+            font = null;
+          } else if (typeof a === "number" && el.scrollLeft === 0) {
+            const from = v.lastIndexOf("\\n", a - 1) + 1;
+            let to = v.indexOf("\\n", a);
+            if (to < 0) {
+              to = v.length;
+            }
+            if (to - from <= 400) {
+              const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+              font.line = { b: v.slice(from, a), a: v.slice(a, to), w: (el.clientWidth - pad) * w.devicePixelRatio };
+            }
+          }
+        }
+      } catch (x) {}
     }
   }
   const json = JSON.stringify(font);
   if (e.type === "focusin" || json !== last) {
     last = json;
-    sendAsyncMessage("FacetFont", font);
+    // After the browser's caret position caught up with this change (it
+    // comes to the parent ahead of this message).
+    if (!pending) {
+      pending = true;
+      Services.tm.dispatchToMainThread(() => {
+        pending = false;
+        sendAsyncMessage("FacetFont", JSON.parse(last));
+      });
+    }
   }
 }
-addEventListener("focusin", report, true);
-addEventListener("input", report, true);`;
+for (const type of ["focusin", "input", "selectionchange", "keyup", "mouseup"]) {
+  addEventListener(type, report, true);
+}`;
   let fontScript = false;
   function loadFontScript() {
     if (fontScript) {
@@ -154,6 +196,7 @@ addEventListener("input", report, true);`;
         send({ t: "log", s: "font script: text field font " + caretFont.family + " " + caretFont.size + "px" });
       }
       if (caretWin) {
+        caretLine = true;
         caretChanged(caretWin, caretFocus);
       }
     });
@@ -189,11 +232,19 @@ addEventListener("input", report, true);`;
         }
       }
     }
-    const font = rect && caretFont ? caretFont : undefined;
-    const json = JSON.stringify([rect, font]);
+    let font, line;
+    if (rect && caretFont) {
+      ({ line, ...font } = caretFont);
+    }
+    if (!caretLine) {
+      line = undefined;
+    }
+    caretLine = false;
+    const ev = rect ? { t: "caret", ...rect, font, line } : { t: "caret" };
+    const json = JSON.stringify(ev);
     if (json !== lastCaret) {
       lastCaret = json;
-      send(rect ? { t: "caret", ...rect, font } : { t: "caret" });
+      send(ev);
     }
   }
 

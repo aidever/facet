@@ -82,68 +82,6 @@ static SCREEN: Screen = Screen {
     overlay: Mutex::new(None),
 };
 
-/// Characters typed but not yet shown by the page (see `predict`).
-#[derive(Default)]
-struct Typing {
-    /// (input number, text), oldest first.
-    preds: Vec<(u64, String)>,
-    style: Option<predict::Style>,
-    overlay: Option<facet::Overlay>,
-    since: Option<Instant>,
-    /// Characters guessed, and how long the page took to show them (ms).
-    guessed: u32,
-    waits: Vec<u32>,
-    typed_at: VecDeque<(u64, Instant)>,
-}
-
-impl Typing {
-    fn typed(&mut self, q: u64, text: String) {
-        if self.style.is_none() {
-            return;
-        }
-        self.since.get_or_insert_with(Instant::now);
-        self.typed_at.push_back((q, Instant::now()));
-        self.preds.push((q, text));
-    }
-
-    fn clear(&mut self) {
-        self.preds.clear();
-        self.since = None;
-    }
-
-    /// The page shows input up to `shown`: true if guesses went away.
-    fn presented(&mut self, shown: u64) -> bool {
-        while let Some(&(q, at)) = self.typed_at.front() {
-            if q > shown {
-                break;
-            }
-            self.typed_at.pop_front();
-            self.guessed += 1;
-            self.waits.push(at.elapsed().as_millis() as u32);
-        }
-        if self.waits.len() >= 50 {
-            self.waits.sort_unstable();
-            log(&format!(
-                "typing: {} characters drawn at once; the page showed them {} ms later (median, p95 {} ms)",
-                self.guessed,
-                self.waits[self.waits.len() / 2],
-                self.waits[self.waits.len() * 95 / 100]
-            ));
-            self.waits.clear();
-        }
-        let before = self.preds.len();
-        self.preds.retain(|p| p.0 > shown);
-        // A guess the page never confirms (the field refused it) goes too.
-        if self.since.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) && !self.preds.is_empty() {
-            self.preds.clear();
-        }
-        if self.preds.is_empty() {
-            self.since = None;
-        }
-        self.preds.len() != before
-    }
-}
-
 impl Screen {
     fn set_size(&self, s: PhysicalSize<u32>) {
         self.size.store((s.width as u64) << 32 | s.height as u64, Ordering::SeqCst);
@@ -234,7 +172,7 @@ enum UserEvent {
     Cursor(u32),
     /// Where the focused editable's caret is in the browser window (device
     /// pixels: x, y, w, h), or None when nothing editable has focus.
-    Caret(Option<(f64, f64, f64, f64)>, Option<predict::Style>),
+    Caret(Option<(f64, f64, f64, f64)>, Option<predict::Style>, Option<predict::Line>),
     Pick(serde_json::Value),
     Fullscreen(bool),
     Downloaded(PathBuf),
@@ -636,7 +574,7 @@ fn session(
                                         "caret" => {
                                             let n = |k: &str| v[k].as_f64();
                                             let rect = n("x").zip(n("y")).zip(n("w").zip(n("h"))).map(|((x, y), (w, h))| (x, y, w, h));
-                                            let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v)));
+                                            let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::line(&v)));
                                             continue;
                                         }
                                         "pick" => {
@@ -1292,6 +1230,31 @@ fn dom_code(key: PhysicalKey) -> String {
     }
 }
 
+/// The text field edit a key press makes, if it is one `predict` draws:
+/// typing, and deleting or moving by a character without modifiers.
+fn edit_op(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<predict::Op> {
+    use predict::Op;
+    if m.control_key() || m.alt_key() || m.super_key() {
+        return None;
+    }
+    match &event.logical_key {
+        Key::Character(_) | Key::Named(NamedKey::Space) => {
+            let t = event.text.as_ref()?;
+            (!t.is_empty() && !t.chars().any(char::is_control)).then(|| Op::Insert(t.to_string()))
+        }
+        Key::Named(k) if !m.shift_key() => match k {
+            NamedKey::Backspace => Some(Op::Backspace),
+            NamedKey::Delete => Some(Op::Delete),
+            NamedKey::ArrowLeft => Some(Op::Left),
+            NamedKey::ArrowRight => Some(Op::Right),
+            NamedKey::Home => Some(Op::Home),
+            NamedKey::End => Some(Op::End),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Text typed by a key event whose key does not produce that text: on
 /// Windows, characters injected as Unicode (VK_PACKET: phone remote-desktop
 /// apps, on-screen keyboards, some IMEs and automation tools) come with a
@@ -1401,7 +1364,9 @@ struct App {
     caret: Option<(f64, f64, f64, f64)>,
     caret_notes: u32,
     /// Typing drawn before the page shows it.
-    typing: Typing,
+    typing: predict::Typing,
+    /// The last typing overlay handed to the screen.
+    typing_overlay: Option<facet::Overlay>,
     ime_area: Option<(i32, i32, u32, u32)>,
     /// Input to photon (see `InputTimes`), and the samples' scratch space.
     input_latency: InputLatency,
@@ -1686,16 +1651,13 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::Caret(rect, style) => {
+            UserEvent::Caret(rect, style, line) => {
                 if rect.is_some() && self.caret.is_none() && self.caret_notes < 3 {
                     self.caret_notes += 1;
                     log(&format!("caret in a text field at {rect:?}: input method window follows it"));
                 }
                 self.caret = rect;
-                if rect.is_none() || style.is_none() {
-                    self.typing.clear();
-                }
-                self.typing.style = style;
+                self.typing.caret(rect, style, line);
                 self.place_ime();
                 self.show_typing();
             }
@@ -1781,7 +1743,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.input.mouse("mm", 0, 0);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Pressed && !self.typing.preds.is_empty() {
+                if state == ElementState::Pressed && self.typing.active() {
                     self.typing.clear();
                     self.show_typing();
                 }
@@ -1879,7 +1841,10 @@ impl ApplicationHandler<UserEvent> for App {
                         if down {
                             self.input.key_note(|| format!("injected character typed as text (key was {key}, {code})"));
                             self.input.last_key_text = Some((Instant::now(), text.clone()));
-                            self.input.send(json!({"t": "text", "s": text}));
+                            if let Some(q) = self.input.send(json!({"t": "text", "s": text})) {
+                                self.typing.op(q, predict::Op::Insert(text));
+                                self.show_typing();
+                            }
                         }
                         return;
                     }
@@ -1914,14 +1879,10 @@ impl ApplicationHandler<UserEvent> for App {
                     "rep": event.repeat,
                 }));
                 if down {
-                    // A character typed into a text field is drawn right
-                    // away (see `predict`); any other key ends the guesses.
-                    let m = self.input.modifiers;
-                    let plain = !(m.control_key() || m.alt_key() || m.super_key());
-                    match (&event.text, q) {
-                        (Some(t), Some(q)) if plain && !t.chars().any(char::is_control) && !matches!(event.logical_key, Key::Named(_)) => {
-                            self.typing.typed(q, t.to_string());
-                        }
+                    // Typing and editing keys in a text field are drawn
+                    // right away (see `predict`); other keys end the guesses.
+                    match (edit_op(&event, self.input.modifiers), q) {
+                        (Some(op), Some(q)) => self.typing.op(q, op),
                         _ => self.typing.clear(),
                     }
                     self.show_typing();
@@ -1934,8 +1895,17 @@ impl ApplicationHandler<UserEvent> for App {
                     Some((t, s)) if *s == text && t.elapsed() < Duration::from_millis(100));
                 self.input.key_note(|| format!("ime commit of {} chars{}", text.chars().count(), if dup { " (duplicate of a key, skipped)" } else { "" }));
                 if !dup && !text.is_empty() {
-                    self.input.send(json!({"t": "text", "s": text}));
+                    if let Some(q) = self.input.send(json!({"t": "text", "s": text})) {
+                        self.typing.op(q, predict::Op::Insert(text));
+                    }
                 }
+                self.typing.preedit(String::new());
+                self.show_typing();
+            }
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                // Not sent to the page until committed: shown here only.
+                self.typing.preedit(text);
+                self.show_typing();
             }
             WindowEvent::Ime(Ime::Enabled) => self.input.key_note(|| "ime enabled".into()),
             WindowEvent::Ime(Ime::Disabled) => self.input.key_note(|| "ime disabled".into()),
@@ -2065,7 +2035,7 @@ impl App {
                 let p = Placement::fit((w, h), (f.width as usize, f.height as usize));
                 self.input.placement = p;
                 blit(&mut buf, w, h, f, p);
-                if let Some(o) = self.typing.overlay.as_ref().filter(|_| p.scale == 1.0) {
+                if let Some(o) = self.typing_overlay.as_ref().filter(|_| p.scale == 1.0) {
                     predict::blend(&mut buf, w, h, o, p.ox as i32 + o.x, p.oy as i32 + o.y);
                 }
             }
@@ -2092,23 +2062,13 @@ impl App {
         self.refresh_input_latency(false);
     }
 
-    /// Redraws the typing guesses (see `predict`) at the caret.
+    /// Redraws the typing guesses (see `predict`).
     fn show_typing(&mut self) {
-        let overlay = match (&self.typing.style, self.caret) {
-            (Some(st), Some((x, y, _, h))) if !self.typing.preds.is_empty() => {
-                let text: String = self.typing.preds.iter().map(|p| p.1.as_str()).collect();
-                predict::render(st, &text, x, y, h)
-            }
-            _ => None,
-        };
-        if overlay.is_none() && !self.typing.preds.is_empty() {
-            // Cannot draw it like the page would: guess nothing.
-            self.typing.clear();
-        }
-        if overlay == self.typing.overlay {
+        let overlay = self.typing.overlay();
+        if overlay == self.typing_overlay {
             return;
         }
-        self.typing.overlay = overlay.clone();
+        self.typing_overlay = overlay.clone();
         *SCREEN.overlay.lock().unwrap_or_else(|e| e.into_inner()) = overlay;
         if SCREEN.presents.load(Ordering::SeqCst) {
             SCREEN.repaint();
@@ -2277,7 +2237,8 @@ fn main() {
         picture_age: None,
         caret: None,
         caret_notes: 0,
-        typing: Typing::default(),
+        typing: predict::Typing::default(),
+        typing_overlay: None,
         ime_area: None,
         input_latency: InputLatency::default(),
         presented: Vec::new(),
