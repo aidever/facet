@@ -321,6 +321,10 @@ fn facet_prefs(cfg: &Config) -> Vec<(&'static str, serde_json::Value)> {
         ("browser.tabs.warnOnClose", json!(false)),
         // Ctrl+Q would end the remote browser for everyone (it restarts).
         ("browser.quitShortcut.disabled", json!(true)),
+        // Ctrl+W on the last tab would close the only window, which ends
+        // the remote browser too (it restarts): leave an empty tab instead.
+        // Closing the client's window is the local way to close it.
+        ("browser.tabs.closeWindowWithLastTab", json!(false)),
         // The download panel is enough; the files go to the client anyway.
         ("browser.download.alwaysOpenPanel", json!(true)),
         // The client sets the scale per window; start at 1 (no stale value).

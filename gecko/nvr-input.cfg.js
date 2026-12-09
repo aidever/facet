@@ -50,15 +50,76 @@
     return Services.wm.getMostRecentWindow("navigator:browser");
   }
 
+  // The text input processor injects keys and text, and is the browser
+  // window's IME: it hears when an editable gets focus and where its caret
+  // moves, which the client needs to place its input method's candidate
+  // window (see reportCaret).
   let tip = null;
   let tipWin = null;
   function textInput(win) {
     if (!tip || tipWin !== win) {
       tip = C["@mozilla.org/text-input-processor;1"].createInstance(I.nsITextInputProcessor);
-      tip.beginInputTransaction(win, () => true);
+      tip.beginInputTransaction(win, (_tip, n) => {
+        switch (n.type) {
+          case "notify-focus":
+          case "notify-text-change":
+          case "notify-selection-change":
+          case "notify-position-change":
+            caretChanged(win, true);
+            break;
+          case "notify-blur":
+            caretChanged(win, false);
+            break;
+        }
+        return true;
+      });
       tipWin = win;
     }
     return tip;
+  }
+
+  // ---- Caret -----------------------------------------------------------
+  // Where the focused editable's caret is (device pixels, relative to the
+  // window, like popups), sent when it moves: the client puts its input
+  // method's candidate window there. Queried in this process from the IME
+  // content cache; pages see nothing of it.
+  let caretFocus = false;
+  let caretPending = false;
+  let lastCaret = "";
+  function caretChanged(win, focused) {
+    caretFocus = focused;
+    if (caretPending) {
+      return;
+    }
+    caretPending = true;
+    // After the change is laid out; several notifications come together.
+    Services.tm.dispatchToMainThread(() => {
+      caretPending = false;
+      try {
+        reportCaret(win);
+      } catch (e) {
+        send({ t: "log", s: "caret: " + e });
+      }
+    });
+  }
+  function reportCaret(win) {
+    let rect = null;
+    if (caretFocus) {
+      const U = win.windowUtils;
+      const sel = U.sendQueryContentEvent(U.QUERY_SELECTED_TEXT, 0, 0, 0, 0);
+      if (sel.succeeded && !sel.notFound) {
+        const at = sel.reversed ? sel.offset : sel.offset + sel.text.length;
+        const r = U.sendQueryContentEvent(U.QUERY_CARET_RECT, at, 0, 0, 0);
+        if (r.succeeded) {
+          rect = { x: r.left, y: r.top, w: Math.max(1, r.width), h: Math.max(1, r.height) };
+        }
+      }
+    }
+    const json = JSON.stringify(rect);
+    if (json !== lastCaret) {
+      lastCaret = json;
+      send(rect ? { t: "caret", ...rect } : { t: "caret" });
+    }
   }
 
   // Modifier keys the client may have left down (window lost focus, client
@@ -171,7 +232,7 @@
         }
         break;
       case "clip":
-        setClipboard(m.s);
+        setClipboard(m);
         break;
       case "picked": {
         const done = pendingPicks.get(m.id);
@@ -211,36 +272,106 @@
   }
 
   // ---- Clipboard -------------------------------------------------------
-  // The headless clipboard lives in this process. Text the client copies is
-  // put on it; text copied in the browser is sent to the clients (polled
-  // with the title, as headless has no clipboard-change notification).
-  const MAX_CLIP = 1 << 20;
+  // The headless clipboard lives in this process and holds text, HTML and a
+  // PNG image. What the client copies is put on it; what is copied in the
+  // browser is sent to the clients (polled with the title, as headless has
+  // no clipboard-change notification): {"t":"clip","s":text,"html":...,
+  // "png":base64}, the last two only when there.
+  const MAX_CLIP = 1 << 20; // characters of text
+  const MAX_HTML = 4 << 20; // characters of HTML
+  const MAX_PNG = 16 << 20; // bytes of image
   let lastClip = null;
   let clipErrorShown = false;
-  function readClipboard() {
+  function readFlavor(flavor) {
     const trans = C["@mozilla.org/widget/transferable;1"].createInstance(I.nsITransferable);
     trans.init(null);
-    trans.addDataFlavor("text/plain");
+    trans.addDataFlavor(flavor);
     Services.clipboard.getData(trans, Services.clipboard.kGlobalClipboard);
     const data = {};
-    trans.getTransferData("text/plain", data);
-    return data.value ? data.value.QueryInterface(I.nsISupportsString).data : "";
+    try {
+      trans.getTransferData(flavor, data);
+    } catch (e) {
+      return null; // not on the clipboard
+    }
+    return data.value;
   }
-  function setClipboard(text) {
-    if (typeof text !== "string" || text.length > MAX_CLIP) {
+  // What is on the clipboard: text, HTML and the image's size (`pngSize`).
+  // The image itself (`png`, base64) only with `withImage`: it is read
+  // only when the rest says the clipboard changed.
+  function readClipboard(withImage) {
+    const text = readFlavor("text/plain");
+    const html = readFlavor("text/html");
+    const png = readFlavor("image/png");
+    const clip = { s: text ? text.QueryInterface(I.nsISupportsString).data : "", pngSize: 0 };
+    if (html) {
+      clip.html = html.QueryInterface(I.nsISupportsString).data;
+    }
+    if (png) {
+      const stream = png.QueryInterface(I.nsIInputStream);
+      clip.pngSize = stream.available();
+      if (withImage && clip.pngSize > 0 && clip.pngSize <= MAX_PNG) {
+        const bin = C["@mozilla.org/binaryinputstream;1"].createInstance(I.nsIBinaryInputStream);
+        bin.setInputStream(stream);
+        clip.png = toBase64(new Uint8Array(bin.readByteArray(clip.pngSize)));
+      }
+    }
+    return clip;
+  }
+  // Standard base64 (the autoconfig sandbox has no atob / btoa).
+  function toBase64(bytes) {
+    return ChromeUtils.base64URLEncode(bytes, { pad: true }).replace(/-/g, "+").replace(/_/g, "/");
+  }
+  function fromBase64(s) {
+    return ChromeUtils.base64URLDecode(s.replace(/\+/g, "-").replace(/\//g, "_"), { padding: "ignore" });
+  }
+  function sameClip(a, b) {
+    return a && b && a.s === b.s && a.html === b.html && a.pngSize === b.pngSize;
+  }
+  function setClipboard(m) {
+    const clip = { s: typeof m.s === "string" ? m.s : "" };
+    if (typeof m.html === "string" && m.html.length <= MAX_HTML) {
+      clip.html = m.html;
+    }
+    if (typeof m.png === "string" && m.png.length <= MAX_PNG * 4 / 3 + 4) {
+      clip.png = m.png;
+    }
+    if (clip.s.length > MAX_CLIP || (!clip.s && !clip.html && !clip.png)) {
       return;
     }
-    lastClip = text;
     try {
-      C["@mozilla.org/widget/clipboardhelper;1"].getService(I.nsIClipboardHelper).copyString(text);
+      const trans = C["@mozilla.org/widget/transferable;1"].createInstance(I.nsITransferable);
+      trans.init(null);
+      const str = value => {
+        const w = C["@mozilla.org/supports-string;1"].createInstance(I.nsISupportsString);
+        w.data = value;
+        return w;
+      };
+      if (clip.s) {
+        trans.addDataFlavor("text/plain");
+        trans.setTransferData("text/plain", str(clip.s));
+      }
+      if (clip.html) {
+        trans.addDataFlavor("text/html");
+        trans.setTransferData("text/html", str(clip.html));
+      }
+      if (clip.png) {
+        const image = C["@mozilla.org/image/tools;1"].getService(I.imgITools)
+          .decodeImageFromArrayBuffer(fromBase64(clip.png), "image/png");
+        trans.addDataFlavor("application/x-moz-nativeimage");
+        trans.setTransferData("application/x-moz-nativeimage", image);
+      }
+      Services.clipboard.setData(trans, null, Services.clipboard.kGlobalClipboard);
+      // What is on it now (the image is stored re-encoded), so the poll
+      // does not send it back.
+      lastClip = readClipboard(false);
     } catch (e) {
       send({ t: "log", s: "clipboard write: " + e });
     }
   }
   function pollClipboard() {
-    let text;
+    let clip;
     try {
-      text = readClipboard();
+      clip = readClipboard(false);
     } catch (e) {
       if (!clipErrorShown) {
         clipErrorShown = true;
@@ -249,10 +380,27 @@
       return;
     }
     if (lastClip === null) {
-      lastClip = text; // what was there at startup is not news
-    } else if (text !== lastClip && text.length <= MAX_CLIP) {
-      lastClip = text;
-      send({ t: "clip", s: text });
+      lastClip = clip; // what was there at startup is not news
+    } else if (!sameClip(clip, lastClip)) {
+      lastClip = clip;
+      if (clip.s.length > MAX_CLIP) {
+        return;
+      }
+      const out = { t: "clip", s: clip.s };
+      if (clip.html && clip.html.length <= MAX_HTML) {
+        out.html = clip.html;
+      }
+      if (clip.pngSize > 0) {
+        try {
+          const full = readClipboard(true);
+          if (full.png) {
+            out.png = full.png;
+          }
+        } catch (e) {
+          send({ t: "log", s: "clipboard image: " + e });
+        }
+      }
+      send(out);
     }
   }
 
@@ -562,6 +710,12 @@
       return;
     }
     hooked.add(win);
+    // Be the window's IME from the start (focus notifications).
+    try {
+      textInput(win);
+    } catch (e) {
+      send({ t: "log", s: "text input: " + e });
+    }
     const track = e => {
       try {
         trackEvent(e);
@@ -659,6 +813,10 @@
               lastTitle = null;
               lastPopups = "";
               send({ t: "cursor", c: cursor });
+              lastCaret = "";
+              if (caretFocus && tipWin) {
+                caretChanged(tipWin, true);
+              }
               if (fullscreen) {
                 send({ t: "fullscreen", on: true });
               }

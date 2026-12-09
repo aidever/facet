@@ -22,6 +22,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod audio;
+mod clip;
 mod config;
 mod diag;
 mod files;
@@ -127,8 +128,11 @@ enum UserEvent {
     Loading(bool),
     Disconnected(String),
     Fatal(String),
-    Clip(String),
+    Clip(clip::Contents),
     Cursor(u32),
+    /// Where the focused editable's caret is in the browser window (device
+    /// pixels: x, y, w, h), or None when nothing editable has focus.
+    Caret(Option<(f64, f64, f64, f64)>),
     Pick(serde_json::Value),
     Fullscreen(bool),
     Downloaded(PathBuf),
@@ -399,11 +403,17 @@ fn session(
                                         EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
                                     }
                                     "clip" => {
-                                        let _ = proxy.send_event(UserEvent::Clip(v["s"].as_str().unwrap_or("").into()));
+                                        let _ = proxy.send_event(UserEvent::Clip(clip::from_json(&v)));
                                         continue;
                                     }
                                     "cursor" => {
                                         let _ = proxy.send_event(UserEvent::Cursor(v["c"].as_u64().unwrap_or(0) as u32));
+                                        continue;
+                                    }
+                                    "caret" => {
+                                        let n = |k: &str| v[k].as_f64();
+                                        let rect = n("x").zip(n("y")).zip(n("w").zip(n("h"))).map(|((x, y), (w, h))| (x, y, w, h));
+                                        let _ = proxy.send_event(UserEvent::Caret(rect));
                                         continue;
                                     }
                                     "pick" => {
@@ -1118,7 +1128,7 @@ struct App {
     keep_maximized: Option<Instant>,
     clipboard: Option<arboard::Clipboard>,
     /// The clipboard text both sides are known to have.
-    last_clip: Option<String>,
+    last_clip: clip::Seen,
     /// The page asked for fullscreen (so leaving it ends ours).
     page_fullscreen: bool,
     page_title: String,
@@ -1129,6 +1139,11 @@ struct App {
     latency_log: LatencyLog,
     /// How old the pictures shown lately were, and when that was measured.
     picture_age: Option<(Duration, Instant)>,
+    /// The browser's caret (see `UserEvent::Caret`) and where the input
+    /// method's candidate window was last put (window pixels).
+    caret: Option<(f64, f64, f64, f64)>,
+    caret_notes: u32,
+    ime_area: Option<(i32, i32, u32, u32)>,
     /// Input to photon (see `InputTimes`), and the samples' scratch space.
     input_latency: InputLatency,
     presented: Vec<(Duration, Duration)>,
@@ -1257,18 +1272,13 @@ impl App {
     /// gets focus, i.e. after the user copied something elsewhere).
     fn push_clipboard(&mut self) {
         let Some(cb) = self.clipboard.as_mut() else { return };
-        let text = match cb.get_text() {
-            Ok(t) => t,
-            Err(arboard::Error::ContentNotAvailable) => return,
-            Err(e) => {
-                log(&format!("clipboard read: {e}"));
-                return;
-            }
-        };
-        if self.last_clip.as_ref() != Some(&text) && text.len() <= 1 << 20 && self.input.outbox.connected() {
-            log(&format!("clipboard -> browser ({} chars)", text.chars().count()));
-            self.input.send(json!({"t": "clip", "s": text}));
-            self.last_clip = Some(text);
+        if !self.input.outbox.connected() {
+            return;
+        }
+        if let Some((contents, seen)) = clip::read(cb, &self.last_clip) {
+            log(&format!("clipboard -> browser ({})", contents.describe()));
+            self.input.send(clip::to_json(&contents));
+            self.last_clip = seen;
         }
     }
 }
@@ -1398,13 +1408,26 @@ impl ApplicationHandler<UserEvent> for App {
                 el.exit();
                 fail(msg);
             }
-            UserEvent::Clip(text) => {
+            UserEvent::Clip(contents) => {
                 if let Some(cb) = self.clipboard.as_mut() {
-                    if let Err(e) = cb.set_text(text.clone()) {
-                        log(&format!("clipboard: {e}"));
+                    match clip::write(cb, &contents) {
+                        Ok(seen) => {
+                            if contents.html.is_some() || contents.png.is_some() {
+                                log(&format!("clipboard <- browser ({})", contents.describe()));
+                            }
+                            self.last_clip = seen;
+                        }
+                        Err(e) => log(&format!("clipboard: {e}")),
                     }
-                    self.last_clip = Some(text);
                 }
+            }
+            UserEvent::Caret(rect) => {
+                if rect.is_some() && self.caret.is_none() && self.caret_notes < 3 {
+                    self.caret_notes += 1;
+                    log(&format!("caret in a text field at {rect:?}: input method window follows it"));
+                }
+                self.caret = rect;
+                self.place_ime();
             }
             UserEvent::Cursor(c) => match cursor_icon(c) {
                 Some(icon) => {
@@ -1742,12 +1765,35 @@ impl App {
         }
         drop(latest);
         let _ = buf.present();
+        // The picture may have moved or been scaled.
+        self.place_ime();
         INPUT_TIMES.presented(&mut self.presented);
         if !self.presented.is_empty() {
             self.input_latency.add(&self.presented);
             self.presented.clear();
         }
         self.refresh_input_latency(false);
+    }
+
+    /// Puts the input method's candidate window at the browser's caret
+    /// (below it, as with a local text field).
+    fn place_ime(&mut self) {
+        let Some(window) = &self.window else { return };
+        let Some((x, y, w, h)) = self.caret else { return };
+        let p = self.input.placement;
+        let area = (
+            (p.ox + x * p.scale).round() as i32,
+            (p.oy + y * p.scale).round() as i32,
+            (w * p.scale).round().max(1.0) as u32,
+            (h * p.scale).round().max(1.0) as u32,
+        );
+        if self.ime_area != Some(area) {
+            self.ime_area = Some(area);
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(area.0, area.1),
+                winit::dpi::PhysicalSize::new(area.2, area.3),
+            );
+        }
     }
 
     /// Keeps the title's input-to-photon figure current (at most twice a
@@ -1874,13 +1920,16 @@ fn main() {
         sent_size: None,
         keep_maximized: None,
         clipboard,
-        last_clip: None,
+        last_clip: clip::Seen::default(),
         page_fullscreen: false,
         page_title: String::new(),
         status: None,
         show_latency,
         latency: None,
         picture_age: None,
+        caret: None,
+        caret_notes: 0,
+        ime_area: None,
         input_latency: InputLatency::default(),
         presented: Vec::new(),
         input_shown: None,

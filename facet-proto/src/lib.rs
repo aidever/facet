@@ -16,6 +16,11 @@
 //!   late gets the same picture; audio, files and one-off events are sent
 //!   only to the clients connected at the time. The first event says what
 //!   the token allows: `{"t":"access","access":"admin"|"use"|"view","profile":"..."}`.
+//!   Browser events include `{"t":"caret","x","y","w","h"}` (the focused
+//!   editable's caret in window device pixels, for the client's input
+//!   method window; no rect: none) and `{"t":"clip","s":text,"html","png"}`
+//!   (copied in the browser; `html` and `png` (base64) when there). The
+//!   client's `clip` on the input connection has the same fields.
 //! - **input**: the client sends one JSON object per line (mouse, keys, text,
 //!   resize, clipboard, uploads, pings). The server never writes to it; a
 //!   ping with an `"id"` is answered on the view stream with the event

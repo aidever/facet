@@ -33,7 +33,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 sha2 = "0.10"
 base64 = "0.22"
 dirs = "5"
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 # GTK3 on Linux (no XDG portal needed); native dialogs on Windows and macOS.
 rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 pollster = "0.4"
