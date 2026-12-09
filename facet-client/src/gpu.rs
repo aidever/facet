@@ -3,46 +3,91 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 //! GPU rendering: one OpenGL context, current on the thread that owns the
-//! renderers, with no surface of its own. Each document renders into its
-//! own framebuffer object (see `DocRenderer`), whose changed parts are read
-//! back into the frame the window shows.
-//!
-//! Linux: EGL, surfaceless (Mesa, NVIDIA). macOS: CGL, surfaceless.
-//! Windows: WGL, which needs a window: a hidden one the caller makes.
+//! renderers. Each document renders into its own framebuffer object (see
+//! `DocRenderer`). Where the context can draw to the window from that
+//! thread (Linux: EGL, Windows: WGL), the documents are composed into the
+//! window and presented right there (`Gpu::window`), with no copy through
+//! the CPU. Otherwise (macOS, whose CGL surfaces must be resized on the
+//! main thread, or when no window configuration fits) the context has no
+//! surface and the changed parts are read back into the frame the window
+//! shows.
 
+use std::cell::Cell;
 use std::ffi::CString;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-/// Where to make the context: the windowing system's display, and on
-/// Windows a (hidden) window for WGL.
+/// Where to make the context: the windowing system's display and the
+/// client's window.
 #[derive(Clone, Copy)]
 pub struct GpuTarget {
     pub display: RawDisplayHandle,
-    pub window: Option<RawWindowHandle>,
+    pub window: RawWindowHandle,
 }
 
-// Plain handles, used on the renderer thread only to make the context;
-// the window outlives the client's renderers.
+// Plain handles, used on the renderer thread only; the window outlives the
+// client's renderers.
 unsafe impl Send for GpuTarget {}
+
+/// The window as a GL surface, current with the context.
+pub(crate) trait WindowSurface {
+    fn resize(&self, w: NonZeroU32, h: NonZeroU32);
+    fn swap(&self) -> Result<(), String>;
+}
 
 pub struct Gpu {
     pub gl: Rc<dyn gleam::gl::Gl>,
     /// GL_RENDERER and GL_VERSION.
     pub renderer: String,
     pub version: String,
+    /// Drawing to the window (default framebuffer 0), if the context can.
+    window: Option<Box<dyn WindowSurface>>,
+    window_size: Cell<(u32, u32)>,
     /// Display, context (and surface): dropped last.
     _keep: Box<dyn std::any::Any>,
 }
 
 impl Gpu {
-    /// An OpenGL 3.2 core context, current on the calling thread.
+    /// An OpenGL 3.2 core context, current on the calling thread: drawing to
+    /// the window where it can, else without a surface.
     pub fn new(target: GpuTarget) -> Result<Gpu, String> {
-        let (gl, keep) = platform::context(target)?;
+        let (gl, window, keep) = match platform::window_context(target) {
+            Ok((gl, w)) => (gl, Some(w), Box::new(()) as Box<dyn std::any::Any>),
+            Err(why) => {
+                if !why.is_empty() {
+                    crate::note(&format!("GPU: no window surface ({why}); reading pictures back"));
+                }
+                let (gl, keep) = platform::context(target)?;
+                (gl, None, keep)
+            }
+        };
         let renderer = gl.get_string(gleam::gl::RENDERER);
         let version = gl.get_string(gleam::gl::VERSION);
-        Ok(Gpu { gl, renderer, version, _keep: keep })
+        Ok(Gpu { gl, renderer, version, window, window_size: Cell::new((0, 0)), _keep: keep })
+    }
+
+    /// Composes straight into the window (see `Session::compose`).
+    pub fn presents(&self) -> bool {
+        self.window.is_some()
+    }
+
+    /// Makes the window's framebuffer `w`x`h` (before drawing into it).
+    pub(crate) fn size_window(&self, w: u32, h: u32) {
+        if let (Some(s), Some(nw), Some(nh)) = (&self.window, NonZeroU32::new(w), NonZeroU32::new(h)) {
+            if self.window_size.get() != (w, h) {
+                s.resize(nw, nh);
+                self.window_size.set((w, h));
+            }
+        }
+    }
+
+    pub(crate) fn swap(&self) -> Result<(), String> {
+        match &self.window {
+            Some(s) => s.swap(),
+            None => Ok(()),
+        }
     }
 
     /// A driver that renders on the CPU: slower than SWGL, which is made
@@ -73,9 +118,14 @@ fn attributes(window: Option<RawWindowHandle>) -> glutin::context::ContextAttrib
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
     use super::*;
+    use std::num::NonZeroU32;
+
+    use glutin::api::egl::context::PossiblyCurrentContext;
     use glutin::api::egl::display::Display;
+    use glutin::api::egl::surface::Surface;
     use glutin::config::{ConfigSurfaceTypes, ConfigTemplateBuilder};
     use glutin::prelude::*;
+    use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 
     pub fn context(target: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn std::any::Any>), String> {
         let display = unsafe { Display::new(target.display) }.map_err(|e| format!("EGL display: {e}"))?;
@@ -88,6 +138,45 @@ mod platform {
         let context = context.make_current_surfaceless().map_err(|e| format!("EGL surfaceless: {e}"))?;
         let gl = load(|s| display.get_proc_address(s));
         Ok((gl, Box::new((context, display))))
+    }
+
+    struct Window {
+        surface: Surface<WindowSurface>,
+        context: PossiblyCurrentContext,
+        _display: Display,
+    }
+
+    impl super::WindowSurface for Window {
+        fn resize(&self, w: NonZeroU32, h: NonZeroU32) {
+            self.surface.resize(&self.context, w, h);
+        }
+        fn swap(&self) -> Result<(), String> {
+            self.surface.swap_buffers(&self.context).map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn window_context(target: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn super::WindowSurface>), String> {
+        let display = unsafe { Display::new(target.display) }.map_err(|e| format!("EGL display: {e}"))?;
+        let template = ConfigTemplateBuilder::new()
+            .with_surface_type(ConfigSurfaceTypes::WINDOW)
+            .compatible_with_native_window(target.window)
+            .build();
+        let config = unsafe { display.find_configs(template) }
+            .map_err(|e| format!("EGL configs: {e}"))?
+            .min_by_key(|c| (c.alpha_size(), c.num_samples()))
+            .ok_or("no EGL config for the window")?;
+        let context = unsafe { display.create_context(&config, &attributes(Some(target.window))) }
+            .map_err(|e| format!("EGL context: {e}"))?;
+        let one = NonZeroU32::new(1).unwrap();
+        let surface = unsafe {
+            display.create_window_surface(&config, &SurfaceAttributesBuilder::<WindowSurface>::new().build(target.window, one, one))
+        }
+        .map_err(|e| format!("EGL window surface: {e}"))?;
+        let context = context.make_current(&surface).map_err(|e| format!("EGL current: {e}"))?;
+        // Each picture goes out as soon as it is drawn.
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+        let gl = load(|s| display.get_proc_address(s));
+        Ok((gl, Box::new(Window { surface, context, _display: display })))
     }
 }
 
@@ -109,6 +198,12 @@ mod platform {
         let gl = load(|s| display.get_proc_address(s));
         Ok((gl, Box::new((context, display))))
     }
+
+    /// CGL surfaces are resized with `-[NSOpenGLContext update]`, which
+    /// must run on the main thread: pictures are read back instead.
+    pub fn window_context(_: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn super::WindowSurface>), String> {
+        Err(String::new())
+    }
 }
 
 #[cfg(windows)]
@@ -116,18 +211,36 @@ mod platform {
     use super::*;
     use std::num::NonZeroU32;
 
+    use glutin::api::wgl::context::PossiblyCurrentContext;
     use glutin::api::wgl::display::Display;
+    use glutin::api::wgl::surface::Surface;
     use glutin::config::ConfigTemplateBuilder;
     use glutin::prelude::*;
-    use glutin::surface::{SurfaceAttributesBuilder, WindowSurface};
+    use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 
-    pub fn context(target: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn std::any::Any>), String> {
-        let window = target.window.ok_or("WGL needs a window")?;
+    struct Window {
+        surface: Surface<WindowSurface>,
+        context: PossiblyCurrentContext,
+        _display: Display,
+    }
+
+    impl super::WindowSurface for Window {
+        fn resize(&self, w: NonZeroU32, h: NonZeroU32) {
+            self.surface.resize(&self.context, w, h);
+        }
+        fn swap(&self) -> Result<(), String> {
+            self.surface.swap_buffers(&self.context).map_err(|e| e.to_string())
+        }
+    }
+
+    /// WGL always draws to a window: the client's.
+    pub fn window_context(target: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn super::WindowSurface>), String> {
+        let window = target.window;
         let display = unsafe { Display::new(target.display, Some(window)) }.map_err(|e| format!("WGL display: {e}"))?;
         let template = ConfigTemplateBuilder::new().compatible_with_native_window(window).build();
         let config = unsafe { display.find_configs(template) }
             .map_err(|e| format!("WGL configs: {e}"))?
-            .next()
+            .min_by_key(|c| (c.alpha_size(), c.num_samples()))
             .ok_or("no WGL config")?;
         let context =
             unsafe { display.create_context(&config, &attributes(Some(window))) }.map_err(|e| format!("WGL context: {e}"))?;
@@ -137,7 +250,12 @@ mod platform {
         }
         .map_err(|e| format!("WGL surface: {e}"))?;
         let context = context.make_current(&surface).map_err(|e| format!("WGL current: {e}"))?;
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
         let gl = load(|s| display.get_proc_address(s));
-        Ok((gl, Box::new((surface, context, display))))
+        Ok((gl, Box::new(Window { surface, context, _display: display })))
+    }
+
+    pub fn context(_: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn std::any::Any>), String> {
+        Err("WGL needs the window".into())
     }
 }

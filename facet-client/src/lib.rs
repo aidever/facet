@@ -579,6 +579,9 @@ pub enum EngineMsg {
     FrameReady(DocumentId),
     /// A wheel turn sent to the browser (for local scroll prediction).
     Wheel(f32, f32, usize),
+    /// Draw the window again (it was resized or uncovered); see
+    /// `Session::compose`.
+    Repaint,
     Closed(Option<String>),
 }
 
@@ -784,7 +787,11 @@ impl DocRenderer {
         self.renderer.as_mut().unwrap().update();
     }
 
-    fn render(&mut self, size: DeviceIntSize) -> Frame {
+    /// Renders the current frame. With `readback` (always for SWGL) the
+    /// returned frame has its pixels; without, only its size (the picture
+    /// stays in the framebuffer object, see `Session::compose`).
+    fn render(&mut self, size: DeviceIntSize, readback: bool) -> Frame {
+        let readback = readback || matches!(self.backend, Backend::Swgl(_));
         self.backend.make_current();
         // Partial present only redraws what changed between the last two
         // frames. A frame replaced before it was rendered (frames came faster
@@ -796,7 +803,7 @@ impl DocRenderer {
         let mut full = frames != 1;
         if size != self.fb_size {
             full = true;
-            self.fb = vec![0u32; size.area() as usize];
+            self.fb = if readback { vec![0u32; size.area() as usize] } else { Vec::new() };
             self.fb_size = size;
             match &mut self.backend {
                 Backend::Swgl(ctx) => {
@@ -838,8 +845,14 @@ impl DocRenderer {
         if let Err(e) = &results {
             eprintln!("render error: {e:?}");
         }
+        if readback && self.fb.len() != size.area() as usize {
+            // Was presented directly until now.
+            self.fb = vec![0u32; size.area() as usize];
+            full = true;
+        }
         match &self.backend {
             Backend::Swgl(_) => self.gl.finish(),
+            Backend::Gl { .. } if !readback => {}
             Backend::Gl { fbo, .. } => {
                 // Rows come top-down (surface_origin_is_top_left).
                 let rects: Vec<DeviceIntRect> = match &results {
@@ -887,7 +900,15 @@ impl DocRenderer {
         Frame {
             width: size.width as u32,
             height: size.height as u32,
-            pixels: self.fb.iter().map(|p| p & 0x00ff_ffff).collect(),
+            pixels: if readback { self.fb.iter().map(|p| p & 0x00ff_ffff).collect() } else { Vec::new() },
+        }
+    }
+
+    /// The framebuffer object holding the last picture rendered, and its size.
+    fn picture(&self) -> Option<(u32, DeviceIntSize)> {
+        match &self.backend {
+            Backend::Gl { fbo, .. } if *fbo != 0 => Some((*fbo, self.fb_size)),
+            _ => None,
         }
     }
 }
@@ -1114,16 +1135,82 @@ impl Session {
 
     /// Renders `doc`'s current frame if `wanted`; otherwise only consumes
     /// the pending one.
+    /// With `presents()` the frame carries no pixels: see `compose`.
     pub fn frame_ready(&mut self, doc: DocumentId, wanted: bool) -> Option<Frame> {
+        let presents = self.presents();
         let size = self.views.get(&doc).map(|r| r.size());
         let d = self.docs.get_mut(&doc)?;
         match size {
-            Some(size) if wanted && !size.is_empty() => Some(d.render(size)),
+            Some(size) if wanted && !size.is_empty() => Some(d.render(size, !presents)),
             _ => {
                 d.update();
                 None
             }
         }
+    }
+}
+
+/// Where a document's picture goes in the window: its top-left corner at
+/// `(ox, oy)`, scaled by `scale` (≤ 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub scale: f64,
+    pub ox: f64,
+    pub oy: f64,
+}
+
+impl Session {
+    /// The GPU draws the window itself (`compose`), without reading
+    /// pictures back.
+    pub fn presents(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.presents())
+    }
+
+    /// Draws the window (`w`x`h`, filled with `background`, 0xRRGGBB): the
+    /// last rendered picture of `main` at `place`, with `popups` (document,
+    /// x, y in `main`'s pixels) over it, clipped to it; then presents it.
+    pub fn compose(&mut self, w: u32, h: u32, background: u32, main: Option<DocumentId>, place: Place, popups: &[(DocumentId, i32, i32)]) -> Result<(), String> {
+        use gleam::gl;
+        let Some(gpu) = self.gpu.clone().filter(|g| g.presents()) else { return Ok(()) };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let g = &gpu.gl;
+        gpu.size_window(w, h);
+        g.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        g.disable(gl::SCISSOR_TEST);
+        g.color_mask(true, true, true, true);
+        g.viewport(0, 0, w as i32, h as i32);
+        let c = |shift: u32| ((background >> shift) & 0xff) as f32 / 255.0;
+        g.clear_color(c(16), c(8), c(0), 1.0);
+        g.clear(gl::COLOR_BUFFER_BIT);
+        let base = main.and_then(|m| self.docs.get(&m)).and_then(|d| d.picture());
+        if let Some((fbo, size)) = base {
+            let filter = if place.scale < 1.0 { gl::LINEAR } else { gl::NEAREST };
+            // Pictures are stored top-down; the window's rows go bottom-up.
+            let wh = h as i32;
+            let to_window = |x: i32, y: i32| {
+                ((place.ox + x as f64 * place.scale).round() as i32, wh - (place.oy + y as f64 * place.scale).round() as i32)
+            };
+            let blit = |fbo: u32, src: (i32, i32, i32, i32), at: (i32, i32)| {
+                // `src` in the picture; `at`: where its (0, 0) is in `main`.
+                let (d0, d1) = (to_window(at.0 + src.0, at.1 + src.1), to_window(at.0 + src.2, at.1 + src.3));
+                g.bind_framebuffer(gl::READ_FRAMEBUFFER, fbo);
+                g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, 0);
+                g.blit_framebuffer(src.0, src.1, src.2, src.3, d0.0, d0.1, d1.0, d1.1, gl::COLOR_BUFFER_BIT, filter);
+            };
+            blit(fbo, (0, 0, size.width, size.height), (0, 0));
+            for &(doc, x, y) in popups {
+                let Some((pfbo, ps)) = self.docs.get(&doc).and_then(|d| d.picture()) else { continue };
+                let (x0, y0) = (x.max(0), y.max(0));
+                let (x1, y1) = ((x + ps.width).min(size.width), (y + ps.height).min(size.height));
+                if x0 < x1 && y0 < y1 {
+                    blit(pfbo, (x0 - x, y0 - y, x1 - x, y1 - y), (x, y));
+                }
+            }
+            g.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        }
+        gpu.swap()
     }
 }
 

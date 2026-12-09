@@ -61,6 +61,37 @@ const APP: &str = "Facet";
 static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The current connection's engine (wheel turns go there for local scrolling).
 static ENGINE: Mutex<Option<mpsc::Sender<EngineMsg>>> = Mutex::new(None);
+
+/// When the GPU draws the window itself, from the engine thread (see
+/// `Session::compose`): the window's size, where the picture sits in it.
+struct Screen {
+    presents: AtomicBool,
+    /// Width << 32 | height, physical pixels.
+    size: AtomicU64,
+    placement: Mutex<Placement>,
+}
+
+static SCREEN: Screen = Screen {
+    presents: AtomicBool::new(false),
+    size: AtomicU64::new(0),
+    placement: Mutex::new(Placement { scale: 1.0, ox: 0.0, oy: 0.0 }),
+};
+
+impl Screen {
+    fn set_size(&self, s: PhysicalSize<u32>) {
+        self.size.store((s.width as u64) << 32 | s.height as u64, Ordering::SeqCst);
+    }
+    fn size(&self) -> (u32, u32) {
+        let v = self.size.load(Ordering::SeqCst);
+        ((v >> 32) as u32, v as u32)
+    }
+    /// Asks the engine to draw the window again.
+    fn repaint(&self) {
+        if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(EngineMsg::Repaint);
+        }
+    }
+}
 /// macOS: Command acts as Control in the (Windows-identity) browser, so the
 /// usual shortcuts (Cmd+C, Cmd+T, ...) do what a Mac user expects.
 const MAC: bool = cfg!(target_os = "macos");
@@ -124,6 +155,8 @@ const PING_EVERY: Duration = Duration::from_secs(2);
 
 enum UserEvent {
     Frame,
+    /// The GPU presented a picture (`SCREEN`): no redraw needed.
+    Presented,
     Title(String),
     Connected,
     /// The server is replaying the session's past (true) or has caught up.
@@ -191,7 +224,8 @@ fn start_gpu(mode: GpuMode, target: Option<GpuTarget>) -> Option<Rc<Gpu>> {
             None
         }
         Ok(g) => {
-            log(&format!("rendering: GPU, {} ({})", g.renderer, g.version));
+            let how = if g.presents() { "drawing the window directly" } else { "pictures read back" };
+            log(&format!("rendering: GPU, {} ({}), {how}", g.renderer, g.version));
             Some(Rc::new(g))
         }
         Err(e) => {
@@ -567,6 +601,10 @@ fn engine(
     let mut released = 0usize;
     let mut first_frame = true;
     let mut session = Session::with_gpu(tx, gpu);
+    // The GPU draws the window from here; else the window thread shows `latest`.
+    let presents = session.presents();
+    SCREEN.presents.store(presents, Ordering::SeqCst);
+    let mut compose_failed = false;
     let mut last_view = None;
     let mut dirty = Vec::new();
     // Open popups as reported by the browser: (x, y, w, h) in window pixels.
@@ -673,6 +711,7 @@ fn engine(
                         session.wheel(dx, dy, mode)
                     }
                 }
+                EngineMsg::Repaint => changed |= presents,
                 EngineMsg::Image(key, px) => session.image(key, px),
                 EngineMsg::Font(id, data) => session.font(id, data),
                 EngineMsg::Video(planes) => {
@@ -757,22 +796,45 @@ fn engine(
         if !changed {
             continue;
         }
-        let Some(base) = main.and_then(|m| frames.get(&m)) else { continue };
-        let mut out = base.clone();
-        for (&(x, y, _, _), doc) in popups.iter().zip(&popup_docs) {
-            if let Some(f) = doc.and_then(|d| frames.get(&d)) {
-                overlay(&mut out, f, x, y);
+        let base = main.and_then(|m| frames.get(&m));
+        if presents {
+            let (w, h) = SCREEN.size();
+            let place = match base {
+                Some(b) => Placement::fit((w as usize, h as usize), (b.width as usize, b.height as usize)),
+                None => Placement { scale: 1.0, ox: 0.0, oy: 0.0 },
+            };
+            let layers: Vec<(DocumentId, i32, i32)> = popups
+                .iter()
+                .zip(&popup_docs)
+                .filter_map(|(&(x, y, _, _), d)| d.filter(|d| frames.contains_key(d)).map(|d| (d, x, y)))
+                .collect();
+            let shown_doc = main.filter(|_| base.is_some());
+            let p = facet::Place { scale: place.scale, ox: place.ox, oy: place.oy };
+            if let Err(e) = session.compose(w, h, BACKGROUND, shown_doc, p, &layers) {
+                if !std::mem::replace(&mut compose_failed, true) {
+                    log(&format!("presenting failed: {e}"));
+                }
             }
+            *SCREEN.placement.lock().unwrap_or_else(|e| e.into_inner()) = place;
         }
+        let Some(base) = base else { continue };
         if first_frame {
             first_frame = false;
-            log(&format!("first frame rendered: {}x{} after {records} records", out.width, out.height));
+            log(&format!("first frame rendered: {}x{} after {records} records", base.width, base.height));
         }
-        *latest.lock().unwrap() = Some(out);
+        if !presents {
+            let mut out = base.clone();
+            for (&(x, y, _, _), doc) in popups.iter().zip(&popup_docs) {
+                if let Some(f) = doc.and_then(|d| frames.get(&d)) {
+                    overlay(&mut out, f, x, y);
+                }
+            }
+            *latest.lock().unwrap() = Some(out);
+        }
         if built_echo != 0 {
             INPUT_TIMES.shown.fetch_max(std::mem::take(&mut built_echo), Ordering::SeqCst);
         }
-        let _ = proxy.send_event(UserEvent::Frame);
+        let _ = proxy.send_event(if presents { UserEvent::Presented } else { UserEvent::Frame });
         shown += 1;
         if let Some(t) = built_ns.take() {
             ages.add(t);
@@ -1168,9 +1230,6 @@ struct App {
     hidpi: bool,
     audio: bool,
     gpu: GpuMode,
-    /// Windows: the hidden window the GPU context is made with (WGL needs
-    /// one; the visible window keeps its own presentation).
-    gl_window: Option<Arc<Window>>,
     /// Window size not yet sent to the browser, and when it was last changed.
     pending_resize: Option<(PhysicalSize<u32>, Instant)>,
     /// Size (CSS pixels) and scale (percent) last sent to the browser.
@@ -1381,7 +1440,8 @@ impl ApplicationHandler<UserEvent> for App {
         let link = self.link.take().unwrap();
         let (outbox, proxy, latest) = (self.input.outbox.clone(), self.proxy.clone(), self.latest.clone());
         let audio = self.audio.then(audio::Audio::start);
-        let gpu = (self.gpu, self.gpu_target(el, &window.clone()));
+        SCREEN.set_size(window.inner_size());
+        let gpu = (self.gpu, self.gpu_target(&window));
         // WebRender/SWGL use deep stacks; Windows threads default to 1-2 MB.
         thread::Builder::new()
             .name("engine".into())
@@ -1394,6 +1454,10 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(window) = self.window.clone() else { return };
         match event {
             UserEvent::Frame => window.request_redraw(),
+            UserEvent::Presented => {
+                self.input.placement = *SCREEN.placement.lock().unwrap_or_else(|e| e.into_inner());
+                self.after_present();
+            }
             UserEvent::Title(t) => {
                 self.page_title = t;
                 self.update_title();
@@ -1536,6 +1600,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 self.window_resized(size);
+                SCREEN.set_size(size);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -1799,28 +1864,23 @@ fn spans(src: usize, dst: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
 
 impl App {
     /// What the engine thread makes its GPU context with.
-    fn gpu_target(&mut self, el: &ActiveEventLoop, window: &Window) -> Option<GpuTarget> {
+    /// What the engine thread makes its GPU context with.
+    fn gpu_target(&self, window: &Window) -> Option<GpuTarget> {
         use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
         if self.gpu == GpuMode::Off {
             return None;
         }
         let display = window.display_handle().ok()?.as_raw();
-        let mut gl_window = None;
-        if cfg!(windows) {
-            let attrs = Window::default_attributes().with_visible(false).with_inner_size(PhysicalSize::new(1, 1));
-            match el.create_window(attrs) {
-                Ok(w) => {
-                    let w = Arc::new(w);
-                    gl_window = Some(w.window_handle().ok()?.as_raw());
-                    self.gl_window = Some(w);
-                }
-                Err(e) => log(&format!("GPU helper window: {e}")),
-            }
-        }
-        Some(GpuTarget { display, window: gl_window })
+        let window = window.window_handle().ok()?.as_raw();
+        Some(GpuTarget { display, window })
     }
 
     fn present(&mut self) {
+        if SCREEN.presents.load(Ordering::SeqCst) {
+            // The engine draws the window.
+            SCREEN.repaint();
+            return;
+        }
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -1840,6 +1900,11 @@ impl App {
         }
         drop(latest);
         let _ = buf.present();
+        self.after_present();
+    }
+
+    /// A picture is on the screen: input to photon, the input method.
+    fn after_present(&mut self) {
         // The picture may have moved or been scaled.
         self.place_ime();
         INPUT_TIMES.presented(&mut self.presented);
@@ -1997,7 +2062,6 @@ fn main() {
         hidpi,
         audio,
         gpu,
-        gl_window: None,
         pending_resize: None,
         sent_size: None,
         keep_maximized: None,
