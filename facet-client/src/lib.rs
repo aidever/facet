@@ -1150,6 +1150,28 @@ impl Session {
     }
 }
 
+/// Something the client draws over the browser's picture (e.g. typing it
+/// echoes before the page does): premultiplied 0xAARRGGBB pixels, top-down,
+/// with the top-left corner at (`x`, `y`) in the browser's window pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overlay {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u32>,
+}
+
+/// `src` (premultiplied 0xAARRGGBB) over `dst` (0x..RRGGBB).
+pub fn blend_premultiplied(src: u32, dst: u32) -> u32 {
+    let a = src >> 24;
+    if a == 0 {
+        return dst;
+    }
+    let ch = |s: u32, d: u32| (s + (d * (255 - a) + 127) / 255).min(255);
+    ch((src >> 16) & 0xff, (dst >> 16) & 0xff) << 16 | ch((src >> 8) & 0xff, (dst >> 8) & 0xff) << 8 | ch(src & 0xff, dst & 0xff)
+}
+
 /// Where a document's picture goes in the window: its top-left corner at
 /// `(ox, oy)`, scaled by `scale` (≤ 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1169,7 +1191,16 @@ impl Session {
     /// Draws the window (`w`x`h`, filled with `background`, 0xRRGGBB): the
     /// last rendered picture of `main` at `place`, with `popups` (document,
     /// x, y in `main`'s pixels) over it, clipped to it; then presents it.
-    pub fn compose(&mut self, w: u32, h: u32, background: u32, main: Option<DocumentId>, place: Place, popups: &[(DocumentId, i32, i32)]) -> Result<(), String> {
+    pub fn compose(
+        &mut self,
+        w: u32,
+        h: u32,
+        background: u32,
+        main: Option<DocumentId>,
+        place: Place,
+        popups: &[(DocumentId, i32, i32)],
+        overlay: Option<&Overlay>,
+    ) -> Result<(), String> {
         use gleam::gl;
         let Some(gpu) = self.gpu.clone().filter(|g| g.presents()) else { return Ok(()) };
         if w == 0 || h == 0 {
@@ -1209,9 +1240,52 @@ impl Session {
                 }
             }
             g.bind_framebuffer(gl::FRAMEBUFFER, 0);
+            if let Some(o) = overlay.filter(|_| place.scale == 1.0) {
+                draw_overlay(g, w as i32, h as i32, o, place.ox as i32 + o.x, place.oy as i32 + o.y);
+            }
         }
         gpu.swap()
     }
+}
+
+/// Draws `o` over the window's back buffer with its corner at (`x`, `y`)
+/// (top-down window pixels): the pixels under it are read, blended and
+/// written back (small, so no shader is needed).
+fn draw_overlay(g: &Rc<dyn gleam::gl::Gl>, w: i32, h: i32, o: &Overlay, x: i32, y: i32) {
+    use gleam::gl;
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + o.w as i32).min(w), (y + o.h as i32).min(h));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    g.bind_framebuffer(gl::FRAMEBUFFER, 0);
+    // Rows bottom-up.
+    let mut px = g.read_pixels(x0, h - y1, cw, ch, gl::BGRA, gl::UNSIGNED_BYTE);
+    for r in 0..ch {
+        let wy = y1 - 1 - r;
+        let oy = wy - y;
+        for c in 0..cw {
+            let ox = x0 + c - x;
+            let s = o.pixels[(oy * o.w as i32 + ox) as usize];
+            let i = ((r * cw + c) * 4) as usize;
+            let d = u32::from_le_bytes([px[i], px[i + 1], px[i + 2], px[i + 3]]);
+            let out = blend_premultiplied(s, d) | 0xff00_0000;
+            px[i..i + 4].copy_from_slice(&out.to_le_bytes());
+        }
+    }
+    let tex = g.gen_textures(1)[0];
+    g.bind_texture(gl::TEXTURE_2D, tex);
+    g.tex_image_2d(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, cw, ch, 0, gl::BGRA, gl::UNSIGNED_BYTE, Some(&px));
+    let fbo = g.gen_framebuffers(1)[0];
+    g.bind_framebuffer(gl::READ_FRAMEBUFFER, fbo);
+    g.framebuffer_texture_2d(gl::READ_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, tex, 0);
+    g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, 0);
+    g.blit_framebuffer(0, 0, cw, ch, x0, h - y1, x1, h - y0, gl::COLOR_BUFFER_BIT, gl::NEAREST);
+    g.bind_framebuffer(gl::FRAMEBUFFER, 0);
+    g.delete_framebuffers(&[fbo]);
+    g.bind_texture(gl::TEXTURE_2D, 0);
+    g.delete_textures(&[tex]);
 }
 
 #[cfg(test)]

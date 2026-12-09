@@ -30,6 +30,7 @@ mod files;
 mod fontcache;
 mod headless;
 mod net;
+mod predict;
 mod video;
 
 use std::collections::{HashMap, VecDeque};
@@ -70,13 +71,78 @@ struct Screen {
     /// Width << 32 | height, physical pixels.
     size: AtomicU64,
     placement: Mutex<Placement>,
+    /// Typing drawn before the page shows it (see `predict`).
+    overlay: Mutex<Option<facet::Overlay>>,
 }
 
 static SCREEN: Screen = Screen {
     presents: AtomicBool::new(false),
     size: AtomicU64::new(0),
     placement: Mutex::new(Placement { scale: 1.0, ox: 0.0, oy: 0.0 }),
+    overlay: Mutex::new(None),
 };
+
+/// Characters typed but not yet shown by the page (see `predict`).
+#[derive(Default)]
+struct Typing {
+    /// (input number, text), oldest first.
+    preds: Vec<(u64, String)>,
+    style: Option<predict::Style>,
+    overlay: Option<facet::Overlay>,
+    since: Option<Instant>,
+    /// Characters guessed, and how long the page took to show them (ms).
+    guessed: u32,
+    waits: Vec<u32>,
+    typed_at: VecDeque<(u64, Instant)>,
+}
+
+impl Typing {
+    fn typed(&mut self, q: u64, text: String) {
+        if self.style.is_none() {
+            return;
+        }
+        self.since.get_or_insert_with(Instant::now);
+        self.typed_at.push_back((q, Instant::now()));
+        self.preds.push((q, text));
+    }
+
+    fn clear(&mut self) {
+        self.preds.clear();
+        self.since = None;
+    }
+
+    /// The page shows input up to `shown`: true if guesses went away.
+    fn presented(&mut self, shown: u64) -> bool {
+        while let Some(&(q, at)) = self.typed_at.front() {
+            if q > shown {
+                break;
+            }
+            self.typed_at.pop_front();
+            self.guessed += 1;
+            self.waits.push(at.elapsed().as_millis() as u32);
+        }
+        if self.waits.len() >= 50 {
+            self.waits.sort_unstable();
+            log(&format!(
+                "typing: {} characters drawn at once; the page showed them {} ms later (median, p95 {} ms)",
+                self.guessed,
+                self.waits[self.waits.len() / 2],
+                self.waits[self.waits.len() * 95 / 100]
+            ));
+            self.waits.clear();
+        }
+        let before = self.preds.len();
+        self.preds.retain(|p| p.0 > shown);
+        // A guess the page never confirms (the field refused it) goes too.
+        if self.since.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) && !self.preds.is_empty() {
+            self.preds.clear();
+        }
+        if self.preds.is_empty() {
+            self.since = None;
+        }
+        self.preds.len() != before
+    }
+}
 
 impl Screen {
     fn set_size(&self, s: PhysicalSize<u32>) {
@@ -168,7 +234,7 @@ enum UserEvent {
     Cursor(u32),
     /// Where the focused editable's caret is in the browser window (device
     /// pixels: x, y, w, h), or None when nothing editable has focus.
-    Caret(Option<(f64, f64, f64, f64)>),
+    Caret(Option<(f64, f64, f64, f64)>, Option<predict::Style>),
     Pick(serde_json::Value),
     Fullscreen(bool),
     Downloaded(PathBuf),
@@ -498,140 +564,143 @@ fn session(
                     let mut merge = merge::Merge::default();
                     let mut copies_noted = 0;
                     loop {
-                    let frames = match frx.recv() {
-                        Ok(Incoming::Frame(k, p)) => merge.tcp(k, p),
-                        Ok(Incoming::Copy(e, n, d)) => merge.copy(e, n, d),
-                        Ok(Incoming::End(r)) => return r,
-                        Err(_) => return Ok(()),
-                    };
-                    if merge.from_copies > copies_noted && copies_noted == 0 {
-                        log("view: a datagram copy arrived before TCP (lost or late packets)");
-                    }
-                    copies_noted = merge.from_copies;
-                    for (kind, payload) in frames {
-                        let msg = match kind {
-                            KIND_RECORD => {
-                                let rec = facet::decode_record(&payload)?;
-                                records.push(payload);
-                                EngineMsg::Record(rec)
-                            }
-                            KIND_RECORD_XOR => match records.decode(&payload) {
-                                Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
-                                None => {
-                                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record XOR without its base"))
-                                }
-                            },
-                            KIND_IMAGE if payload.len() > 8 => {
-                                let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                                match facet::decode_webp_bgra(&payload[8..]) {
-                                    Some(px) => EngineMsg::Image(key, Arc::new(px)),
-                                    None => {
-                                        log(&format!("image {key:x}: undecodable WebP"));
-                                        continue;
-                                    }
-                                }
-                            }
-                            KIND_FONT_DATA if payload.len() > 32 => {
-                                let hash: [u8; 32] = payload[..32].try_into().unwrap();
-                                fonts.store(hash, payload[32..].to_vec());
-                                continue;
-                            }
-                            KIND_FONT if payload.len() >= 40 => {
-                                let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                                let hash: [u8; 32] = payload[8..40].try_into().unwrap();
-                                match fonts.get(&hash) {
-                                    Some(data) => EngineMsg::Font(id, data),
-                                    None => {
-                                        log(&format!("font {id}: not cached and not sent by the server"));
-                                        continue;
-                                    }
-                                }
-                            }
-                            KIND_EVENT => {
-                                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
-                                let ev = match v["t"].as_str().unwrap_or("") {
-                                    "title" | "popups" | "log" | "replay" | "live" | "echo" => {
-                                        if let Some(q) = v["q"].as_u64().filter(|_| v["t"] == "echo") {
-                                            INPUT_TIMES.echoed(q);
-                                        }
-                                        EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
-                                    }
-                                    "clip" => {
-                                        let _ = proxy.send_event(UserEvent::Clip(clip::from_json(&v)));
-                                        continue;
-                                    }
-                                    "cursor" => {
-                                        let _ = proxy.send_event(UserEvent::Cursor(v["c"].as_u64().unwrap_or(0) as u32));
-                                        continue;
-                                    }
-                                    "caret" => {
-                                        let n = |k: &str| v[k].as_f64();
-                                        let rect = n("x").zip(n("y")).zip(n("w").zip(n("h"))).map(|((x, y), (w, h))| (x, y, w, h));
-                                        let _ = proxy.send_event(UserEvent::Caret(rect));
-                                        continue;
-                                    }
-                                    "pick" => {
-                                        let _ = proxy.send_event(UserEvent::Pick(v));
-                                        continue;
-                                    }
-                                    "fullscreen" => {
-                                        let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
-                                        continue;
-                                    }
-                                    "access" => {
-                                        let _ = proxy.send_event(UserEvent::Access(v["access"].as_str().unwrap_or("").into()));
-                                        continue;
-                                    }
-                                    "pong" => {
-                                        if let Some(rtt) = v["id"].as_u64().and_then(|id| pings.answered(id)) {
-                                            facet::RTT_MS.store(rtt.as_millis() as u64, Ordering::Relaxed);
-                                            if let Some(ts) = v["ts"].as_u64() {
-                                                clock_sample(ts, rtt);
-                                            }
-                                            let _ = proxy.send_event(UserEvent::Latency(Some(rtt)));
-                                        }
-                                        continue;
-                                    }
-                                    "error" => {
-                                        *fatal.lock().unwrap() = Some(v["s"].as_str().unwrap_or("server error").into());
-                                        return Ok(());
-                                    }
-                                    _ => continue, // "ping" and events of newer servers
-                                };
-                                ev
-                            }
-                            KIND_AUDIO => {
-                                if let Some(a) = &audio {
-                                    a.push(payload);
-                                }
-                                continue;
-                            }
-                            KIND_VIDEO => {
-                                match videos.handle(&payload, || {
-                                    outbox.send(&json!({"t": "keyframe"}));
-                                }) {
-                                    Some(planes) => EngineMsg::Video(planes),
-                                    None => continue,
-                                }
-                            }
-                            KIND_FILE => {
-                                if let Some(path) = downloads.handle(&payload) {
-                                    let _ = proxy.send_event(UserEvent::Downloaded(path));
-                                }
-                                continue;
-                            }
-                            _ => continue,
+                        let frames = match frx.recv() {
+                            Ok(Incoming::Frame(k, p)) => merge.tcp(k, p),
+                            Ok(Incoming::Copy(e, n, d)) => merge.copy(e, n, d),
+                            Ok(Incoming::End(r)) => return r,
+                            Err(_) => return Ok(()),
                         };
-                        if matches!(msg, EngineMsg::Record(_)) {
-                            if !backlog.wait_for_room(&alive) {
+                        if merge.from_copies > copies_noted && copies_noted == 0 {
+                            log("view: a datagram copy arrived before TCP (lost or late packets)");
+                        }
+                        copies_noted = merge.from_copies;
+                        for (kind, payload) in frames {
+                            let msg = match kind {
+                                KIND_RECORD => {
+                                    let rec = facet::decode_record(&payload)?;
+                                    records.push(payload);
+                                    EngineMsg::Record(rec)
+                                }
+                                KIND_RECORD_XOR => match records.decode(&payload) {
+                                    Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
+                                    None => {
+                                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record XOR without its base"))
+                                    }
+                                },
+                                KIND_IMAGE if payload.len() > 8 => {
+                                    let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                    match facet::decode_webp_bgra(&payload[8..]) {
+                                        Some(px) => EngineMsg::Image(key, Arc::new(px)),
+                                        None => {
+                                            log(&format!("image {key:x}: undecodable WebP"));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                KIND_FONT_DATA if payload.len() > 32 => {
+                                    let hash: [u8; 32] = payload[..32].try_into().unwrap();
+                                    fonts.store(hash, payload[32..].to_vec());
+                                    continue;
+                                }
+                                KIND_FONT if payload.len() >= 40 => {
+                                    let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                    let hash: [u8; 32] = payload[8..40].try_into().unwrap();
+                                    match fonts.get(&hash) {
+                                        Some(data) => {
+                                            predict::note_font(&data);
+                                            EngineMsg::Font(id, data)
+                                        }
+                                        None => {
+                                            log(&format!("font {id}: not cached and not sent by the server"));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                KIND_EVENT => {
+                                    let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+                                    let ev = match v["t"].as_str().unwrap_or("") {
+                                        "title" | "popups" | "log" | "replay" | "live" | "echo" => {
+                                            if let Some(q) = v["q"].as_u64().filter(|_| v["t"] == "echo") {
+                                                INPUT_TIMES.echoed(q);
+                                            }
+                                            EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
+                                        }
+                                        "clip" => {
+                                            let _ = proxy.send_event(UserEvent::Clip(clip::from_json(&v)));
+                                            continue;
+                                        }
+                                        "cursor" => {
+                                            let _ = proxy.send_event(UserEvent::Cursor(v["c"].as_u64().unwrap_or(0) as u32));
+                                            continue;
+                                        }
+                                        "caret" => {
+                                            let n = |k: &str| v[k].as_f64();
+                                            let rect = n("x").zip(n("y")).zip(n("w").zip(n("h"))).map(|((x, y), (w, h))| (x, y, w, h));
+                                            let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v)));
+                                            continue;
+                                        }
+                                        "pick" => {
+                                            let _ = proxy.send_event(UserEvent::Pick(v));
+                                            continue;
+                                        }
+                                        "fullscreen" => {
+                                            let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
+                                            continue;
+                                        }
+                                        "access" => {
+                                            let _ = proxy.send_event(UserEvent::Access(v["access"].as_str().unwrap_or("").into()));
+                                            continue;
+                                        }
+                                        "pong" => {
+                                            if let Some(rtt) = v["id"].as_u64().and_then(|id| pings.answered(id)) {
+                                                facet::RTT_MS.store(rtt.as_millis() as u64, Ordering::Relaxed);
+                                                if let Some(ts) = v["ts"].as_u64() {
+                                                    clock_sample(ts, rtt);
+                                                }
+                                                let _ = proxy.send_event(UserEvent::Latency(Some(rtt)));
+                                            }
+                                            continue;
+                                        }
+                                        "error" => {
+                                            *fatal.lock().unwrap() = Some(v["s"].as_str().unwrap_or("server error").into());
+                                            return Ok(());
+                                        }
+                                        _ => continue, // "ping" and events of newer servers
+                                    };
+                                    ev
+                                }
+                                KIND_AUDIO => {
+                                    if let Some(a) = &audio {
+                                        a.push(payload);
+                                    }
+                                    continue;
+                                }
+                                KIND_VIDEO => {
+                                    match videos.handle(&payload, || {
+                                        outbox.send(&json!({"t": "keyframe"}));
+                                    }) {
+                                        Some(planes) => EngineMsg::Video(planes),
+                                        None => continue,
+                                    }
+                                }
+                                KIND_FILE => {
+                                    if let Some(path) = downloads.handle(&payload) {
+                                        let _ = proxy.send_event(UserEvent::Downloaded(path));
+                                    }
+                                    continue;
+                                }
+                                _ => continue,
+                            };
+                            if matches!(msg, EngineMsg::Record(_)) {
+                                if !backlog.wait_for_room(&alive) {
+                                    return Ok(());
+                                }
+                                backlog.handed();
+                            }
+                            if tx.send(msg).is_err() {
                                 return Ok(());
                             }
-                            backlog.handed();
                         }
-                        if tx.send(msg).is_err() {
-                            return Ok(());
-                        }
-                    }
                     }
                 })();
                 let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));
@@ -884,7 +953,8 @@ fn engine(
                 .collect();
             let shown_doc = main.filter(|_| base.is_some());
             let p = facet::Place { scale: place.scale, ox: place.ox, oy: place.oy };
-            if let Err(e) = session.compose(w, h, BACKGROUND, shown_doc, p, &layers) {
+            let overlay = SCREEN.overlay.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Err(e) = session.compose(w, h, BACKGROUND, shown_doc, p, &layers, overlay.as_ref()) {
                 if !std::mem::replace(&mut compose_failed, true) {
                     log(&format!("presenting failed: {e}"));
                 }
@@ -1148,15 +1218,17 @@ struct Input {
 }
 
 impl Input {
-    fn send(&mut self, mut v: serde_json::Value) {
+    /// Sends an input event; its number if it is numbered (see `InputTimes`).
+    fn send(&mut self, mut v: serde_json::Value) -> Option<u64> {
         if self.view_only {
-            return;
+            return None;
         }
         // Input the page sees is numbered, to measure input to photon.
         if matches!(v["t"].as_str(), Some("mm" | "md" | "mu" | "wh" | "kd" | "ku" | "text")) && self.outbox.connected() {
             v["q"] = INPUT_TIMES.sent().into();
         }
         self.outbox.send(&v);
+        v["q"].as_u64()
     }
 
     fn mods(&self) -> u32 {
@@ -1328,6 +1400,8 @@ struct App {
     /// method's candidate window was last put (window pixels).
     caret: Option<(f64, f64, f64, f64)>,
     caret_notes: u32,
+    /// Typing drawn before the page shows it.
+    typing: Typing,
     ime_area: Option<(i32, i32, u32, u32)>,
     /// Input to photon (see `InputTimes`), and the samples' scratch space.
     input_latency: InputLatency,
@@ -1612,13 +1686,18 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::Caret(rect) => {
+            UserEvent::Caret(rect, style) => {
                 if rect.is_some() && self.caret.is_none() && self.caret_notes < 3 {
                     self.caret_notes += 1;
                     log(&format!("caret in a text field at {rect:?}: input method window follows it"));
                 }
                 self.caret = rect;
+                if rect.is_none() || style.is_none() {
+                    self.typing.clear();
+                }
+                self.typing.style = style;
                 self.place_ime();
+                self.show_typing();
             }
             UserEvent::Cursor(c) => match cursor_icon(c) {
                 Some(icon) => {
@@ -1702,6 +1781,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.input.mouse("mm", 0, 0);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed && !self.typing.preds.is_empty() {
+                    self.typing.clear();
+                    self.show_typing();
+                }
                 let (b, bit) = match button {
                     MouseButton::Left => (0, 1),
                     MouseButton::Middle => (1, 4),
@@ -1824,12 +1907,25 @@ impl ApplicationHandler<UserEvent> for App {
                     self.input.key_note(|| format!("key up {key} ({code}) not forwarded: not down in the browser"));
                     return;
                 }
-                self.input.send(json!({
+                let q = self.input.send(json!({
                     "t": if down { "kd" } else { "ku" },
                     "key": key,
                     "code": code,
                     "rep": event.repeat,
                 }));
+                if down {
+                    // A character typed into a text field is drawn right
+                    // away (see `predict`); any other key ends the guesses.
+                    let m = self.input.modifiers;
+                    let plain = !(m.control_key() || m.alt_key() || m.super_key());
+                    match (&event.text, q) {
+                        (Some(t), Some(q)) if plain && !t.chars().any(char::is_control) && !matches!(event.logical_key, Key::Named(_)) => {
+                            self.typing.typed(q, t.to_string());
+                        }
+                        _ => self.typing.clear(),
+                    }
+                    self.show_typing();
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 // Some platforms report plain typing both as a key and as a
@@ -1969,6 +2065,9 @@ impl App {
                 let p = Placement::fit((w, h), (f.width as usize, f.height as usize));
                 self.input.placement = p;
                 blit(&mut buf, w, h, f, p);
+                if let Some(o) = self.typing.overlay.as_ref().filter(|_| p.scale == 1.0) {
+                    predict::blend(&mut buf, w, h, o, p.ox as i32 + o.x, p.oy as i32 + o.y);
+                }
             }
             None => buf.fill(BACKGROUND),
         }
@@ -1981,12 +2080,41 @@ impl App {
     fn after_present(&mut self) {
         // The picture may have moved or been scaled.
         self.place_ime();
+        // Typing the page now shows needs no guess any more.
+        if self.typing.presented(INPUT_TIMES.shown.load(Ordering::SeqCst)) {
+            self.show_typing();
+        }
         INPUT_TIMES.presented(&mut self.presented);
         if !self.presented.is_empty() {
             self.input_latency.add(&self.presented);
             self.presented.clear();
         }
         self.refresh_input_latency(false);
+    }
+
+    /// Redraws the typing guesses (see `predict`) at the caret.
+    fn show_typing(&mut self) {
+        let overlay = match (&self.typing.style, self.caret) {
+            (Some(st), Some((x, y, _, h))) if !self.typing.preds.is_empty() => {
+                let text: String = self.typing.preds.iter().map(|p| p.1.as_str()).collect();
+                predict::render(st, &text, x, y, h)
+            }
+            _ => None,
+        };
+        if overlay.is_none() && !self.typing.preds.is_empty() {
+            // Cannot draw it like the page would: guess nothing.
+            self.typing.clear();
+        }
+        if overlay == self.typing.overlay {
+            return;
+        }
+        self.typing.overlay = overlay.clone();
+        *SCREEN.overlay.lock().unwrap_or_else(|e| e.into_inner()) = overlay;
+        if SCREEN.presents.load(Ordering::SeqCst) {
+            SCREEN.repaint();
+        } else if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 
     /// Puts the input method's candidate window at the browser's caret
@@ -2149,6 +2277,7 @@ fn main() {
         picture_age: None,
         caret: None,
         caret_notes: 0,
+        typing: Typing::default(),
         ime_area: None,
         input_latency: InputLatency::default(),
         presented: Vec::new(),

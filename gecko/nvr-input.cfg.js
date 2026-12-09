@@ -86,8 +86,82 @@
   let caretFocus = false;
   let caretPending = false;
   let lastCaret = "";
+  let caretWin = null;
+  // The focused text field's font, for the client's local echo of typing
+  // (it draws typed characters with the page's own font file until the
+  // page shows them). Read by a frame script in the content process (from
+  // a data: URI, so nothing is read from disk there): its listener is on
+  // the frame's chrome event handler and it sees the page through Xrays,
+  // so pages cannot notice it.
+  let caretFont = null;
+  let fontSeen = false;
+  const FONT_SCRIPT = `let last = "";
+function report(e) {
+  const el = e.target;
+  const doc = el && el.ownerDocument;
+  const w = doc && doc.defaultView;
+  if (!w) {
+    return;
+  }
+  const field = el.localName === "textarea" ||
+    (el.localName === "input" && /^(text|search|url|email|tel|number|)$/.test(el.type || "")) ||
+    el.isContentEditable;
+  let font = null;
+  if (field) {
+    const cs = w.getComputedStyle(el);
+    const plain = cs.textTransform === "none" && (cs.letterSpacing === "normal" || cs.letterSpacing === "0px") &&
+      cs.direction === "ltr" && cs.writingMode.startsWith("horizontal") && cs.webkitTextSecurity !== "disc";
+    if (plain) {
+      // The face the field's text is drawn with, which names the font file
+      // (the family may be generic, such as monospace).
+      let family = cs.fontFamily;
+      try {
+        const root = el.isContentEditable ? el : el.editor && el.editor.rootElement;
+        if (root) {
+          const r = doc.createRange();
+          r.selectNodeContents(root);
+          const used = InspectorUtils.getUsedFontFaces(r, 1);
+          if (used.length) {
+            family = JSON.stringify(used[0].CSSFamilyName) + ", " + family;
+          }
+        }
+      } catch (x) {}
+      font = {
+        family, size: parseFloat(cs.fontSize), weight: parseInt(cs.fontWeight, 10) || 400,
+        italic: cs.fontStyle !== "normal", color: cs.color, background: cs.backgroundColor,
+        dpr: w.devicePixelRatio,
+      };
+    }
+  }
+  const json = JSON.stringify(font);
+  if (e.type === "focusin" || json !== last) {
+    last = json;
+    sendAsyncMessage("FacetFont", font);
+  }
+}
+addEventListener("focusin", report, true);
+addEventListener("input", report, true);`;
+  let fontScript = false;
+  function loadFontScript() {
+    if (fontScript) {
+      return;
+    }
+    fontScript = true;
+    Services.mm.addMessageListener("FacetFont", m => {
+      caretFont = m.data || null;
+      if (caretFont && !fontSeen) {
+        fontSeen = true;
+        send({ t: "log", s: "font script: text field font " + caretFont.family + " " + caretFont.size + "px" });
+      }
+      if (caretWin) {
+        caretChanged(caretWin, caretFocus);
+      }
+    });
+    Services.mm.loadFrameScript("data:application/javascript;charset=utf-8," + encodeURIComponent(FONT_SCRIPT), true);
+  }
   function caretChanged(win, focused) {
     caretFocus = focused;
+    caretWin = win;
     if (caretPending) {
       return;
     }
@@ -115,10 +189,11 @@
         }
       }
     }
-    const json = JSON.stringify(rect);
+    const font = rect && caretFont ? caretFont : undefined;
+    const json = JSON.stringify([rect, font]);
     if (json !== lastCaret) {
       lastCaret = json;
-      send(rect ? { t: "caret", ...rect } : { t: "caret" });
+      send(rect ? { t: "caret", ...rect, font } : { t: "caret" });
     }
   }
 
@@ -710,6 +785,11 @@
       return;
     }
     hooked.add(win);
+    try {
+      loadFontScript();
+    } catch (e) {
+      send({ t: "log", s: "font script: " + e });
+    }
     // Be the window's IME from the start (focus notifications).
     try {
       textInput(win);
