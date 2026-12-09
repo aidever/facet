@@ -30,7 +30,7 @@ jobs:
           cargo test --release -p facet-proto -p facet-server -p facet-client
           cargo test --release -p facet-sdk --all-features
       - name: Build Linux
-        run: cargo build --release -p facet-server -p facet-client
+        run: cargo build --release -p facet-server -p facet-client -p facet-relay
       - name: Replay test (renders a recorded session with WebRender/SWGL)
         run: scripts/replay-test.sh target/release/facet-replay
       - name: Build Windows client (static, no MinGW DLLs)
@@ -40,6 +40,7 @@ jobs:
           v=${GITHUB_REF_NAME#v}
           mkdir -p out
           cp target/release/facet-server out/facet-server-linux-x86_64
+          cp target/release/facet-relay out/facet-relay-linux-x86_64
           tar czf out/facet-client-linux-x86_64.tar.gz -C target/release facet-client
           mkdir -p win && cp target/x86_64-pc-windows-gnu/release/facet-client.exe win/ && cp docs/client-ini-example.ini win/facet-client.ini.example
           (cd win && zip -q ../out/facet-client-windows-x86_64.zip *)

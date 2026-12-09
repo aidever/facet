@@ -250,6 +250,9 @@ pub struct Typing {
     recorded: bool,
     /// `anchor` (a report) may already have made some of `ops`.
     loose: bool,
+    /// Pictures say which input they show (the server sends input echoes;
+    /// browsers without them leave guesses unconfirmed: none are made).
+    echo: bool,
     /// Characters guessed, and how long the page took to show them (ms).
     guessed: u32,
     waits: Vec<u32>,
@@ -383,7 +386,7 @@ impl Typing {
 
     /// An edit made (input number `q`): drawn if it can be.
     pub fn op(&mut self, q: u64, op: Op) {
-        if self.style.is_none() || self.caret.is_none() {
+        if self.style.is_none() || self.caret.is_none() || !self.echo {
             return self.unknown(Some(q));
         }
         self.settle();
@@ -449,6 +452,7 @@ impl Typing {
     /// The picture now shows input up to `shown`: true if what is drawn
     /// changed.
     pub fn presented(&mut self, shown: u64) -> bool {
+        self.echo |= shown > 0;
         while let Some(&(q, at)) = self.typed_at.front() {
             if q > shown {
                 break;
@@ -685,6 +689,24 @@ pub fn blend(buf: &mut [u32], bw: usize, bh: usize, o: &Overlay, x: i32, y: i32)
 mod tests {
     use super::*;
 
+    /// A session whose server sends input echoes.
+    fn typing() -> Typing {
+        Typing { echo: true, ..Default::default() }
+    }
+
+    #[test]
+    fn no_guesses_without_echoes() {
+        let mut t = Typing::default();
+        event(&mut t, "ab|");
+        t.op(1, Op::Insert("c".into()));
+        assert!(!t.active());
+        // The first picture with an echo: guesses once it shows the input.
+        t.presented(1);
+        event(&mut t, "abc|");
+        t.op(2, Op::Insert("d".into()));
+        assert!(t.active());
+    }
+
     #[test]
     fn colors_and_families() {
         assert_eq!(parse_color("rgb(10, 20, 30)"), Some([10, 20, 30]));
@@ -727,7 +749,7 @@ mod tests {
 
     #[test]
     fn browser_catches_up() {
-        let mut t = Typing::default();
+        let mut t = typing();
         event(&mut t, "ab|");
         t.op(1, Op::Insert("c".into()));
         t.op(2, Op::Backspace);
@@ -750,7 +772,7 @@ mod tests {
 
     #[test]
     fn page_does_something_else() {
-        let mut t = Typing::default();
+        let mut t = typing();
         event(&mut t, "ab|");
         t.op(1, Op::Insert("c".into()));
         // Autocomplete: no guess matches, all go.
@@ -774,7 +796,7 @@ mod tests {
 
     #[test]
     fn after_an_unknown_key() {
-        let mut t = Typing::default();
+        let mut t = typing();
         event(&mut t, "ab|");
         // Down: where the caret goes is not guessed.
         t.unknown(Some(1));
@@ -798,7 +820,7 @@ mod tests {
 
     #[test]
     fn recorded_edits_that_show_nothing() {
-        let mut t = Typing::default();
+        let mut t = typing();
         event(&mut t, "Hello|");
         // Down puts the caret at the end already; End then changes nothing,
         // and no picture shows it.
@@ -816,7 +838,7 @@ mod tests {
 
     #[test]
     fn typing_on_through_a_hold() {
-        let mut t = Typing::default();
+        let mut t = typing();
         event(&mut t, "ab|");
         // Enter, then typing faster than pictures come.
         t.unknown(Some(1));
@@ -845,7 +867,7 @@ mod tests {
 
     #[test]
     fn back_to_an_earlier_state() {
-        let mut t = Typing::default();
+        let mut t = typing();
         event(&mut t, "brw|");
         t.op(1, Op::Insert("n".into()));
         t.op(2, Op::Backspace);
@@ -869,7 +891,7 @@ mod tests {
 
     #[test]
     fn guesses_made_before_the_line_is_known() {
-        let mut t = Typing::default();
+        let mut t = typing();
         let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]), field: Some(1) };
         // An empty paragraph: no line.
         t.caret(Some((10.0, 10.0, 1.0, 14.0)), Some(style), None);
@@ -900,7 +922,7 @@ mod tests {
         let Ok(data) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf") else { return };
         note_font(&Arc::new(data));
         let style = Style { families: vec!["dejavu sans mono".into()], size: 16.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]), field: Some(1) };
-        let mut t = Typing::default();
+        let mut t = typing();
         let line = |b: &str, a: &str| Some(Line { before: b.chars().collect(), after: a.chars().collect(), limit: 500.0 });
         // Monospace: each character is the same width.
         t.caret(Some((100.0, 20.0, 1.0, 19.0)), Some(style.clone()), line("abcd", "ef"));
@@ -923,7 +945,7 @@ mod tests {
         assert_eq!(o2.x, o.x);
         assert!(o2.w > o.w);
         // A line too long for the field is left to the page.
-        let mut t = Typing::default();
+        let mut t = typing();
         t.caret(Some((100.0, 20.0, 1.0, 19.0)), Some(style.clone()), Some(Line { before: "abcd".chars().collect(), after: vec![], limit: 3.0 * ch }));
         t.op(2, Op::Insert("e".into()));
         assert!(t.overlay().is_none());
@@ -931,7 +953,7 @@ mod tests {
 
     #[test]
     fn without_lines_only_typing() {
-        let mut t = Typing::default();
+        let mut t = typing();
         let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: None, field: Some(1) };
         t.caret(Some((10.0, 10.0, 1.0, 14.0)), Some(style), None);
         t.op(1, Op::Insert("a".into()));
