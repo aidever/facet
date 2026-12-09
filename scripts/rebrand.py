@@ -3,11 +3,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 """Sets the name the browser shows in its own UI (error pages, settings,
-dialogs) by rewriting the branding strings in browser/omni.ja.
+dialogs) by rewriting the branding strings in browser/omni.ja, and the logo
+and wordmark (new tab page, its tab icon, About) with --images.
 
-    scripts/rebrand.py <browser dir> [--name "Facet"]
+    scripts/rebrand.py <browser dir> [--name "Facet"] [--images gecko/branding]
 
-Only the visible brand strings change; the program, profile and file names
+Only the visible brand changes; the program, profile and file names
 stay, and web pages cannot read any of them (the user agent and the rest of
 the fingerprint come from the profile). Running it again is harmless.
 """
@@ -19,6 +20,8 @@ import tempfile
 import zipfile
 
 BRAND_FILES = re.compile(r"(^|/)branding/brand\.(ftl|dtd|properties)$")
+# chrome://branding/content/, where the images live.
+BRAND_IMAGES = "chrome/browser/content/branding/"
 
 
 def rebrand(text: str, name: str) -> str:
@@ -59,12 +62,20 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("browser", help="directory with the browser program")
     ap.add_argument("--name", default="Facet")
+    ap.add_argument("--images", help="directory whose files replace the branding images of the same names")
     a = ap.parse_args()
     if not re.fullmatch(r"[\w .+-]{1,40}", a.name):
         sys.exit("rebrand: --name: letters, digits, spaces and . + - only")
     omni = os.path.join(a.browser, "browser", "omni.ja")
     if not os.path.isfile(omni):
         sys.exit(f"rebrand: {omni} not found")
+    images = {}
+    if a.images:
+        for n in sorted(os.listdir(a.images)):
+            with open(os.path.join(a.images, n), "rb") as f:
+                images[BRAND_IMAGES + n] = f.read()
+        if not images:
+            sys.exit(f"rebrand: no images in {a.images}")
     changed = []
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(omni), suffix=".tmp")
     os.close(fd)
@@ -77,7 +88,15 @@ def main() -> int:
                     if new != data:
                         changed.append(info.filename)
                         data = new
+                elif info.filename in images:
+                    new = images.pop(info.filename)
+                    if new != data:
+                        changed.append(info.filename)
+                        data = new
                 dst.writestr(info, data, compress_type=info.compress_type)
+        if images:
+            # The browser asks for names that changed: say so, don't guess.
+            sys.exit("rebrand: the browser has no " + ", ".join(sorted(images)))
         if changed:
             st = os.stat(omni)
             os.chmod(tmp, st.st_mode & 0o7777)
