@@ -689,7 +689,10 @@ impl Server {
                     // Latency probe: answered on the view stream ahead of
                     // the pictures still to be sent.
                     if let Some(id) = v["id"].as_u64() {
-                        let pong = serde_json::json!({"t": "pong", "id": id}).to_string();
+                        // With the server's clock, so the client can tell how
+                        // old the pictures it shows are (records carry it too).
+                        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+                        let pong = serde_json::json!({"t": "pong", "id": id, "ts": ts}).to_string();
                         browser.shared.broadcast(Arc::new(frame(KIND_EVENT, pong.as_bytes())), false);
                     }
                 }

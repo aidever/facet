@@ -135,6 +135,8 @@ enum UserEvent {
     /// Measured round trip (input -> server -> view stream), or None when
     /// unknown (disconnected).
     Latency(Option<Duration>),
+    /// How old the pictures shown lately were (median), see `PictureAges`.
+    PictureAge(Duration),
     /// A temporary title status (download finished) expired.
     ClearStatus(String),
     /// What the link's token allows: admin, use or view (watch only).
@@ -416,6 +418,9 @@ fn session(
                                     "pong" => {
                                         if let Some(rtt) = v["id"].as_u64().and_then(|id| pings.answered(id)) {
                                             facet::RTT_MS.store(rtt.as_millis() as u64, Ordering::Relaxed);
+                                            if let Some(ts) = v["ts"].as_u64() {
+                                                clock_sample(ts, rtt);
+                                            }
                                             let _ = proxy.send_event(UserEvent::Latency(Some(rtt)));
                                         }
                                         continue;
@@ -692,6 +697,9 @@ fn engine(
         shown += 1;
         if let Some(t) = built_ns.take() {
             ages.add(t);
+            if let Some(age) = ages.report() {
+                let _ = proxy.send_event(UserEvent::PictureAge(age));
+            }
         }
         let secs = stats_at.elapsed().as_secs_f32();
         if secs >= 10.0 {
@@ -703,20 +711,59 @@ fn engine(
     }
 }
 
+/// The server's wall clock minus ours (ns), from the pong with the shortest
+/// round trip so far (its timestamp is then known best), and that round trip.
+static CLOCK_OFFSET_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static CLOCK_RTT_US: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn wall_ns() -> i128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)
+}
+
+/// A pong stamped `server_ns` by the server came back after `rtt`: the
+/// server stamped it about half a round trip ago.
+fn clock_sample(server_ns: u64, rtt: Duration) {
+    let rtt_us = rtt.as_micros() as u64;
+    // Slightly worse samples still count, so the estimate follows drift.
+    if rtt_us <= CLOCK_RTT_US.load(Ordering::Relaxed).saturating_add(5_000) {
+        let offset = server_ns as i128 - (wall_ns() - rtt.as_nanos() as i128 / 2);
+        CLOCK_OFFSET_NS.store(offset.clamp(i64::MIN as i128, i64::MAX as i128) as i64, Ordering::Relaxed);
+        CLOCK_RTT_US.fetch_min(rtt_us, Ordering::Relaxed);
+    }
+}
+
 /// How old new pictures are when shown: from the browser recording them
-/// to this client publishing them, logged every 30 s. Exact when both run
-/// on one machine, else as good as the clocks agree.
+/// (its wall clock, corrected by `CLOCK_OFFSET_NS`) to this client
+/// publishing them. Logged every 30 s; the median of the last half second
+/// goes to the title.
 #[derive(Default)]
 struct PictureAges {
     ms: Vec<u32>,
     since: Option<Instant>,
+    recent: Vec<u32>,
+    reported: Option<Instant>,
 }
 
 impl PictureAges {
+    /// The median age of the pictures since the last report, every 0.5 s.
+    fn report(&mut self) -> Option<Duration> {
+        let at = *self.reported.get_or_insert_with(Instant::now);
+        if at.elapsed() < Duration::from_millis(500) || self.recent.is_empty() {
+            return None;
+        }
+        self.reported = Some(Instant::now());
+        self.recent.sort_unstable();
+        let m = self.recent[self.recent.len() / 2];
+        self.recent.clear();
+        Some(Duration::from_millis(m as u64))
+    }
+
     fn add(&mut self, recorded_ns: u64) {
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else { return };
+        let server_now = wall_ns() + CLOCK_OFFSET_NS.load(Ordering::Relaxed) as i128;
         let since = *self.since.get_or_insert_with(Instant::now);
-        self.ms.push((now.as_nanos() as u64).saturating_sub(recorded_ns).div_ceil(1_000_000).min(u32::MAX as u64) as u32);
+        let ms = ((server_now - recorded_ns as i128).max(0) / 1_000_000).min(u32::MAX as i128) as u32;
+        self.ms.push(ms);
+        self.recent.push(ms);
         let secs = since.elapsed().as_secs_f64();
         if secs >= 30.0 {
             self.ms.sort_unstable();
@@ -728,7 +775,7 @@ impl PictureAges {
                 self.ms[(n * 95 / 100).min(n - 1)],
                 self.ms[n - 1]
             ));
-            *self = PictureAges::default();
+            (self.ms, self.since) = (Vec::new(), None);
         }
     }
 }
@@ -937,6 +984,8 @@ struct App {
     show_latency: bool,
     latency: Option<Duration>,
     latency_log: LatencyLog,
+    /// How old the pictures shown lately were, and when that was measured.
+    picture_age: Option<(Duration, Instant)>,
 }
 
 fn fmt_latency(d: Duration) -> String {
@@ -1011,6 +1060,15 @@ impl App {
         }
     }
 
+    /// "picture N ms" when pictures arrive noticeably later than a round
+    /// trip (the page draws more than the link or this computer can take,
+    /// and pictures in between are skipped), else nothing.
+    fn picture_text(&self) -> Option<String> {
+        let (age, _) = self.picture_age?;
+        let rtt = self.latency.unwrap_or_default();
+        (age > rtt + Duration::from_millis(100)).then(|| format!("picture {}", fmt_latency(age)))
+    }
+
     fn update_title(&self) {
         let Some(w) = &self.window else { return };
         let page = if self.page_title.is_empty() { APP } else { &self.page_title };
@@ -1032,7 +1090,10 @@ impl App {
         let ms;
         let page = match self.latency.filter(|_| self.show_latency) {
             Some(d) => {
-                ms = format!("{page} · {}", fmt_latency(d));
+                ms = match self.picture_text() {
+                    Some(p) => format!("{page} · {} · {p}", fmt_latency(d)),
+                    None => format!("{page} · {}", fmt_latency(d)),
+                };
                 ms.as_str()
             }
             None => page,
@@ -1151,6 +1212,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_title();
             }
             UserEvent::Latency(d) => {
+                // Pictures stopped coming (a still page): no longer behind.
+                if self.picture_age.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(2)) {
+                    self.picture_age = None;
+                    self.update_title();
+                }
                 // Round to what is shown, so the title changes only when
                 // the text does.
                 let shown = |d: Option<Duration>| d.map(fmt_latency);
@@ -1162,8 +1228,16 @@ impl ApplicationHandler<UserEvent> for App {
                     self.latency_log.add(d);
                 }
             }
+            UserEvent::PictureAge(age) => {
+                let before = self.picture_text();
+                self.picture_age = Some((age, Instant::now()));
+                if self.picture_text() != before {
+                    self.update_title();
+                }
+            }
             UserEvent::Disconnected(why) => {
                 self.latency = None;
+                self.picture_age = None;
                 self.status = Some(format!("reconnecting… ({why})"));
                 self.update_title();
                 self.input.held.clear();
@@ -1635,6 +1709,7 @@ fn main() {
         status: None,
         show_latency,
         latency: None,
+        picture_age: None,
         latency_log: LatencyLog::default(),
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
