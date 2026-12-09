@@ -8,6 +8,7 @@ services:
     stop_grace_period: 30s
     ports:
       - "7878:7878"
+      - "7878:7878/udp"
     environment:
       FACET_OS: windows            # windows | macos | linux
       # FACET_PROXY: http://user:pass@1.2.3.4:8080

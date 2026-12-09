@@ -13,6 +13,8 @@ zstd = "0.13"
 tar = { version = "0.4", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = "0.13"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
 sha2 = "0.10"
 base64 = "0.22"
 opus = "0.3"

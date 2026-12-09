@@ -21,6 +21,7 @@ mod browser;
 mod browsers;
 mod compact;
 mod control;
+mod datagrams;
 mod files;
 mod hub;
 mod images;
@@ -279,6 +280,56 @@ struct Server {
     /// Viewers that report what they have drawn or number their input, by
     /// the session id their view and input hellos share.
     sessions: std::sync::Mutex<HashMap<String, Arc<Session>>>,
+    /// Input connections that also take events as QUIC datagrams.
+    fast: datagrams::Paths,
+}
+
+impl Server {
+    /// Records the client has drawn (a running total, also sent as a
+    /// datagram): its view connection may send more (see `Credit`).
+    fn note_drawn(&self, session: Option<&str>, v: &serde_json::Value, browser: &Browser) {
+        let drawn = session.and_then(|s| self.sessions.lock().unwrap().get(s)?.drawn.clone());
+        if let (Some(d), Some(n)) = (drawn, v["n"].as_u64()) {
+            if let Some(b) = v["busy"].as_u64() {
+                d.busy_us.fetch_max(b, Ordering::Relaxed);
+            }
+            d.records.fetch_max(n, Ordering::Relaxed);
+            browser.shared.notify();
+        }
+    }
+}
+
+impl datagrams::Host for Server {
+    fn input_grant(&self, token: &str) -> Option<String> {
+        self.access.check(token).filter(|g| g.level != Level::View).map(|g| g.id.clone())
+    }
+
+    fn paths(&self) -> &datagrams::Paths {
+        &self.fast
+    }
+
+    fn datagram(&self, session: &str, path: &datagrams::InputPath, data: &[u8]) -> bool {
+        let Some(browser) = &path.browser else { return false };
+        // Drawn reports (running totals) count whenever they come.
+        if !data.contains(&b'\n') {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) {
+                if v["t"] == "drawn" {
+                    self.note_drawn(Some(session), &v, browser);
+                    return true;
+                }
+            }
+        }
+        path.from_datagram(data, |v| {
+            if browser.send_input(v) {
+                if let Some(q) = v["q"].as_u64() {
+                    let echo = self.sessions.lock().unwrap().get(session).and_then(|s| s.echo.clone());
+                    if let Some(e) = echo {
+                        e.injected(q);
+                    }
+                }
+            }
+        })
+    }
 }
 
 /// What a client's input connection tells its view connection.
@@ -449,7 +500,7 @@ impl Server {
             Some("input") if version == PROTOCOL => {
                 let Some(Ok(browser)) = profile.map(|p| self.browsers.find(p)) else { return Ok(()) };
                 tls.sock.set_read_timeout(Some(INPUT_TIMEOUT))?;
-                self.serve_input(&browser, grant.level, tls, session_id(&hello));
+                self.serve_input(&browser, &grant, tls, session_id(&hello));
                 // Keys the client still held (it crashed or was closed
                 // mid-shortcut) must not stay down in the browser.
                 if grant.level != Level::View {
@@ -722,31 +773,35 @@ impl Server {
         result
     }
 
-    fn serve_input(&self, browser: &Browser, level: Level, tls: Tls, session: Option<String>) {
+    fn serve_input(&self, browser: &Arc<Browser>, grant: &Grant, tls: Tls, session: Option<String>) {
+        let level = grant.level;
         // The view connection's `Echo`, looked up on the first numbered event
         // (the view connection registers it; it may come up second).
         let mut echo: Option<Arc<browser::Echo>> = None;
+        // The same events may also come as datagrams (see `datagrams`).
+        let path = session.as_ref().filter(|_| level != Level::View).map(|s| {
+            let p = Arc::new(datagrams::InputPath::new(&grant.id, Some(browser.clone())));
+            self.fast.lock().unwrap().insert(s.clone(), p.clone());
+            p
+        });
         for line in BufReader::new(tls).lines() {
             // A client that crashes resets the connection; that must still
             // reach the cleanup in the caller.
             let Ok(line) = line else { break };
             let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            // Applied in order with the datagrams' copies, once.
+            let _order = match &path {
+                Some(p) => match p.from_connection(&v) {
+                    (true, g) => Some(g),
+                    (false, _) => continue,
+                },
+                None => None,
+            };
             match v["t"].as_str() {
                 None => {}
                 // Watch-only tokens: latency probes, keyframes, drawn reports only.
                 Some(t) if level == Level::View && !matches!(t, "ping" | "keyframe" | "drawn") => {}
-                Some("drawn") => {
-                    // Records the client has drawn (a running total): its
-                    // view connection may send more (see `Credit`).
-                    let drawn = session.as_ref().and_then(|s| self.sessions.lock().unwrap().get(s)?.drawn.clone());
-                    if let (Some(d), Some(n)) = (drawn, v["n"].as_u64()) {
-                        if let Some(b) = v["busy"].as_u64() {
-                            d.busy_us.fetch_max(b, Ordering::Relaxed);
-                        }
-                        d.records.fetch_max(n, Ordering::Relaxed);
-                        browser.shared.notify();
-                    }
-                }
+                Some("drawn") => self.note_drawn(session.as_deref(), &v, browser),
                 Some("ping") => {
                     // Latency probe: answered on the view stream ahead of
                     // the pictures still to be sent.
@@ -778,6 +833,18 @@ impl Server {
                         }
                     }
                 }
+            }
+        }
+        if let (Some(p), Some(s)) = (&path, &session) {
+            p.close();
+            let mut fast = self.fast.lock().unwrap();
+            if fast.get(s).is_some_and(|q| Arc::ptr_eq(p, q)) {
+                fast.remove(s);
+            }
+            drop(fast);
+            let early = p.early.load(Ordering::Relaxed);
+            if early > 0 {
+                eprintln!("facet-server: input: {early} events arrived first as datagrams");
             }
         }
     }
@@ -958,7 +1025,16 @@ fn main() {
         access,
         tls: identity.config,
         sessions: Default::default(),
+        fast: Default::default(),
     });
+    // Input events also as QUIC datagrams, on the same port (UDP).
+    if std::env::var_os("FACET_NO_QUIC").is_none() {
+        let addr = listener.local_addr().unwrap_or_else(|e| die(&format!("listen address: {e}")));
+        match datagrams::start(addr, server.tls.clone(), server.clone()) {
+            Ok(()) => eprintln!("facet-server: listening on {addr} (QUIC, UDP) for input datagrams"),
+            Err(e) => eprintln!("facet-server: no input datagrams: {e}"),
+        }
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let s = server.clone();

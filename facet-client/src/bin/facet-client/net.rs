@@ -4,11 +4,13 @@
 
 //! TLS connections to facet-server (see `facet_sdk::conn`).
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use facet_proto::Link;
+use facet_proto::{input, Link};
 
 pub use facet_sdk::conn::{Tls, CERT_MISMATCH};
 
@@ -29,32 +31,176 @@ pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &
     facet_sdk::conn::connect(link, role, &format!("facet-client {}", env!("CARGO_PKG_VERSION")), read_timeout, extra)
 }
 
-/// The input connection, shared by everything that sends to the browser.
-/// Writes after the connection broke are dropped.
+/// The input connection, shared by everything that sends to the browser,
+/// and its QUIC datagrams (see `facet_proto::input`). Writes after the
+/// connection broke are dropped.
 #[derive(Default)]
-pub struct Outbox(Mutex<Option<Tls>>);
+pub struct Outbox {
+    tcp: Mutex<Option<Tls>>,
+    fast: Mutex<Fast>,
+    /// Bumped with each input connection (datagrams join the current one).
+    generation: AtomicU64,
+}
+
+#[derive(Default)]
+struct Fast {
+    conn: Option<quinn::Connection>,
+    /// Fast events sent lately: repeated in each datagram.
+    recent: VecDeque<(Instant, String)>,
+    /// Barriers sent on the input connection.
+    barriers: u64,
+}
 
 impl Outbox {
     pub fn set(&self, tls: Option<Tls>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = tls;
+        let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = f.conn.take() {
+            c.close(0u32.into(), b"");
+        }
+        *f = Fast::default();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.tcp.lock().unwrap_or_else(|e| e.into_inner()) = tls;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Datagrams for the input connection of `generation` (if still current).
+    pub fn set_datagrams(&self, generation: u64, conn: quinn::Connection) -> bool {
+        let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != self.generation() || !self.connected() {
+            conn.close(0u32.into(), b"");
+            return false;
+        }
+        f.conn = Some(conn);
+        true
     }
 
     pub fn connected(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.tcp.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Sends one message; false if there is no connection.
     pub fn send(&self, v: &serde_json::Value) -> bool {
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tls) = g.as_mut() else { return false };
-        let line = format!("{v}\n");
-        if tls.write_all(line.as_bytes()).and_then(|_| tls.flush()).is_err() {
-            if let Some(mut t) = g.take() {
-                t.conn.send_close_notify();
-                let _ = t.sock.shutdown(std::net::Shutdown::Both);
+        // Held throughout: barriers are counted in the order sent.
+        let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        let t = v["t"].as_str();
+        let numbered = v.get("q").is_some();
+        let fast = numbered && t.is_some_and(input::is_fast);
+        let line = if fast {
+            let mut v = v.clone();
+            v["qb"] = f.barriers.into();
+            v.to_string()
+        } else {
+            if input::is_barrier(t, numbered) {
+                f.barriers += 1;
             }
-            return false;
+            v.to_string()
+        };
+        {
+            let mut g = self.tcp.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tls) = g.as_mut() else { return false };
+            if tls.write_all(format!("{line}\n").as_bytes()).and_then(|_| tls.flush()).is_err() {
+                if let Some(mut t) = g.take() {
+                    t.conn.send_close_notify();
+                    let _ = t.sock.shutdown(std::net::Shutdown::Both);
+                }
+                return false;
+            }
+        }
+        if fast {
+            f.datagram(line);
+        } else if t == Some("drawn") {
+            // Running totals: a copy that comes first does no harm.
+            if let Some(c) = &f.conn {
+                let _ = c.send_datagram(bytes::Bytes::from(line));
+            }
         }
         true
     }
+}
+
+impl Fast {
+    /// Sends `line` with the fast events of the last `REPEAT_MS` that fit.
+    fn datagram(&mut self, line: String) {
+        let Some(conn) = &self.conn else { return };
+        let Some(max) = conn.max_datagram_size() else { return };
+        let now = Instant::now();
+        self.recent.push_back((now, line));
+        while self.recent.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_millis(input::REPEAT_MS)) {
+            self.recent.pop_front();
+        }
+        // Newest first, as many as fit; then oldest first on the wire.
+        let mut size = 0;
+        let mut n = 0;
+        for (_, l) in self.recent.iter().rev() {
+            if size + l.len() + 1 > max {
+                break;
+            }
+            size += l.len() + 1;
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        let lines: Vec<&str> = self.recent.iter().skip(self.recent.len() - n).map(|(_, l)| l.as_str()).collect();
+        if let Err(e) = conn.send_datagram(bytes::Bytes::from(lines.join("\n"))) {
+            if !matches!(e, quinn::SendDatagramError::TooLarge) {
+                self.conn = None;
+            }
+        }
+    }
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("quic")
+            .enable_all()
+            .build()
+            .expect("QUIC runtime")
+    })
+}
+
+/// A QUIC connection for the input datagrams of session `session` (see
+/// `facet_proto::input`); fails fast where UDP does not get through.
+pub fn datagrams(link: &Link, session: &str) -> io::Result<quinn::Connection> {
+    use std::net::ToSocketAddrs;
+    let addr = link
+        .server
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::other(format!("{} has no address", link.server)))?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(facet_sdk::conn::tls_config(link)).map_err(io::Error::other)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    config.transport_config(Arc::new(transport));
+    let mut hello = serde_json::json!({
+        "v": facet_proto::PROTOCOL,
+        "token": link.token,
+        "role": "datagrams",
+        "session": session,
+    });
+    if let Some(p) = &link.profile {
+        hello["profile"] = p.as_str().into();
+    }
+    runtime().block_on(async move {
+        let local: std::net::SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+        let mut endpoint = quinn::Endpoint::client(local)?;
+        endpoint.set_default_client_config(config);
+        let connecting = endpoint.connect(addr, "facet-server").map_err(io::Error::other)?;
+        let conn = tokio::time::timeout(Duration::from_secs(5), connecting)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no QUIC answer (UDP blocked?)"))?
+            .map_err(io::Error::other)?;
+        let mut s = conn.open_uni().await.map_err(io::Error::other)?;
+        s.write_all(format!("{hello}\n").as_bytes()).await.map_err(io::Error::other)?;
+        s.finish().map_err(io::Error::other)?;
+        Ok(conn)
+    })
 }

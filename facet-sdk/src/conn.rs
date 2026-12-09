@@ -70,7 +70,8 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-fn tls_config(link: &Link) -> Arc<rustls::ClientConfig> {
+/// TLS for `link`: the server certificate pinned by its SHA-256.
+pub fn tls_config(link: &Link) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(Pinned { sha256: link.cert.clone(), provider: provider.clone() });
     Arc::new(

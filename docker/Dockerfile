@@ -5,7 +5,7 @@
 # file as facet-server.tar.gz):
 #
 #   docker build -t facet docker/
-#   docker run -d --name facet -p 7878:7878 --shm-size 2g -v facet-data:/var/lib/facet facet
+#   docker run -d --name facet -p 7878:7878 -p 7878:7878/udp --shm-size 2g -v facet-data:/var/lib/facet facet
 #   docker exec facet facet-entrypoint link
 #
 # See docker/README.md for the settings (environment variables).
@@ -48,6 +48,6 @@ ENV HOME=/var/lib/facet \
     FACET_GEOIP=1 \
     FACET_START_URL=https://www.google.com
 VOLUME /var/lib/facet
-EXPOSE 7878
+EXPOSE 7878 7878/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s CMD test -s /var/lib/facet/link.txt && pgrep -x facet-server >/dev/null
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/facet-entrypoint"]

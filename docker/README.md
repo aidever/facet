@@ -7,7 +7,7 @@
 
 ```sh
 docker run -d --name facet --restart unless-stopped --shm-size 2g \
-  -p 7878:7878 -v facet-data:/var/lib/facet \
+  -p 7878:7878 -p 7878:7878/udp -v facet-data:/var/lib/facet \
   -e FACET_OS=windows \
   ghcr.io/aidever/facet:latest
 

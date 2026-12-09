@@ -384,6 +384,18 @@ fn session(
     // Nothing is held down yet, whatever an earlier connection left.
     outbox.send(&json!({"t": "reset"}));
     log("connected");
+    // Pointer and key events also as QUIC datagrams, where UDP gets through.
+    if std::env::var_os("FACET_NO_QUIC").is_none() {
+        let (link, outbox, session_id, generation) = (link.clone(), outbox.clone(), session_id.clone(), outbox.generation());
+        thread::spawn(move || match net::datagrams(&link, &session_id) {
+            Ok(c) => {
+                if outbox.set_datagrams(generation, c) {
+                    log("input datagrams: on (QUIC)");
+                }
+            }
+            Err(e) => log(&format!("input datagrams: off ({e}); input goes over TCP only")),
+        });
+    }
     let _ = proxy.send_event(UserEvent::Connected);
 
     // Pings keep NAT mappings and show the server this client is alive; a

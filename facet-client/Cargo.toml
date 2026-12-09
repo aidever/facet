@@ -32,6 +32,9 @@ softbuffer = "0.4"
 facet-proto = { path = "../facet-proto" }
 facet-sdk = { path = "../facet-sdk", features = ["controller"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+bytes = "1"
 sha2 = "0.10"
 base64 = "0.22"
 dirs = "5"

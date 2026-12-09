@@ -90,7 +90,7 @@ Facet 在 Linux 服务器上运行指纹浏览器，客户端显示的不是视�
 
 ### 1. 安装服务器
 
-需要一台 Linux x86-64 服务器（Debian 12+ / Ubuntu 22.04+）：至少 2 核 4 GB 内存、5 GB 可用磁盘，开放一个 TCP 端口（默认 7878）。每多运行一个浏览器，大约多占 0.5–1.5 GB 内存。
+需要一台 Linux x86-64 服务器（Debian 12+ / Ubuntu 22.04+）：至少 2 核 4 GB 内存、5 GB 可用磁盘，开放一个端口（默认 7878）的 TCP，最好同时开放该端口的 UDP。每多运行一个浏览器，大约多占 0.5–1.5 GB 内存。
 
 ```sh
 # 在服务器上，以 root 身份：
@@ -108,14 +108,14 @@ cd facet-server-2.1.5
 facet://3f9c…@203.0.113.7:7878?cert=5be1…
 ```
 
-> 云服务器请在安全组/防火墙中放行该 TCP 端口（已启用的 ufw 会自动放行）。
+> 云服务器请在安全组/防火墙中放行该端口的 TCP 和 UDP（已启用的 ufw 会自动放行）。UDP 用来以 QUIC 数据报发送鼠标和键盘事件：丢包时输入不必等重传。UDP 不通时自动只用 TCP。
 
 <details>
 <summary>用 Docker 运行</summary>
 
 ```sh
 docker run -d --name facet --restart unless-stopped --shm-size 2g \
-  -p 7878:7878 -v facet-data:/var/lib/facet \
+  -p 7878:7878 -p 7878:7878/udp -v facet-data:/var/lib/facet \
   ghcr.io/aidever/facet:latest
 docker logs -f facet                       # 首次启动生成指纹，看到 "browser is streaming" 即就绪
 docker exec facet facet-entrypoint link    # 客户端链接

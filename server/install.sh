@@ -171,6 +171,8 @@ systemctl restart facet
 
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
   ufw allow "${port}/tcp" >/dev/null && say "opened port $port/tcp in ufw"
+  # Input events as QUIC datagrams (optional: clients fall back to TCP).
+  ufw allow "${port}/udp" >/dev/null && say "opened port $port/udp in ufw"
 fi
 
 say "waiting for the server"

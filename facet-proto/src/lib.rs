@@ -38,6 +38,7 @@
 //!     keeps only as many pictures on the way as it can draw over a round
 //!     trip and merges the rest.
 //!   - `"xor"`: the server may send records as `KIND_RECORD_XOR`.
+//! - **input datagrams** (QUIC on the same port, UDP): see [`input`].
 //!   - `"echo"`: the client numbers its input events (`"q"`, increasing);
 //!     the view stream says which ones the pictures reflect with
 //!     `{"t":"echo","q":n}`, sent ahead of the record that shows the page's
@@ -78,6 +79,7 @@ pub const KIND_FONT_DATA: u8 = 7;
 /// than the record itself.
 pub const KIND_RECORD_XOR: u8 = 8;
 
+pub mod input;
 pub mod video;
 pub mod xor;
 
