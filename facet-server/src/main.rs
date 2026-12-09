@@ -64,6 +64,25 @@ const COALESCE_AFTER: Duration = Duration::from_millis(100);
 const FRAME_BUDGET: Duration = Duration::from_millis(33);
 /// About how much zstd shrinks log frames on the wire.
 const WIRE_RATIO: usize = 4;
+/// A joining viewer's replay longer than this many log frames is compacted
+/// first, unless more than `REPLAY_MERGE_MAX` bytes are stored (then the
+/// work would outweigh the wait; the background compaction keeps logs below
+/// that most of the time).
+const REPLAY_MERGE_MIN: usize = 16;
+const REPLAY_MERGE_MAX: usize = 64 << 20;
+
+/// A joining viewer's replay (stored log frames and sealed segments) as the
+/// few frames that give the same picture.
+fn compact_replay(log: &[Out]) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut c = compact::Compactor::default();
+    for o in log {
+        match o {
+            Out::Raw(f) => c.frame(f)?,
+            Out::Sealed(z) => c.frames(&zstd::decode_all(&z[..])?)?,
+        }
+    }
+    Ok(c.finish())
+}
 
 /// Whether to merge `log` (what a live viewer is about to get) into the
 /// newest state: it holds pictures that would be outdated on arrival.
@@ -253,6 +272,51 @@ struct Server {
     uploads: files::Uploads,
     access: Arc<Access>,
     tls: Arc<rustls::ServerConfig>,
+    /// Viewers that report what they have drawn, by the session id their
+    /// view and input hellos share: records drawn so far (see `Credit`).
+    sessions: std::sync::Mutex<HashMap<String, Arc<AtomicU64>>>,
+}
+
+/// A client session id from a hello (random, chosen by the client).
+fn session_id(hello: &serde_json::Value) -> Option<String> {
+    hello["session"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).map(str::to_owned)
+}
+
+/// Records a viewer that reports what it has drawn may have on the way
+/// (sent, not drawn yet): enough to keep it busy over a round trip, no
+/// more. Pictures beyond that wait on the server, where they are merged
+/// into the newest one, instead of in socket buffers, where they only age.
+struct Credit {
+    drawn: Arc<AtomicU64>,
+    /// Records drawn per second (moving average) and the last sample.
+    rate: f64,
+    at: Instant,
+    seen: u64,
+}
+
+impl Credit {
+    const MIN: u64 = 2;
+    const MAX: u64 = 32;
+
+    fn new(drawn: Arc<AtomicU64>) -> Self {
+        Credit { drawn, rate: 0.0, at: Instant::now(), seen: 0 }
+    }
+
+    fn drawn(&self) -> u64 {
+        self.drawn.load(Ordering::Relaxed)
+    }
+
+    /// How many records may be on the way at round trip time `rtt`.
+    fn limit(&mut self, rtt: Duration) -> u64 {
+        let (now, d) = (Instant::now(), self.drawn());
+        let dt = now.duration_since(self.at).as_secs_f64();
+        if dt >= 0.25 {
+            let r = d.saturating_sub(self.seen) as f64 / dt;
+            self.rate = if self.seen == 0 { r } else { 0.7 * self.rate + 0.3 * r };
+            (self.at, self.seen) = (now, d);
+        }
+        ((self.rate * rtt.as_secs_f64() * 1.25).ceil() as u64 + 1).clamp(Self::MIN, Self::MAX)
+    }
 }
 
 type Tls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
@@ -308,7 +372,18 @@ impl Server {
                     .flatten()
                     .filter_map(|h| parse_hash(h.as_str()?))
                     .collect();
-                let r = self.serve_view(&browser, &grant, tls, have);
+                // A client that reports what it has drawn gets flow control.
+                let reports = hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == "drawn"));
+                let session = session_id(&hello).filter(|_| reports);
+                let drawn = session.as_ref().map(|s| {
+                    let d = Arc::new(AtomicU64::new(0));
+                    self.sessions.lock().unwrap().insert(s.clone(), d.clone());
+                    d
+                });
+                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new));
+                if let Some(s) = &session {
+                    self.sessions.lock().unwrap().remove(s);
+                }
                 eprintln!("facet-server: {peer}: viewer disconnected");
                 r
             }
@@ -333,7 +408,7 @@ impl Server {
             Some("input") if version == PROTOCOL => {
                 let Some(Ok(browser)) = profile.map(|p| self.browsers.find(p)) else { return Ok(()) };
                 tls.sock.set_read_timeout(Some(INPUT_TIMEOUT))?;
-                self.serve_input(&browser, grant.level, tls);
+                self.serve_input(&browser, grant.level, tls, session_id(&hello));
                 // Keys the client still held (it crashed or was closed
                 // mid-shortcut) must not stay down in the browser.
                 if grant.level != Level::View {
@@ -345,7 +420,14 @@ impl Server {
         }
     }
 
-    fn serve_view(&self, browser: &Browser, grant: &Grant, tls: Tls, mut sent_fonts: HashSet<[u8; 32]>) -> std::io::Result<()> {
+    fn serve_view(
+        &self,
+        browser: &Browser,
+        grant: &Grant,
+        tls: Tls,
+        mut sent_fonts: HashSet<[u8; 32]>,
+        mut credit: Option<Credit>,
+    ) -> std::io::Result<()> {
         let shared = &browser.shared;
         let mut hub = shared.lock();
         if hub.truncated {
@@ -400,6 +482,10 @@ impl Server {
             // Log frames of the last round that were not written because
             // newer ones came in: merged with those (see below).
             let mut carry: Vec<Frame> = Vec::new();
+            // Live records written to this viewer (its drawn reports count
+            // the records after "live" the same way).
+            let mut sent_records = 0u64;
+            let mut rtt = Duration::from_millis(50);
             loop {
                 let mut first: Vec<Frame> = Vec::new();
                 let mut log: Vec<Out> = Vec::new();
@@ -413,11 +499,16 @@ impl Server {
                             return Ok(()); // the browser restarted; the client reconnects
                         }
                         let from = next;
-                        match hub.read_from(next, &mut log) {
-                            Some(end) => next = end,
-                            None => {
-                                eprintln!("facet-server: viewer {id} fell behind the replay log; disconnecting");
-                                return Ok(());
+                        // Live, with enough on the way: pictures wait here.
+                        let held = live_sent
+                            && credit.as_mut().is_some_and(|c| sent_records.saturating_sub(c.drawn()) >= c.limit(rtt));
+                        if !held {
+                            match hub.read_from(next, &mut log) {
+                                Some(end) => next = end,
+                                None => {
+                                    eprintln!("facet-server: viewer {id} fell behind the replay log; disconnecting");
+                                    return Ok(());
+                                }
                             }
                         }
                         if let Some(v) = hub.viewers.get_mut(&id) {
@@ -426,7 +517,7 @@ impl Server {
                             media.extend(v.live.drain(..));
                             media.extend(v.video.drain(..));
                         }
-                        if !log.is_empty() || !first.is_empty() || !media.is_empty() || !carry.is_empty() {
+                        if !log.is_empty() || !first.is_empty() || !media.is_empty() || (!carry.is_empty() && !held) {
                             lag = if carry.is_empty() { hub.lag(from) } else { Some(COALESCE_AFTER) };
                             break;
                         }
@@ -435,7 +526,10 @@ impl Server {
                             lag = None;
                             break;
                         }
-                        hub = shared.wait(hub, deadline - Instant::now());
+                        // Held: drawn reports wake this up (and a lost one
+                        // must not stall the viewer for long).
+                        let wait = if held { Duration::from_millis(100) } else { deadline - Instant::now() };
+                        hub = shared.wait(hub, wait.min(deadline - Instant::now()));
                     }
                 }
                 if !carry.is_empty() {
@@ -444,9 +538,31 @@ impl Server {
                     log = all;
                 }
 
+                // Joining: the past as the few records that give the current
+                // picture, not every transaction since the browser started
+                // (which the client would have to apply one by one).
+                let stored: usize = log.iter().map(|o| match o {
+                    Out::Raw(f) | Out::Sealed(f) => f.len(),
+                }).sum();
+                if coalesce && !live_sent && log.len() > REPLAY_MERGE_MIN && stored <= REPLAY_MERGE_MAX {
+                    let t = Instant::now();
+                    match compact_replay(&log) {
+                        Ok(frames) => {
+                            eprintln!(
+                                "facet-server: viewer {id}: replay of {} log frames ({} KiB stored) sent as {} in {} ms",
+                                log.len(),
+                                stored >> 10,
+                                frames.len(),
+                                t.elapsed().as_millis()
+                            );
+                            log = frames.into_iter().map(|f| Out::Raw(Arc::new(f))).collect();
+                        }
+                        Err(e) => eprintln!("facet-server: viewer {id}: compacting its replay: {e}"),
+                    }
+                }
                 // Behind: send the newest picture instead of every one in between.
                 let info = netinfo::tcp_info(fd);
-                if coalesce && should_coalesce(&log, lag, info.as_ref()) {
+                if coalesce && live_sent && should_coalesce(&log, lag, info.as_ref()) {
                     let t = Instant::now();
                     let raw: Vec<&Frame> = log.iter().filter_map(|o| if let Out::Raw(f) = o { Some(f) } else { None }).collect();
                     let mut c = compact::Compactor::delta();
@@ -466,6 +582,9 @@ impl Server {
                 }
                 if let Some(i) = &info {
                     stats.tcp(i);
+                    if !i.rtt.is_zero() {
+                        rtt = i.rtt;
+                    }
                     if let Some(v) = netinfo::lowat_for(i) {
                         if v.abs_diff(lowat) > lowat / 4 {
                             lowat = v;
@@ -504,6 +623,8 @@ impl Server {
                     let record = match &o {
                         Out::Raw(f) => {
                             w.raw(f)?;
+                            // Live records only: the client counts from "live" on.
+                            sent_records += (live_sent && f[0] == KIND_RECORD) as u64;
                             f[0] == KIND_RECORD
                         }
                         Out::Sealed(z) => {
@@ -545,7 +666,7 @@ impl Server {
         result
     }
 
-    fn serve_input(&self, browser: &Browser, level: Level, tls: Tls) {
+    fn serve_input(&self, browser: &Browser, level: Level, tls: Tls, session: Option<String>) {
         for line in BufReader::new(tls).lines() {
             // A client that crashes resets the connection; that must still
             // reach the cleanup in the caller.
@@ -553,12 +674,20 @@ impl Server {
             let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
             match v["t"].as_str() {
                 None => {}
-                // Watch-only tokens: latency probes and keyframes only.
-                Some(t) if level == Level::View && !matches!(t, "ping" | "keyframe") => {}
+                // Watch-only tokens: latency probes, keyframes, drawn reports only.
+                Some(t) if level == Level::View && !matches!(t, "ping" | "keyframe" | "drawn") => {}
+                Some("drawn") => {
+                    // Records the client has drawn (a running total): its
+                    // view connection may send more (see `Credit`).
+                    let drawn = session.as_ref().and_then(|s| self.sessions.lock().unwrap().get(s).cloned());
+                    if let (Some(d), Some(n)) = (drawn, v["n"].as_u64()) {
+                        d.fetch_max(n, Ordering::Relaxed);
+                        browser.shared.notify();
+                    }
+                }
                 Some("ping") => {
-                    // Latency probe: answered on the view stream, behind
-                    // whatever the viewers still have to receive, so the
-                    // client measures input -> picture, not just the network.
+                    // Latency probe: answered on the view stream ahead of
+                    // the pictures still to be sent.
                     if let Some(id) = v["id"].as_u64() {
                         let pong = serde_json::json!({"t": "pong", "id": id}).to_string();
                         browser.shared.broadcast(Arc::new(frame(KIND_EVENT, pong.as_bytes())), false);
@@ -749,7 +878,14 @@ fn main() {
         transfers: profiledata::Transfers::new(args.state.join("xfer")),
     });
 
-    let server = Arc::new(Server { browsers, control, uploads: files::Uploads::new(args.state.join("uploads")), access, tls: identity.config });
+    let server = Arc::new(Server {
+        browsers,
+        control,
+        uploads: files::Uploads::new(args.state.join("uploads")),
+        access,
+        tls: identity.config,
+        sessions: Default::default(),
+    });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let s = server.clone();
@@ -859,6 +995,23 @@ mod view_tests {
         zstd::stream::read::Decoder::new(&bytes[..]).unwrap().read_to_end(&mut out).unwrap();
         assert_eq!(out.len(), 2 * block.len());
         assert!(out[block.len()..] == block[..]);
+    }
+
+    #[test]
+    fn credit_covers_a_round_trip_of_drawing() {
+        let drawn = Arc::new(AtomicU64::new(0));
+        let mut c = Credit::new(drawn.clone());
+        // Nothing measured yet: the minimum.
+        assert_eq!(c.limit(Duration::from_millis(150)), Credit::MIN);
+        // 60 records/s drawn over a 150 ms round trip: ~9 + 1 on the way.
+        c.at -= Duration::from_secs(1);
+        drawn.store(60, Ordering::Relaxed);
+        assert_eq!(c.limit(Duration::from_millis(150)), (60.0f64 * 0.150 * 1.25).ceil() as u64 + 1);
+        // A slow client keeps few on the way; a huge round trip is capped.
+        c.rate = 2.0;
+        assert_eq!(c.limit(Duration::from_millis(100)), Credit::MIN);
+        c.rate = 1000.0;
+        assert_eq!(c.limit(Duration::from_secs(1)), Credit::MAX);
     }
 
     fn rec(n: usize) -> Out {

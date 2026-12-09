@@ -13,8 +13,17 @@ use facet_proto::Link;
 pub use facet_sdk::conn::{Tls, CERT_MISMATCH};
 
 /// Opens a connection in `role` ("view" or "input") and sends the hello.
-pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String]) -> io::Result<Tls> {
-    let extra = if fonts.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "fonts": fonts }) };
+/// Both connections of a session carry its id; the view says it reports
+/// the records it has drawn (on the input connection), so the server keeps
+/// pictures it has not sent yet where it can merge them.
+pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String], session: &str) -> io::Result<Tls> {
+    let mut extra = serde_json::json!({ "session": session });
+    if role == "view" {
+        extra["caps"] = serde_json::json!(["drawn"]);
+    }
+    if !fonts.is_empty() {
+        extra["fonts"] = serde_json::json!(fonts);
+    }
     facet_sdk::conn::connect(link, role, &format!("facet-client {}", env!("CARGO_PKG_VERSION")), read_timeout, extra)
 }
 

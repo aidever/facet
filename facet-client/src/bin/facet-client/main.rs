@@ -65,10 +65,25 @@ const MAC: bool = cfg!(target_os = "macos");
 const VIEW_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Records the network thread may hand the engine ahead of what it has
-/// drawn. Beyond that it stops reading, the connection's window fills up
-/// and the server merges what piles up into the newest picture, so a slow
-/// client shows fewer pictures instead of older ones.
-const MAX_PENDING_RECORDS: usize = 8;
+/// drawn (a record counts until WebRender has built its frame and the
+/// engine has drawn it). Beyond that it stops reading, the connection's
+/// window fills up and the server merges what piles up into the newest
+/// picture, so a slow client shows fewer pictures instead of older ones.
+/// Each record may hold a whole display list, and WebRender builds them one
+/// after the other, so few may wait.
+const MAX_PENDING_RECORDS: usize = 2;
+/// A document whose frame does not come this long after its records (in
+/// case WebRender built one frame for several) no longer holds them back.
+const BUILD_STALL: Duration = Duration::from_millis(250);
+
+/// A random number for session ids: std's random hash keys, mixed with the time.
+fn rand_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u32(std::process::id());
+    h.finish()
+}
 
 /// Records handed to the engine and not yet drawn (see `MAX_PENDING_RECORDS`).
 #[derive(Default)]
@@ -254,7 +269,8 @@ fn session(
     };
     log(&format!("connecting to {}", link.server));
     let mut fonts = fontcache::FontCache::open();
-    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed()) {
+    let session_id = format!("{:016x}", rand_u64());
+    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed(), &session_id) {
         Ok(v) => v,
         Err(e) => return classify(e),
     };
@@ -273,7 +289,7 @@ fn session(
             _ => classify(e),
         };
     }
-    let input = match net::connect(link, "input", None, &[]) {
+    let input = match net::connect(link, "input", None, &[], &session_id) {
         Ok(i) => i,
         Err(e) => return classify(e),
     };
@@ -449,7 +465,7 @@ fn session(
             })
             .unwrap_or_else(|e| fail(format!("network thread: {e}")));
     }
-    let why = engine(tx, rx, proxy, latest, &backlog);
+    let why = engine(tx, rx, proxy, latest, &backlog, outbox);
     alive.store(false, Ordering::Relaxed);
     let _ = view_sock.shutdown(std::net::Shutdown::Both);
     if let Some(msg) = fatal.lock().unwrap().take() {
@@ -466,10 +482,18 @@ fn engine(
     proxy: &EventLoopProxy<UserEvent>,
     latest: &Arc<Mutex<Option<Frame>>>,
     backlog: &Backlog,
+    outbox: &Outbox,
 ) -> String {
+    // Live records drawn (a running total), reported to the server, which
+    // keeps only a round trip's worth of pictures on the way.
+    let mut drawn_live = 0u64;
+    let mut reported = 0u64;
     let mut records = 0usize;
-    // Records applied in the last round, given back once it is drawn.
-    let mut applied = 0usize;
+    // Records applied whose frame WebRender has not built yet, per
+    // document (with when that document last made progress), and records
+    // drawn in the last round, given back to the network thread.
+    let mut building: HashMap<DocumentId, (VecDeque<u64>, Instant)> = HashMap::new();
+    let mut released = 0usize;
     let mut first_frame = true;
     let mut session = Session::new(tx);
     let mut last_view = None;
@@ -484,17 +508,36 @@ fn engine(
     let mut catching_up = false;
     // Video statistics, logged every 10 s while video plays.
     let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
+    // Recording time of the newest record whose frame is built, and how old
+    // the pictures were when shown (records carry the browser's wall clock).
+    let mut built_ns: Option<u64> = None;
+    let mut ages = PictureAges::default();
     loop {
-        // The last round is drawn: the network thread may read on.
-        if applied > 0 {
-            backlog.drawn(applied);
-            applied = 0;
+        for (q, since) in building.values_mut() {
+            if !q.is_empty() && since.elapsed() >= BUILD_STALL {
+                released += q.len();
+                drawn_live += q.len() as u64;
+                q.clear();
+            }
         }
-        let first = if session.scroll_active() {
+        // The last round is drawn: the network thread may read on, the
+        // server may send more.
+        if released > 0 {
+            backlog.drawn(released);
+            released = 0;
+        }
+        if drawn_live != reported {
+            reported = drawn_live;
+            outbox.send(&json!({"t": "drawn", "n": drawn_live}));
+        }
+        let waiting = building.values().any(|(q, _)| !q.is_empty());
+        let first = if session.scroll_active() || waiting {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    session.scroll_tick();
+                    if session.scroll_active() {
+                        session.scroll_tick();
+                    }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return "engine stopped".into(),
@@ -515,13 +558,33 @@ fn engine(
             match m {
                 EngineMsg::Record(rec) => {
                     records += 1;
-                    applied += 1;
+                    // The past (replay) is applied as fast as it comes.
+                    if catching_up {
+                        released += 1;
+                    } else if rec.generate_frame {
+                        let b = building.entry(rec.document_id).or_insert_with(|| (VecDeque::new(), Instant::now()));
+                        if b.0.is_empty() {
+                            b.1 = Instant::now();
+                        }
+                        b.0.push_back(rec.time_ns);
+                    } else {
+                        released += 1;
+                        drawn_live += 1;
+                    }
                     if records == 1 {
                         log("first record received");
                     }
                     session.apply(rec)
                 }
                 EngineMsg::FrameReady(doc) => {
+                    if let Some((q, since)) = building.get_mut(&doc) {
+                        if let Some(t) = q.pop_front() {
+                            released += 1;
+                            drawn_live += 1;
+                            *since = Instant::now();
+                            built_ns = Some(built_ns.map_or(t, |b| b.max(t)));
+                        }
+                    }
                     if !dirty.contains(&doc) {
                         dirty.push(doc);
                     }
@@ -627,12 +690,45 @@ fn engine(
         *latest.lock().unwrap() = Some(out);
         let _ = proxy.send_event(UserEvent::Frame);
         shown += 1;
+        if let Some(t) = built_ns.take() {
+            ages.add(t);
+        }
         let secs = stats_at.elapsed().as_secs_f32();
         if secs >= 10.0 {
             if video_in > 0 {
                 log(&format!("video: {:.1} frames/s received, {:.1} frames/s shown", video_in as f32 / secs, shown as f32 / secs));
             }
             (video_in, shown, stats_at) = (0, 0, Instant::now());
+        }
+    }
+}
+
+/// How old new pictures are when shown: from the browser recording them
+/// to this client publishing them, logged every 30 s. Exact when both run
+/// on one machine, else as good as the clocks agree.
+#[derive(Default)]
+struct PictureAges {
+    ms: Vec<u32>,
+    since: Option<Instant>,
+}
+
+impl PictureAges {
+    fn add(&mut self, recorded_ns: u64) {
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else { return };
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.ms.push((now.as_nanos() as u64).saturating_sub(recorded_ns).div_ceil(1_000_000).min(u32::MAX as u64) as u32);
+        let secs = since.elapsed().as_secs_f64();
+        if secs >= 30.0 {
+            self.ms.sort_unstable();
+            let n = self.ms.len();
+            log(&format!(
+                "picture age over {n} pictures ({:.1}/s): median {} ms, p95 {} ms, max {} ms",
+                n as f64 / secs,
+                self.ms[n / 2],
+                self.ms[(n * 95 / 100).min(n - 1)],
+                self.ms[n - 1]
+            ));
+            *self = PictureAges::default();
         }
     }
 }
