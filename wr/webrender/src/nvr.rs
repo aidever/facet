@@ -25,6 +25,9 @@
 //!   of video frames: those leave the record (it keeps a neutral placeholder
 //!   per image key) and follow it as separate `VideoPlane` messages, which
 //!   the server encodes as a video stream (see `VIDEO_FLAG`);
+//! - input: before a record whose transaction shows the result of input
+//!   events (see `note_input`), a message with `INPUT_FLAG` set in its
+//!   length word gives the newest such event's time (u64 LE, wall-clock ns);
 //! - font files are sent once in `Record::font_blobs` and referenced by id;
 //!   platform font options are dropped because their layout differs per OS
 //!   and the receiver rasterizes glyphs with its own platform's backend.
@@ -33,6 +36,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -169,6 +173,20 @@ pub struct VideoPlane {
 }
 
 pub const VIDEO_PLANE_HEADER: usize = 28;
+
+/// Set in a stream length word: the message is an input time (8 bytes, u64
+/// LE wall-clock ns), and the next record shows that input's result.
+pub const INPUT_FLAG: u32 = 0x4000_0000;
+
+/// The newest input not yet written out (0: none).
+static INPUT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The embedder's compositor got a paint that follows input made at
+/// `wall_ns` (Gecko: an eNvrInput composition payload). The next recorded
+/// transaction carries it.
+pub fn note_input(wall_ns: u64) {
+    INPUT_NS.fetch_max(wall_ns, Ordering::Relaxed);
+}
 
 impl VideoPlane {
     pub fn encode(&self) -> Vec<u8> {
@@ -539,7 +557,12 @@ pub(crate) fn record(txn: &mut TransactionMsg, fonts: FontInstanceExtras) {
     let bytes = bincode::serialize(&record).expect("encode NVR record");
     let video = std::mem::take(&mut rec.video_out);
     let out = rec.out.as_mut().unwrap();
-    let mut ok = out.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && out.write_all(&bytes).is_ok();
+    let mut ok = true;
+    let input = INPUT_NS.swap(0, Ordering::Relaxed);
+    if input != 0 {
+        ok = out.write_all(&(8 | INPUT_FLAG).to_le_bytes()).is_ok() && out.write_all(&input.to_le_bytes()).is_ok();
+    }
+    ok = ok && out.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && out.write_all(&bytes).is_ok();
     for plane in &video {
         let msg = plane.encode();
         ok = ok

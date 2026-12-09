@@ -116,6 +116,8 @@ struct ViewStats {
     max_lag: Duration,
     interrupted: u32,
     tcp: Option<netinfo::TcpStats>,
+    /// Pictures that may be on the way (see `Credit`), last seen.
+    credit: Option<u64>,
 }
 
 impl ViewStats {
@@ -131,6 +133,7 @@ impl ViewStats {
             max_lag: Duration::ZERO,
             interrupted: 0,
             tcp: None,
+            credit: None,
         }
     }
 
@@ -168,8 +171,9 @@ impl ViewStats {
                     t.min_rtt.as_millis()
                 )
             });
+            let credit = self.credit.map_or(String::new(), |c| format!(", {c} pictures on the way at most"));
             eprintln!(
-                "facet-server: viewer {}: max backlog {} ms; {} merges ({} records -> {}, {} tile cuts, slowest {} ms), {} interrupted writes{tcp}",
+                "facet-server: viewer {}: max backlog {} ms; {} merges ({} records -> {}, {} tile cuts, slowest {} ms), {} interrupted writes{tcp}{credit}",
                 self.id,
                 self.max_lag.as_millis(),
                 self.merges,
@@ -272,9 +276,17 @@ struct Server {
     uploads: files::Uploads,
     access: Arc<Access>,
     tls: Arc<rustls::ServerConfig>,
-    /// Viewers that report what they have drawn, by the session id their
-    /// view and input hellos share: records drawn so far (see `Credit`).
-    sessions: std::sync::Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Viewers that report what they have drawn or number their input, by
+    /// the session id their view and input hellos share.
+    sessions: std::sync::Mutex<HashMap<String, Arc<Session>>>,
+}
+
+/// What a client's input connection tells its view connection.
+struct Session {
+    /// Records drawn so far (see `Credit`), if the client reports them.
+    drawn: Option<Arc<Drawn>>,
+    /// Its input events the pictures reflect, if it numbers them.
+    echo: Option<Arc<browser::Echo>>,
 }
 
 /// A client session id from a hello (random, chosen by the client).
@@ -282,38 +294,63 @@ fn session_id(hello: &serde_json::Value) -> Option<String> {
     hello["session"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).map(str::to_owned)
 }
 
+/// What a viewer reports it has drawn (running totals).
+#[derive(Default)]
+struct Drawn {
+    records: AtomicU64,
+    /// Time it spent drawing them (µs), if it says.
+    busy_us: AtomicU64,
+}
+
 /// Records a viewer that reports what it has drawn may have on the way
-/// (sent, not drawn yet): enough to keep it busy over a round trip, no
+/// (sent, not drawn yet): as many as it can draw over a round trip, no
 /// more. Pictures beyond that wait on the server, where they are merged
 /// into the newest one, instead of in socket buffers, where they only age.
+///
+/// What it can draw: records per second of drawing (busy) time, which it
+/// reports; else records drawn per second, which on a page that changes
+/// less than the viewer could draw is too little (pictures that answer
+/// input then wait a round trip for room).
 struct Credit {
-    drawn: Arc<AtomicU64>,
-    /// Records drawn per second (moving average) and the last sample.
+    drawn: Arc<Drawn>,
+    /// Records the viewer can draw per second (moving average) and the
+    /// last sample.
     rate: f64,
     at: Instant,
     seen: u64,
+    seen_busy: u64,
 }
 
 impl Credit {
     const MIN: u64 = 2;
     const MAX: u64 = 32;
 
-    fn new(drawn: Arc<AtomicU64>) -> Self {
-        Credit { drawn, rate: 0.0, at: Instant::now(), seen: 0 }
+    fn new(drawn: Arc<Drawn>) -> Self {
+        Credit { drawn, rate: 0.0, at: Instant::now(), seen: 0, seen_busy: 0 }
     }
 
     fn drawn(&self) -> u64 {
-        self.drawn.load(Ordering::Relaxed)
+        self.drawn.records.load(Ordering::Relaxed)
     }
 
     /// How many records may be on the way at round trip time `rtt`.
     fn limit(&mut self, rtt: Duration) -> u64 {
-        let (now, d) = (Instant::now(), self.drawn());
+        let (now, d, busy) = (Instant::now(), self.drawn(), self.drawn.busy_us.load(Ordering::Relaxed));
         let dt = now.duration_since(self.at).as_secs_f64();
         if dt >= 0.25 {
-            let r = d.saturating_sub(self.seen) as f64 / dt;
-            self.rate = if self.seen == 0 { r } else { 0.7 * self.rate + 0.3 * r };
-            (self.at, self.seen) = (now, d);
+            let n = d.saturating_sub(self.seen) as f64;
+            let r = if busy == 0 {
+                Some(n / dt)
+            } else if n > 0.0 {
+                // At most what fits in the time that passed.
+                Some(n / (busy.saturating_sub(self.seen_busy) as f64 / 1e6).clamp(1e-3, dt))
+            } else {
+                None // nothing drawn: nothing learned
+            };
+            if let Some(r) = r {
+                self.rate = if self.seen == 0 { r } else { 0.7 * self.rate + 0.3 * r };
+            }
+            (self.at, self.seen, self.seen_busy) = (now, d, busy);
         }
         ((self.rate * rtt.as_secs_f64() * 1.25).ceil() as u64 + 1).clamp(Self::MIN, Self::MAX)
     }
@@ -372,15 +409,19 @@ impl Server {
                     .flatten()
                     .filter_map(|h| parse_hash(h.as_str()?))
                     .collect();
-                // A client that reports what it has drawn gets flow control.
-                let reports = hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == "drawn"));
-                let session = session_id(&hello).filter(|_| reports);
-                let drawn = session.as_ref().map(|s| {
-                    let d = Arc::new(AtomicU64::new(0));
-                    self.sessions.lock().unwrap().insert(s.clone(), d.clone());
-                    d
-                });
-                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new));
+                // A client that reports what it has drawn gets flow control;
+                // one that numbers its input events, their echoes.
+                let cap = |name: &str| hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == name));
+                let session = session_id(&hello).filter(|_| cap("drawn") || cap("echo"));
+                let mut drawn = None;
+                let mut echo = None;
+                if let Some(s) = &session {
+                    drawn = cap("drawn").then(|| Arc::new(Drawn::default()));
+                    echo = cap("echo").then(|| browser.watch_echo());
+                    let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone() });
+                    self.sessions.lock().unwrap().insert(s.clone(), entry);
+                }
+                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo);
                 if let Some(s) = &session {
                     self.sessions.lock().unwrap().remove(s);
                 }
@@ -427,6 +468,7 @@ impl Server {
         tls: Tls,
         mut sent_fonts: HashSet<[u8; 32]>,
         mut credit: Option<Credit>,
+        echo: Option<Arc<browser::Echo>>,
     ) -> std::io::Result<()> {
         let shared = &browser.shared;
         let mut hub = shared.lock();
@@ -486,6 +528,7 @@ impl Server {
             // the records after "live" the same way).
             let mut sent_records = 0u64;
             let mut rtt = Duration::from_millis(50);
+            let mut echo_sent = 0u64;
             loop {
                 let mut first: Vec<Frame> = Vec::new();
                 let mut log: Vec<Out> = Vec::new();
@@ -500,8 +543,10 @@ impl Server {
                         }
                         let from = next;
                         // Live, with enough on the way: pictures wait here.
+                        let limit = credit.as_mut().map(|c| c.limit(rtt));
                         let held = live_sent
-                            && credit.as_mut().is_some_and(|c| sent_records.saturating_sub(c.drawn()) >= c.limit(rtt));
+                            && credit.as_ref().zip(limit).is_some_and(|(c, limit)| sent_records.saturating_sub(c.drawn()) >= limit);
+                        stats.credit = limit;
                         if !held {
                             match hub.read_from(next, &mut log) {
                                 Some(end) => next = end,
@@ -514,6 +559,16 @@ impl Server {
                         if let Some(v) = hub.viewers.get_mut(&id) {
                             v.next = next;
                             first.extend(v.queue.drain(..));
+                            // Read after the log: an input the records just
+                            // read reflect goes out ahead of them.
+                            if let Some(e) = &echo {
+                                let r = e.reflected.load(Ordering::SeqCst);
+                                if r > echo_sent {
+                                    echo_sent = r;
+                                    let ev = serde_json::json!({"t": "echo", "q": r}).to_string();
+                                    first.push(Arc::new(frame(KIND_EVENT, ev.as_bytes())));
+                                }
+                            }
                             media.extend(v.live.drain(..));
                             media.extend(v.video.drain(..));
                         }
@@ -667,6 +722,9 @@ impl Server {
     }
 
     fn serve_input(&self, browser: &Browser, level: Level, tls: Tls, session: Option<String>) {
+        // The view connection's `Echo`, looked up on the first numbered event
+        // (the view connection registers it; it may come up second).
+        let mut echo: Option<Arc<browser::Echo>> = None;
         for line in BufReader::new(tls).lines() {
             // A client that crashes resets the connection; that must still
             // reach the cleanup in the caller.
@@ -679,9 +737,12 @@ impl Server {
                 Some("drawn") => {
                     // Records the client has drawn (a running total): its
                     // view connection may send more (see `Credit`).
-                    let drawn = session.as_ref().and_then(|s| self.sessions.lock().unwrap().get(s).cloned());
+                    let drawn = session.as_ref().and_then(|s| self.sessions.lock().unwrap().get(s)?.drawn.clone());
                     if let (Some(d), Some(n)) = (drawn, v["n"].as_u64()) {
-                        d.fetch_max(n, Ordering::Relaxed);
+                        if let Some(b) = v["busy"].as_u64() {
+                            d.busy_us.fetch_max(b, Ordering::Relaxed);
+                        }
+                        d.records.fetch_max(n, Ordering::Relaxed);
                         browser.shared.notify();
                     }
                 }
@@ -704,8 +765,16 @@ impl Server {
                     browser.send_input(&v);
                 }
                 Some(_) => {
-                    if !self.uploads.handle(browser, &v) {
-                        browser.send_input(&v);
+                    if !self.uploads.handle(browser, &v) && browser.send_input(&v) {
+                        // A numbered input event: note when the browser got it.
+                        if let Some(q) = v["q"].as_u64() {
+                            if echo.is_none() {
+                                echo = session.as_ref().and_then(|s| self.sessions.lock().unwrap().get(s)?.echo.clone());
+                            }
+                            if let Some(e) = &echo {
+                                e.injected(q);
+                            }
+                        }
                     }
                 }
             }
@@ -1002,19 +1071,36 @@ mod view_tests {
 
     #[test]
     fn credit_covers_a_round_trip_of_drawing() {
-        let drawn = Arc::new(AtomicU64::new(0));
+        let drawn = Arc::new(Drawn::default());
         let mut c = Credit::new(drawn.clone());
         // Nothing measured yet: the minimum.
         assert_eq!(c.limit(Duration::from_millis(150)), Credit::MIN);
         // 60 records/s drawn over a 150 ms round trip: ~9 + 1 on the way.
         c.at -= Duration::from_secs(1);
-        drawn.store(60, Ordering::Relaxed);
+        drawn.records.store(60, Ordering::Relaxed);
         assert_eq!(c.limit(Duration::from_millis(150)), (60.0f64 * 0.150 * 1.25).ceil() as u64 + 1);
         // A slow client keeps few on the way; a huge round trip is capped.
         c.rate = 2.0;
         assert_eq!(c.limit(Duration::from_millis(100)), Credit::MIN);
         c.rate = 1000.0;
         assert_eq!(c.limit(Duration::from_secs(1)), Credit::MAX);
+    }
+
+    #[test]
+    fn credit_follows_what_the_viewer_could_draw() {
+        let drawn = Arc::new(Drawn::default());
+        let mut c = Credit::new(drawn.clone());
+        // 12 records/s drawn, 10 ms each: it could draw 100/s.
+        c.at -= Duration::from_secs(1);
+        drawn.records.store(12, Ordering::Relaxed);
+        drawn.busy_us.store(120_000, Ordering::Relaxed);
+        assert_eq!(c.limit(Duration::from_millis(150)), (100.0f64 * 0.150 * 1.25).ceil() as u64 + 1);
+        // Busy all the time: what it drew is what it can draw.
+        c.at -= Duration::from_secs(1);
+        drawn.records.store(42, Ordering::Relaxed);
+        drawn.busy_us.store(1_120_000, Ordering::Relaxed);
+        c.limit(Duration::from_millis(150));
+        assert!((c.rate - (0.7 * 100.0 + 0.3 * 30.0)).abs() < 1.0, "{}", c.rate);
     }
 
     fn rec(n: usize) -> Out {

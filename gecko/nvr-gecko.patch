@@ -1,3 +1,73 @@
+diff --git a/dom/events/EventDispatcher.cpp b/dom/events/EventDispatcher.cpp
+index e1b1a482c7..1984b56a71 100644
+--- a/dom/events/EventDispatcher.cpp
++++ b/dom/events/EventDispatcher.cpp
+@@ -1368,6 +1368,33 @@ nsresult EventDispatcher::Dispatch(EventTarget* aTarget,
+         }
+         aEvent->mPath = nullptr;
+ 
++        // NVR (facet): the next paint follows this input (see eNvrInput).
++        if (aEvent->IsTrusted() && aPresContext &&
++            aPresContext->GetRootPresContext()) {
++          switch (aEvent->mMessage) {
++            case eKeyDown:
++            case eKeyPress:
++            case eKeyUp:
++            case eMouseDown:
++            case eMouseUp:
++            case eMouseMove:
++            case eWheel:
++            case eCompositionChange:
++            case eCompositionCommit:
++            case eCompositionCommitAsIs:
++              if (nsRefreshDriver* driver =
++                      aPresContext->GetRootPresContext()->RefreshDriver();
++                  driver && driver->HasPendingTick()) {
++                driver->RegisterCompositionPayload(
++                    {layers::CompositionPayloadType::eNvrInput,
++                     aEvent->mTimeStamp});
++              }
++              break;
++            default:
++              break;
++          }
++        }
++
+         if (aEvent->IsTrusted() &&
+             (aEvent->mMessage == eKeyPress ||
+              aEvent->mMessage == ePointerClick) &&
+diff --git a/gfx/layers/LayersTypes.cpp b/gfx/layers/LayersTypes.cpp
+index 03a0385991..6874ba8fdc 100644
+--- a/gfx/layers/LayersTypes.cpp
++++ b/gfx/layers/LayersTypes.cpp
+@@ -23,6 +23,7 @@ const char* kCompositionPayloadTypeNames[kCompositionPayloadTypeCount] = {
+     "APZPinchZoom",
+     "ContentPaint",
+     "MouseUpFollowedByClick",
++    "NvrInput",
+ };
+ 
+ const char* GetLayersBackendName(LayersBackend aBackend) {
+diff --git a/gfx/layers/LayersTypes.h b/gfx/layers/LayersTypes.h
+index def8cf2883..47f9ac25d3 100644
+--- a/gfx/layers/LayersTypes.h
++++ b/gfx/layers/LayersTypes.h
+@@ -518,7 +518,14 @@ MOZ_DEFINE_ENUM_CLASS_WITH_BASE(CompositionPayloadType, uint8_t, (
+    * between mouse up and presentation in
+    * |mozilla::Telemetry::MOUSEUP_FOLLOWED_BY_CLICK_PRESENT_LATENCY|
+    */
+-  eMouseUpFollowedByClick
++  eMouseUpFollowedByClick,
++
++  /**
++   * NVR (facet): an input event (key, mouse, wheel, text input) was handled
++   * before this composition; the recorder tells the server when it was made,
++   * so the client can measure input to photon.
++   */
++  eNvrInput
+ ));
+ // clang-format on
+ 
 diff --git a/gfx/layers/ipc/SharedSurfacesParent.cpp b/gfx/layers/ipc/SharedSurfacesParent.cpp
 index 3a9eed8a66..b56aa4cb9f 100644
 --- a/gfx/layers/ipc/SharedSurfacesParent.cpp
@@ -66,11 +136,67 @@ index 3a9eed8a66..b56aa4cb9f 100644
 +  swgl->UnmapPlanes();
 +  return ok;
 +}
+diff --git a/gfx/layers/wr/WebRenderBridgeParent.cpp b/gfx/layers/wr/WebRenderBridgeParent.cpp
+index 1d0661d2f3..c3e195ab38 100644
+--- a/gfx/layers/wr/WebRenderBridgeParent.cpp
++++ b/gfx/layers/wr/WebRenderBridgeParent.cpp
+@@ -163,10 +163,35 @@ namespace mozilla::gfx {
+ wr::PipelineId GetTemporaryWebRenderPipelineId(wr::PipelineId aMainPipeline);
+ }
+ 
++// NVR recorder (gfx/wr/webrender/src/nvr.rs): the next recorded transaction
++// shows the result of input made at this wall-clock time (ns).
++#include "prtime.h"
++
++extern "C" void wr_nvr_note_input(uint64_t aWallNs);
++
+ namespace mozilla::layers {
+ 
+ using namespace mozilla::gfx;
+ 
++// NVR: the newest eNvrInput payload's time, as wall-clock ns.
++static void NoteNvrInput(const nsTArray<CompositionPayload>& aPayloads) {
++  TimeStamp newest;
++  for (const CompositionPayload& p : aPayloads) {
++    if (p.mType == CompositionPayloadType::eNvrInput &&
++        (newest.IsNull() || p.mTimeStamp > newest)) {
++      newest = p.mTimeStamp;
++    }
++  }
++  if (newest.IsNull()) {
++    return;
++  }
++  int64_t ago = int64_t((TimeStamp::Now() - newest).ToMicroseconds() * 1000.0);
++  int64_t wall = int64_t(PR_Now()) * 1000 - ago;
++  if (wall > 0) {
++    wr_nvr_note_input(uint64_t(wall));
++  }
++}
++
+ #ifdef MOZ_MEMORY
+ static bool sAllocAsjustmentTaskCancelled = false;
+ static bool sIncreasedDirtyPageThreshold = false;
+@@ -1490,6 +1515,7 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvSetDisplayList(
+   }
+ 
+   bool validTransaction = aDisplayList.mIdNamespace == mLateInit->mIdNamespace;
++  NoteNvrInput(aPayloads);
+   bool success =
+       ProcessDisplayListData(aDisplayList, wrEpoch, aTxnStartTime,
+                              validTransaction, aRenderOffscreen, aVsyncId);
+@@ -1619,6 +1645,7 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvEmptyTransaction(
+       this, &aToDestroy);
+ 
+   UpdateAPZFocusState(aFocusTarget);
++  NoteNvrInput(aPayloads);
+ 
+   bool scheduleAnyComposite = false;
+   wr::RenderReasons renderReasons = wr::RenderReasons::NONE;
 diff --git a/gfx/webrender_bindings/src/bindings.rs b/gfx/webrender_bindings/src/bindings.rs
-index fb367358be..5965d26c0d 100644
+index fb367358be..9de3dd5ede 100644
 --- a/gfx/webrender_bindings/src/bindings.rs
 +++ b/gfx/webrender_bindings/src/bindings.rs
-@@ -2107,6 +2107,47 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
+@@ -2107,6 +2107,54 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
      thread.0.shut_down();
  }
  
@@ -115,10 +241,17 @@ index fb367358be..5965d26c0d 100644
 +    }
 +}
 +
++/// The next transaction the NVR recorder writes shows input made at this
++/// wall-clock time (ns); see `webrender::nvr::note_input`.
++#[no_mangle]
++pub extern "C" fn wr_nvr_note_input(wall_ns: u64) {
++    webrender::nvr::note_input(wall_ns);
++}
++
  // Call MakeCurrent before this.
  #[no_mangle]
  pub extern "C" fn wr_window_new(
-@@ -2151,6 +2192,7 @@ pub extern "C" fn wr_window_new(
+@@ -2151,6 +2199,7 @@ pub extern "C" fn wr_window_new(
      use_layer_compositor: bool,
      limit_sdr_yuv_external_composites: bool,
  ) -> bool {
@@ -142,10 +275,10 @@ index b64b96bb50..985ef393c6 100644
      include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 diff --git a/gfx/wr/webrender/src/nvr.rs b/gfx/wr/webrender/src/nvr.rs
 new file mode 100644
-index 0000000000..d294d7d6ee
+index 0000000000..f69341481d
 --- /dev/null
 +++ b/gfx/wr/webrender/src/nvr.rs
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,579 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -173,6 +306,9 @@ index 0000000000..d294d7d6ee
 +//!   of video frames: those leave the record (it keeps a neutral placeholder
 +//!   per image key) and follow it as separate `VideoPlane` messages, which
 +//!   the server encodes as a video stream (see `VIDEO_FLAG`);
++//! - input: before a record whose transaction shows the result of input
++//!   events (see `note_input`), a message with `INPUT_FLAG` set in its
++//!   length word gives the newest such event's time (u64 LE, wall-clock ns);
 +//! - font files are sent once in `Record::font_blobs` and referenced by id;
 +//!   platform font options are dropped because their layout differs per OS
 +//!   and the receiver rasterizes glyphs with its own platform's backend.
@@ -181,6 +317,7 @@ index 0000000000..d294d7d6ee
 +use std::fs::File;
 +use std::io::{BufWriter, Write};
 +use std::path::PathBuf;
++use std::sync::atomic::{AtomicU64, Ordering};
 +use std::sync::{Arc, Mutex, OnceLock};
 +use std::time::{SystemTime, UNIX_EPOCH};
 +
@@ -317,6 +454,20 @@ index 0000000000..d294d7d6ee
 +}
 +
 +pub const VIDEO_PLANE_HEADER: usize = 28;
++
++/// Set in a stream length word: the message is an input time (8 bytes, u64
++/// LE wall-clock ns), and the next record shows that input's result.
++pub const INPUT_FLAG: u32 = 0x4000_0000;
++
++/// The newest input not yet written out (0: none).
++static INPUT_NS: AtomicU64 = AtomicU64::new(0);
++
++/// The embedder's compositor got a paint that follows input made at
++/// `wall_ns` (Gecko: an eNvrInput composition payload). The next recorded
++/// transaction carries it.
++pub fn note_input(wall_ns: u64) {
++    INPUT_NS.fetch_max(wall_ns, Ordering::Relaxed);
++}
 +
 +impl VideoPlane {
 +    pub fn encode(&self) -> Vec<u8> {
@@ -687,7 +838,12 @@ index 0000000000..d294d7d6ee
 +    let bytes = bincode::serialize(&record).expect("encode NVR record");
 +    let video = std::mem::take(&mut rec.video_out);
 +    let out = rec.out.as_mut().unwrap();
-+    let mut ok = out.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && out.write_all(&bytes).is_ok();
++    let mut ok = true;
++    let input = INPUT_NS.swap(0, Ordering::Relaxed);
++    if input != 0 {
++        ok = out.write_all(&(8 | INPUT_FLAG).to_le_bytes()).is_ok() && out.write_all(&input.to_le_bytes()).is_ok();
++    }
++    ok = ok && out.write_all(&(bytes.len() as u32).to_le_bytes()).is_ok() && out.write_all(&bytes).is_ok();
 +    for plane in &video {
 +        let msg = plane.encode();
 +        ok = ok
@@ -756,7 +912,7 @@ index ebf1681395..089fad9fb3 100644
          &self.payload.items_data
      }
 diff --git a/widget/headless/HeadlessWidget.cpp b/widget/headless/HeadlessWidget.cpp
-index e6c4d1ed2c..70379be4ce 100644
+index 0979e7f0a4..70379be4ce 100644
 --- a/widget/headless/HeadlessWidget.cpp
 +++ b/widget/headless/HeadlessWidget.cpp
 @@ -22,6 +22,8 @@
@@ -768,16 +924,7 @@ index e6c4d1ed2c..70379be4ce 100644
  
  using namespace mozilla;
  using namespace mozilla::gfx;
-@@ -113,6 +115,8 @@ void HeadlessWidget::Destroy() {
-     }
-   }
- 
-+  SetSnapshotListener(nullptr);
-+
-   nsIWidget::OnDestroy();
- 
-   nsIWidget::Destroy();
-@@ -161,6 +165,23 @@ void HeadlessWidget::RaiseWindow() {
+@@ -163,6 +165,23 @@ void HeadlessWidget::RaiseWindow() {
    if (mWidgetListener) mWidgetListener->WindowActivated();
  }
  
@@ -801,27 +948,8 @@ index e6c4d1ed2c..70379be4ce 100644
  void HeadlessWidget::Show(bool aState) {
    mVisible = aState;
  
-@@ -567,5 +588,18 @@ nsresult HeadlessWidget::SynthesizeNativeTouchpadPan(
-   return NS_OK;
- }
- 
-+void HeadlessWidget::SetSnapshotListener(SnapshotListener&& listener) {
-+  HeadlessCompositorWidget* compositorWidget =
-+      mCompositorWidgetDelegate
-+          ? mCompositorWidgetDelegate->AsHeadlessCompositorWidget()
-+          : nullptr;
-+  if (!compositorWidget) {
-+    if (listener)
-+      fprintf(stderr, "Trying to set SnapshotListener without compositor widget\n");
-+    return;
-+  }
-+  compositorWidget->SetSnapshotListener(std::move(listener));
-+}
-+
- }  // namespace widget
- }  // namespace mozilla
 diff --git a/widget/headless/HeadlessWidget.h b/widget/headless/HeadlessWidget.h
-index 1031bf358b..a9bd3aa5f0 100644
+index b9f4166887..a9bd3aa5f0 100644
 --- a/widget/headless/HeadlessWidget.h
 +++ b/widget/headless/HeadlessWidget.h
 @@ -58,6 +58,7 @@ class HeadlessWidget final : public nsIWidget {
@@ -832,13 +960,3 @@ index 1031bf358b..a9bd3aa5f0 100644
    bool IsVisible() const override;
    void Move(const DesktopPoint&) override;
    void Resize(const DesktopSize&, bool aRepaint) override;
-@@ -127,6 +128,9 @@ class HeadlessWidget final : public nsIWidget {
-       double aDeltaX, double aDeltaY, int32_t aModifierFlags,
-       nsISynthesizedEventCallback* aCallback) override;
- 
-+  using SnapshotListener = std::function<void(RefPtr<gfx::DataSourceSurface>&&)>;
-+  void SetSnapshotListener(SnapshotListener&& listener);
-+
-  private:
-   ~HeadlessWidget();
-   bool mEnabled;

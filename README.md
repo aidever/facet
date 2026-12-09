@@ -248,11 +248,16 @@ cd facet-manager && npx @tauri-apps/cli@2 build
 浏览器只在打服务端发行包时需要（约 1 小时，16 GB 以上内存）：
 
 ```sh
-git clone https://github.com/daijro/camoufox && cd camoufox && git checkout v159.0-beta.42
-make dir                                   # 取得 Firefox 源码并打上补丁
+git clone https://github.com/daijro/camoufox && cd camoufox/browser && git checkout v159.0-beta.42
+# make dir 会在源码目录里建 git 仓库并提交，需要提交者身份（不必改全局配置）
+export GIT_AUTHOR_NAME=build GIT_AUTHOR_EMAIL=build@localhost GIT_COMMITTER_NAME=build GIT_COMMITTER_EMAIL=build@localhost
+BUILD_TARGET=linux,x86_64 make dir         # 取得 Firefox 源码并打上 Camoufox 补丁（不设目标时默认 macOS arm64）
+make bootstrap                             # 每台机器一次
 cd camoufox-159.0-beta.*/ && git apply /path/to/facet/gecko/nvr-gecko.patch
-./mach build && ./mach package             # 之后用 scripts/package-server.sh 打包
+./mach build                               # 之后在 camoufox/browser 下 make package-linux arch=x86_64，再用 scripts/package-server.sh 打包
 ```
+
+打上本补丁后不要再运行 `make dir` 或 `make set-target`：它们会把源码目录重置为只有 Camoufox 补丁的状态。
 
 代码目录说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#代码目录)。
 

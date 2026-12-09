@@ -11,8 +11,9 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,10 @@ use crate::hub::Shared;
 /// Set in a record's length word: a video plane follows instead of a record
 /// (`webrender::nvr::VIDEO_FLAG`).
 const VIDEO_FLAG: u32 = 0x8000_0000;
+/// Set in a length word: an input time follows (`webrender::nvr::INPUT_FLAG`),
+/// a little-endian u64 of wall-clock ns: the newest input the page had
+/// handled when it painted what the next record carries (see `Echo`).
+const INPUT_FLAG: u32 = 0x4000_0000;
 
 pub const MAGIC: &[u8; 8] = b"WRNVR\0\0\x03";
 
@@ -64,6 +69,83 @@ pub struct Browser {
     /// replayed state (downloads, clipboard, file picker, cursor).
     on_event: Box<dyn Fn(&Browser, serde_json::Value) + Send + Sync>,
     video: Arc<crate::video::Video>,
+    /// The clients that number their input events (see `Echo`).
+    echoes: Mutex<Vec<Weak<Echo>>>,
+}
+
+/// Which of a client's input events the pictures reflect, so it can measure
+/// input to photon. The client numbers its input events ("q"); the server
+/// notes when it handed each to the browser. Before a record, the recorder
+/// says when the newest input event the page had handled before painting it
+/// was made (Gecko's composition payloads: the paint that follows a handled
+/// event). Every event handed over before that is reflected by the record.
+#[derive(Default)]
+pub struct Echo {
+    /// (wall-clock ns handed to the browser, number), oldest first.
+    injected: Mutex<VecDeque<(u64, u64)>>,
+    /// The newest event number reflected so far; the viewer sends it on
+    /// ahead of the record ({"t":"echo"}).
+    pub reflected: AtomicU64,
+    /// Per reflected event, in µs: handed over -> made in the browser (its
+    /// input handling got to it), made -> its picture recorded. Logged
+    /// every minute.
+    stages: Mutex<(Vec<(u32, u32)>, Option<Instant>)>,
+}
+
+impl Echo {
+    pub fn injected(&self, seq: u64) {
+        let mut q = self.injected.lock().unwrap();
+        q.push_back((wall_ns(), seq));
+        // Events the page never painted after (nothing changed).
+        while q.len() > 4096 {
+            q.pop_front();
+        }
+    }
+
+    fn reflect(&self, input_ns: u64) {
+        let mut q = self.injected.lock().unwrap();
+        let mut newest = None;
+        let mut newest_at = None;
+        while let Some(&(at, seq)) = q.front() {
+            if at > input_ns {
+                break;
+            }
+            newest = Some(seq);
+            newest_at = Some(at);
+            q.pop_front();
+        }
+        let Some(seq) = newest else { return };
+        self.reflected.fetch_max(seq, Ordering::SeqCst);
+        drop(q);
+        let now = wall_ns();
+        let mut st = self.stages.lock().unwrap();
+        let (v, since) = &mut *st;
+        let since = *since.get_or_insert_with(Instant::now);
+        if let Some(at) = newest_at {
+            let us = |ns: u64| (ns / 1000).min(u32::MAX as u64) as u32;
+            v.push((us(input_ns.saturating_sub(at)), us(now.saturating_sub(input_ns))));
+        }
+        if since.elapsed() >= Duration::from_secs(60) && !v.is_empty() {
+            let pick = |f: fn(&(u32, u32)) -> u32| {
+                let mut x: Vec<u32> = v.iter().map(f).collect();
+                x.sort_unstable();
+                let p = |q: f64| x[((x.len() - 1) as f64 * q).round() as usize] as f64 / 1000.0;
+                format!("median {:.1} ms, p95 {:.1} ms", p(0.5), p(0.95))
+            };
+            eprintln!(
+                "facet-server: input handled by the browser after {}; its picture recorded after {} ({} pictures)",
+                pick(|s| s.0),
+                pick(|s| s.1),
+                v.len()
+            );
+            v.clear();
+            st.1 = Some(Instant::now());
+        }
+    }
+}
+
+fn wall_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 impl Browser {
@@ -84,6 +166,7 @@ impl Browser {
             cfg: Mutex::new(cfg),
             on_event,
             video,
+            echoes: Mutex::new(Vec::new()),
         }
     }
 
@@ -149,14 +232,33 @@ impl Browser {
         self.cfg.lock().unwrap().screen
     }
 
-    pub fn send_input(&self, v: &serde_json::Value) {
+    /// Whether it was handed to the browser.
+    pub fn send_input(&self, v: &serde_json::Value) -> bool {
         let line = ascii_json(v);
         let mut input = self.input.lock().unwrap();
         if let Some(stream) = input.as_mut() {
             if stream.write_all(line.as_bytes()).and_then(|_| stream.write_all(b"\n")).is_err() {
                 eprintln!("facet-server: input link lost");
                 *input = None;
+            } else {
+                return true;
             }
+        }
+        false
+    }
+
+    /// A client that numbers its input events: their echoes go to it.
+    pub fn watch_echo(&self) -> Arc<Echo> {
+        let e = Arc::new(Echo::default());
+        let mut list = self.echoes.lock().unwrap();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(&e));
+        e
+    }
+
+    fn reflect(&self, input_ns: u64) {
+        for e in self.echoes.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            e.reflect(input_ns);
         }
     }
 
@@ -437,6 +539,15 @@ fn record_reader(browser: Arc<Browser>, generation: u64, fifo: PathBuf) {
             break;
         }
         let word = u32::from_le_bytes(len);
+        if word & INPUT_FLAG != 0 {
+            let mut t = [0u8; 8];
+            if word & !INPUT_FLAG != 8 || r.read_exact(&mut t).is_err() {
+                break;
+            }
+            // Before the record is logged, so its viewers see the echo first.
+            browser.reflect(u64::from_le_bytes(t));
+            continue;
+        }
         let mut buf = vec![0u8; (word & !VIDEO_FLAG) as usize];
         if r.read_exact(&mut buf).is_err() {
             break;
@@ -509,4 +620,24 @@ fn input_link(browser: Arc<Browser>, generation: u64, port: u16, token: String) 
         }
     }
     eprintln!("facet-server: input link closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_reflects_the_input_handed_over_before_the_paint() {
+        let e = Echo::default();
+        e.injected.lock().unwrap().extend([(100, 1), (200, 2), (300, 3)]);
+        // A paint after input made at 250 (the browser got event 2 at 200).
+        e.reflect(250);
+        assert_eq!(e.reflected.load(Ordering::SeqCst), 2);
+        // An older input time never moves it back.
+        e.reflect(150);
+        assert_eq!(e.reflected.load(Ordering::SeqCst), 2);
+        e.reflect(300);
+        assert_eq!(e.reflected.load(Ordering::SeqCst), 3);
+        assert!(e.injected.lock().unwrap().is_empty());
+    }
 }

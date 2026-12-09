@@ -392,7 +392,10 @@ fn session(
                             KIND_EVENT => {
                                 let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
                                 let ev = match v["t"].as_str().unwrap_or("") {
-                                    "title" | "popups" | "log" | "replay" | "live" => {
+                                    "title" | "popups" | "log" | "replay" | "live" | "echo" => {
+                                        if let Some(q) = v["q"].as_u64().filter(|_| v["t"] == "echo") {
+                                            INPUT_TIMES.echoed(q);
+                                        }
                                         EngineMsg::Event(String::from_utf8_lossy(&payload).into_owned())
                                     }
                                     "clip" => {
@@ -493,11 +496,16 @@ fn engine(
     // keeps only a round trip's worth of pictures on the way.
     let mut drawn_live = 0u64;
     let mut reported = 0u64;
+    // Time with work to do (not idle waiting for pictures with none being
+    // built), reported with them: the server keeps as many pictures on the
+    // way as this client could draw over a round trip.
+    let started = Instant::now();
+    let mut idle = Duration::ZERO;
     let mut records = 0usize;
     // Records applied whose frame WebRender has not built yet, per
     // document (with when that document last made progress), and records
     // drawn in the last round, given back to the network thread.
-    let mut building: HashMap<DocumentId, (VecDeque<u64>, Instant)> = HashMap::new();
+    let mut building: HashMap<DocumentId, (VecDeque<(u64, u64)>, Instant)> = HashMap::new();
     let mut released = 0usize;
     let mut first_frame = true;
     let mut session = Session::new(tx);
@@ -517,6 +525,10 @@ fn engine(
     // the pictures were when shown (records carry the browser's wall clock).
     let mut built_ns: Option<u64> = None;
     let mut ages = PictureAges::default();
+    // The newest input event the server says the next record reflects, and
+    // the newest one a built frame reflects (shown with it, see `InputTimes`).
+    let mut echo = 0u64;
+    let mut built_echo = 0u64;
     loop {
         for (q, since) in building.values_mut() {
             if !q.is_empty() && since.elapsed() >= BUILD_STALL {
@@ -533,7 +545,8 @@ fn engine(
         }
         if drawn_live != reported {
             reported = drawn_live;
-            outbox.send(&json!({"t": "drawn", "n": drawn_live}));
+            let busy = started.elapsed().saturating_sub(idle);
+            outbox.send(&json!({"t": "drawn", "n": drawn_live, "busy": busy.as_micros().max(1) as u64}));
         }
         let waiting = building.values().any(|(q, _)| !q.is_empty());
         let first = if session.scroll_active() || waiting {
@@ -548,7 +561,9 @@ fn engine(
                 Err(mpsc::RecvTimeoutError::Disconnected) => return "engine stopped".into(),
             }
         } else {
+            let t = Instant::now();
             let Ok(m) = rx.recv() else { return "engine stopped".into() };
+            idle += t.elapsed();
             m
         };
         if session.scroll_active() {
@@ -571,7 +586,7 @@ fn engine(
                         if b.0.is_empty() {
                             b.1 = Instant::now();
                         }
-                        b.0.push_back(rec.time_ns);
+                        b.0.push_back((rec.time_ns, std::mem::take(&mut echo)));
                     } else {
                         released += 1;
                         drawn_live += 1;
@@ -583,11 +598,12 @@ fn engine(
                 }
                 EngineMsg::FrameReady(doc) => {
                     if let Some((q, since)) = building.get_mut(&doc) {
-                        if let Some(t) = q.pop_front() {
+                        if let Some((t, e)) = q.pop_front() {
                             released += 1;
                             drawn_live += 1;
                             *since = Instant::now();
                             built_ns = Some(built_ns.map_or(t, |b| b.max(t)));
+                            built_echo = built_echo.max(e);
                         }
                     }
                     if !dirty.contains(&doc) {
@@ -612,6 +628,8 @@ fn engine(
                             let _ = proxy.send_event(UserEvent::Title(v["s"].as_str().unwrap_or("").to_owned()));
                         }
                         Some("log") => log(&format!("browser: {}", v["s"].as_str().unwrap_or(""))),
+                        // The next record reflects input up to this number.
+                        Some("echo") if !catching_up => echo = echo.max(v["q"].as_u64().unwrap_or(0)),
                         Some("replay") => {
                             catching_up = true;
                             let _ = proxy.send_event(UserEvent::Loading(true));
@@ -693,6 +711,9 @@ fn engine(
             log(&format!("first frame rendered: {}x{} after {records} records", out.width, out.height));
         }
         *latest.lock().unwrap() = Some(out);
+        if built_echo != 0 {
+            INPUT_TIMES.shown.fetch_max(std::mem::take(&mut built_echo), Ordering::SeqCst);
+        }
         let _ = proxy.send_event(UserEvent::Frame);
         shown += 1;
         if let Some(t) = built_ns.take() {
@@ -708,6 +729,123 @@ fn engine(
             }
             (video_in, shown, stats_at) = (0, 0, Instant::now());
         }
+    }
+}
+
+/// Input to photon: when each numbered input event was sent, and the
+/// newest one the latest published picture reflects (the server echoes the
+/// numbers its records reflect, see `facet-server`'s `Echo`). Measured when
+/// the window shows that picture; all on this computer's clock.
+struct InputTimes {
+    /// (number, sent, when the server's echo of it arrived).
+    sent: Mutex<VecDeque<(u64, Instant, Option<Instant>)>>,
+    next: AtomicU64,
+    shown: AtomicU64,
+}
+
+static INPUT_TIMES: InputTimes =
+    InputTimes { sent: Mutex::new(VecDeque::new()), next: AtomicU64::new(1), shown: AtomicU64::new(0) };
+
+impl InputTimes {
+    /// A number for an input event sent now.
+    fn sent(&self) -> u64 {
+        let q = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.push_back((q, Instant::now(), None));
+        // Events no picture reflected (nothing changed on the page).
+        while sent.len() > 4096 || sent.front().is_some_and(|(_, t, _)| t.elapsed() > Duration::from_secs(10)) {
+            sent.pop_front();
+        }
+        q
+    }
+
+    /// The server says the next pictures reflect input up to `q` (the echo
+    /// travels ahead of them).
+    fn echoed(&self, q: u64) {
+        let now = Instant::now();
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        for (n, _, e) in sent.iter_mut() {
+            if *n > q {
+                break;
+            }
+            e.get_or_insert(now);
+        }
+    }
+
+    /// The window has just shown the newest picture: for each input event
+    /// it newly reflects, how long ago it was sent, and how much of that
+    /// was before its echo arrived.
+    fn presented(&self, out: &mut Vec<(Duration, Duration)>) {
+        let shown = self.shown.swap(0, Ordering::SeqCst);
+        if shown == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(q, t, e)) = sent.front() {
+            if q > shown {
+                break;
+            }
+            out.push((now - t, e.map_or(now, |e| e.min(now)) - t));
+            sent.pop_front();
+        }
+    }
+}
+
+/// Input-to-photon samples: the median of the last 5 s goes to the title,
+/// percentiles of each minute to the log.
+#[derive(Default)]
+struct InputLatency {
+    recent: VecDeque<(Instant, Duration)>,
+    /// (total, until the echo arrived) in ms.
+    minute: Vec<(u32, u32)>,
+    since: Option<Instant>,
+}
+
+impl InputLatency {
+    const WINDOW: Duration = Duration::from_secs(5);
+
+    fn add(&mut self, samples: &[(Duration, Duration)]) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        let ms = |d: Duration| d.as_millis().min(u32::MAX as u128) as u32;
+        for &(d, echo) in samples {
+            self.recent.push_back((now, d));
+            self.minute.push((ms(d), ms(echo)));
+        }
+        if since.elapsed() >= Duration::from_secs(60) && !self.minute.is_empty() {
+            let pick = |mut v: Vec<u32>| {
+                v.sort_unstable();
+                move |f: f64| v[((v.len() - 1) as f64 * f).round() as usize]
+            };
+            let total = pick(self.minute.iter().map(|m| m.0).collect());
+            let echo = pick(self.minute.iter().map(|m| m.1).collect());
+            let after = pick(self.minute.iter().map(|m| m.0 - m.1).collect());
+            log(&format!(
+                "input to photon over {} input events: median {} ms, p95 {} ms, p99 {} ms \
+                 (to the echo: median {} ms, p95 {} ms; echo to shown: median {} ms, p95 {} ms)",
+                self.minute.len(),
+                total(0.5),
+                total(0.95),
+                total(0.99),
+                echo(0.5),
+                echo(0.95),
+                after(0.5),
+                after(0.95)
+            ));
+            self.minute.clear();
+            self.since = Some(now);
+        }
+    }
+
+    /// The median of the last few seconds, if there was input.
+    fn current(&mut self) -> Option<Duration> {
+        while self.recent.front().is_some_and(|(t, _)| t.elapsed() > Self::WINDOW) {
+            self.recent.pop_front();
+        }
+        let mut v: Vec<Duration> = self.recent.iter().map(|(_, d)| *d).collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied()
     }
 }
 
@@ -816,10 +954,15 @@ struct Input {
 }
 
 impl Input {
-    fn send(&mut self, v: serde_json::Value) {
-        if !self.view_only {
-            self.outbox.send(&v);
+    fn send(&mut self, mut v: serde_json::Value) {
+        if self.view_only {
+            return;
         }
+        // Input the page sees is numbered, to measure input to photon.
+        if matches!(v["t"].as_str(), Some("mm" | "md" | "mu" | "wh" | "kd" | "ku" | "text")) && self.outbox.connected() {
+            v["q"] = INPUT_TIMES.sent().into();
+        }
+        self.outbox.send(&v);
     }
 
     fn mods(&self) -> u32 {
@@ -986,6 +1129,12 @@ struct App {
     latency_log: LatencyLog,
     /// How old the pictures shown lately were, and when that was measured.
     picture_age: Option<(Duration, Instant)>,
+    /// Input to photon (see `InputTimes`), and the samples' scratch space.
+    input_latency: InputLatency,
+    presented: Vec<(Duration, Duration)>,
+    /// What the title shows of it, and when that was last checked.
+    input_shown: Option<String>,
+    input_checked: Option<Instant>,
 }
 
 fn fmt_latency(d: Duration) -> String {
@@ -1090,7 +1239,7 @@ impl App {
         let ms;
         let page = match self.latency.filter(|_| self.show_latency) {
             Some(d) => {
-                ms = match self.picture_text() {
+                ms = match self.input_shown.clone().or_else(|| self.picture_text()) {
                     Some(p) => format!("{page} · {} · {p}", fmt_latency(d)),
                     None => format!("{page} · {}", fmt_latency(d)),
                 };
@@ -1212,6 +1361,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_title();
             }
             UserEvent::Latency(d) => {
+                // Input stopped: its figure goes after a few seconds.
+                self.refresh_input_latency(true);
                 // Pictures stopped coming (a still page): no longer behind.
                 if self.picture_age.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(2)) {
                     self.picture_age = None;
@@ -1591,6 +1742,26 @@ impl App {
         }
         drop(latest);
         let _ = buf.present();
+        INPUT_TIMES.presented(&mut self.presented);
+        if !self.presented.is_empty() {
+            self.input_latency.add(&self.presented);
+            self.presented.clear();
+        }
+        self.refresh_input_latency(false);
+    }
+
+    /// Keeps the title's input-to-photon figure current (at most twice a
+    /// second, or when `force`d).
+    fn refresh_input_latency(&mut self, force: bool) {
+        if !force && self.input_checked.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        self.input_checked = Some(Instant::now());
+        let text = self.input_latency.current().map(|d| format!("input {}", fmt_latency(d)));
+        if text != self.input_shown {
+            self.input_shown = text;
+            self.update_title();
+        }
     }
 }
 
@@ -1710,6 +1881,10 @@ fn main() {
         show_latency,
         latency: None,
         picture_age: None,
+        input_latency: InputLatency::default(),
+        presented: Vec::new(),
+        input_shown: None,
+        input_checked: None,
         latency_log: LatencyLog::default(),
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));

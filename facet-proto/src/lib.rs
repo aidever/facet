@@ -24,7 +24,18 @@
 //!   viewer that falls behind is sent the newest picture instead of every
 //!   one in between, so what it gets is never older than a round trip or
 //!   so: the log frames it receives are not always the log's. With a view-only token only
-//!   pings and keyframe requests are accepted.
+//!   pings, keyframe requests and drawn reports are accepted.
+//! - **sessions**: both hellos of a client may carry `"session": "<random
+//!   id>"`, and the view hello `"caps": [...]`, which pair the connections:
+//!   - `"drawn"`: the client reports on its input connection
+//!     `{"t":"drawn","n":records,"busy":µs}`, the live records it has drawn
+//!     and the time it had work to do (running totals); the server then
+//!     keeps only as many pictures on the way as it can draw over a round
+//!     trip and merges the rest.
+//!   - `"echo"`: the client numbers its input events (`"q"`, increasing);
+//!     the view stream says which ones the pictures reflect with
+//!     `{"t":"echo","q":n}`, sent ahead of the record that shows the page's
+//!     answer to input up to `n`, so the client can measure input to photon.
 //! - **control**: monitoring and management, see [`control`].
 
 /// Bumped on any incompatible change of the hello, frames or events.
