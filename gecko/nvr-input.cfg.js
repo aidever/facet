@@ -21,6 +21,12 @@
   // (the configuration Camoufox normally runs in); fission.autostart stays
   // on, so top-level sites are still isolated per process.
   defaultPref("fission.webContentIsolationStrategy", 0);
+  // Camoufox turns the password manager off (it is made for automation);
+  // people using Facet expect the browser to offer to save logins and fill
+  // them in. The passwords are kept in the browser profile on the server.
+  defaultPref("signon.rememberSignons", true);
+  defaultPref("signon.autofillForms", true);
+  defaultPref("signon.formlessCapture.enabled", true);
   // Headless mode has no desktop theme, and the stand-ins for system colors
   // that nsXPLookAndFeel has no entry for are white: the toolbars
   // (-moz-headerbar*: menu bar, inactive tab titles, toolbar buttons), the
