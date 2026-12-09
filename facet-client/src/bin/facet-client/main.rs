@@ -574,7 +574,7 @@ fn session(
                                         "caret" => {
                                             let n = |k: &str| v[k].as_f64();
                                             let rect = n("x").zip(n("y")).zip(n("w").zip(n("h"))).map(|((x, y), (w, h))| (x, y, w, h));
-                                            let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::line(&v)));
+let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::line(&v)));
                                             continue;
                                         }
                                         "pick" => {
@@ -1743,8 +1743,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.input.mouse("mm", 0, 0);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Pressed && self.typing.active() {
-                    self.typing.clear();
+                if state == ElementState::Pressed {
+                    self.typing.unknown(None);
                     self.show_typing();
                 }
                 let (b, bit) = match button {
@@ -1881,9 +1881,16 @@ impl ApplicationHandler<UserEvent> for App {
                 if down {
                     // Typing and editing keys in a text field are drawn
                     // right away (see `predict`); other keys end the guesses.
+                    // (Modifiers alone change nothing there.)
+                    let modifier = matches!(&event.logical_key, Key::Named(
+                        NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph
+                            | NamedKey::Super | NamedKey::Meta | NamedKey::Hyper | NamedKey::CapsLock
+                            | NamedKey::NumLock | NamedKey::Fn | NamedKey::FnLock
+                    ));
                     match (edit_op(&event, self.input.modifiers), q) {
                         (Some(op), Some(q)) => self.typing.op(q, op),
-                        _ => self.typing.clear(),
+                        _ if modifier => {}
+                        _ => self.typing.unknown(q),
                     }
                     self.show_typing();
                 }

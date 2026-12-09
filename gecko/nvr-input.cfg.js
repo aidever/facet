@@ -100,6 +100,91 @@
   let fontSeen = false;
   const FONT_SCRIPT = `let last = "";
 let pending = false;
+// Fields are numbered (the client pauses its guesses per field).
+const fields = new WeakMap();
+let fieldCount = 0;
+// The solid color the text is drawn on: the first one up the tree (the
+// canvas is white), or null (an image, or a dark color scheme's canvas).
+function background(w, el) {
+  for (let e = el; e; e = e.parentElement) {
+    const cs = w.getComputedStyle(e);
+    if (cs.backgroundImage !== "none") {
+      return null;
+    }
+    const m = /^rgba\\((.*),\\s*([\\d.]+)\\)$/.exec(cs.backgroundColor);
+    if (!m || +m[2] > 0) {
+      return cs.backgroundColor;
+    }
+  }
+  return /dark/.test(w.getComputedStyle(el.ownerDocument.documentElement).colorScheme) ? null : "rgb(255, 255, 255)";
+}
+// The caret's line in a text field (all of it, as fields wrap or scroll
+// whole lines).
+function controlLine(w, el, cs) {
+  const v = el.value, a = el.selectionStart;
+  if (typeof a !== "number" || el.scrollLeft !== 0) {
+    return null;
+  }
+  const from = v.lastIndexOf("\\n", a - 1) + 1;
+  let to = v.indexOf("\\n", a);
+  if (to < 0) {
+    to = v.length;
+  }
+  if (to - from > 400) {
+    return null;
+  }
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+  return { b: v.slice(from, a), a: v.slice(a, to), w: (el.clientWidth - pad) * w.devicePixelRatio };
+}
+// In a rich text editor: the part of the caret's text node on the caret's
+// visual line, when the node ends on that line and nothing follows it
+// there (so an edit changes only what is drawn from the node).
+function richLine(w, doc, node, off, cs) {
+  const text = node.data;
+  if (text.length > 4000 || (!/^(pre|break-spaces)/.test(cs.whiteSpace) && /[\\n\\t]| {2}/.test(text))) {
+    return null;
+  }
+  const range = doc.createRange();
+  const rect = (a, b) => {
+    range.setStart(node, a);
+    range.setEnd(node, b);
+    return range.getBoundingClientRect();
+  };
+  const ref = off > 0 ? rect(off - 1, off) : off < text.length ? rect(off, off + 1) : null;
+  if (!ref || !ref.height) {
+    return null;
+  }
+  const same = r => r.width >= 0 && r.top < ref.bottom - 1 && r.bottom > ref.top + 1;
+  // The first character on the caret's line.
+  let lo = 0, hi = off;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (rect(mid, mid + 1).bottom <= ref.top + 1) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (off < text.length && !same(rect(text.length - 1, text.length))) {
+    return null;
+  }
+  let block = node.parentElement;
+  while (block.parentElement && /^(inline|contents)/.test(w.getComputedStyle(block).display)) {
+    block = block.parentElement;
+  }
+  range.selectNodeContents(block);
+  range.setStart(node, text.length);
+  for (const r of range.getClientRects()) {
+    if (r.width > 0 && same(r)) {
+      return null;
+    }
+  }
+  const b = block.getBoundingClientRect();
+  const bs = w.getComputedStyle(block);
+  const right = b.right - parseFloat(bs.paddingRight) - parseFloat(bs.borderRightWidth);
+  const start = lo < text.length ? rect(lo, lo + 1).left : ref.right;
+  return { b: text.slice(lo, off), a: text.slice(off), w: (right - start) * w.devicePixelRatio };
+}
 function report(e) {
   const t = e.target;
   const doc = t && (t.ownerDocument || t);
@@ -116,55 +201,53 @@ function report(e) {
     (el.localName === "input" && /^(text|search|url|email|tel|number|)$/.test(el.type || "")) ||
     el.isContentEditable;
   let font = null;
-  if (field) {
-    const cs = w.getComputedStyle(el);
-    const plain = cs.textTransform === "none" && (cs.letterSpacing === "normal" || cs.letterSpacing === "0px") &&
-      cs.direction === "ltr" && cs.writingMode.startsWith("horizontal") && cs.webkitTextSecurity !== "disc";
-    if (plain) {
-      // The face the field's text is drawn with, which names the font file
-      // (the family may be generic, such as monospace).
+  try {
+    // Rich text: the style where the caret is (bold, a link, ...).
+    let at = el, node = null, off = 0, selected = false;
+    if (field && el.isContentEditable) {
+      const sel = w.getSelection();
+      selected = !sel.isCollapsed;
+      if (sel.focusNode && sel.focusNode.nodeType === 3 && el.contains(sel.focusNode)) {
+        node = sel.focusNode;
+        off = sel.focusOffset;
+        at = node.parentElement;
+      }
+    } else if (field) {
+      selected = el.selectionStart !== el.selectionEnd;
+    }
+    const cs = field && !selected && w.getComputedStyle(at);
+    // Typing replaces a selection, and these draw text differently:
+    // nothing is guessed there.
+    if (cs && cs.textTransform === "none" && (cs.letterSpacing === "normal" || cs.letterSpacing === "0px") &&
+      cs.direction === "ltr" && cs.writingMode.startsWith("horizontal") && cs.webkitTextSecurity !== "disc") {
+      // The face the text is drawn with, which names the font file (the
+      // family may be generic, such as monospace).
       let family = cs.fontFamily;
-      try {
-        const root = el.isContentEditable ? el : el.editor && el.editor.rootElement;
-        if (root) {
-          const r = doc.createRange();
-          r.selectNodeContents(root);
-          const used = InspectorUtils.getUsedFontFaces(r, 1);
-          if (used.length) {
-            family = JSON.stringify(used[0].CSSFamilyName) + ", " + family;
-          }
+      const root = node || (el.isContentEditable ? el : el.editor && el.editor.rootElement);
+      if (root) {
+        const r = doc.createRange();
+        r.selectNodeContents(root);
+        const used = InspectorUtils.getUsedFontFaces(r, 1);
+        if (used.length) {
+          family = JSON.stringify(used[0].CSSFamilyName) + ", " + family;
         }
-      } catch (x) {}
+      }
+      if (!fields.has(el)) {
+        fields.set(el, ++fieldCount);
+      }
       font = {
         family, size: parseFloat(cs.fontSize), weight: parseInt(cs.fontWeight, 10) || 400,
-        italic: cs.fontStyle !== "normal", color: cs.color, background: cs.backgroundColor,
-        dpr: w.devicePixelRatio,
+        italic: cs.fontStyle !== "normal", color: cs.color, background: background(w, at),
+        dpr: w.devicePixelRatio, field: fields.get(el),
       };
-      // The caret's line in plain text fields, for guessing edits (typing
-      // replaces a selection: nothing is guessed then).
-      try {
-        if (el.isContentEditable) {
-          if (!w.getSelection().isCollapsed) {
-            font = null;
-          }
-        } else {
-          const v = el.value, a = el.selectionStart;
-          if (a !== el.selectionEnd) {
-            font = null;
-          } else if (typeof a === "number" && el.scrollLeft === 0) {
-            const from = v.lastIndexOf("\\n", a - 1) + 1;
-            let to = v.indexOf("\\n", a);
-            if (to < 0) {
-              to = v.length;
-            }
-            if (to - from <= 400) {
-              const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
-              font.line = { b: v.slice(from, a), a: v.slice(a, to), w: (el.clientWidth - pad) * w.devicePixelRatio };
-            }
-          }
-        }
-      } catch (x) {}
+      // The caret's line, for guessing edits.
+      const line = el.isContentEditable ? node && richLine(w, doc, node, off, cs) : controlLine(w, el, cs);
+      if (line) {
+        font.line = line;
+      }
     }
+  } catch (x) {
+    font = null;
   }
   const json = JSON.stringify(font);
   if (e.type === "focusin" || json !== last) {

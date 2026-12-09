@@ -10,7 +10,8 @@
 //!
 //! The browser reports the focused field's font (`{"t":"caret", ...,
 //! "font": {family, size, weight, italic, color, background, dpr}}`) and,
-//! for plain text fields, the caret's line (`"line": {b, a, w}`); fields
+//! for plain text fields and the caret's text in rich text editors, the
+//! caret's line (`"line": {b, a, w}`); fields
 //! where the text would not look the same (password, text-transform,
 //! letter-spacing, right-to-left, vertical) or with a selection report no
 //! font, and nothing is predicted there.
@@ -66,6 +67,8 @@ pub struct Style {
     /// The field's background where it is a solid color: guesses are drawn
     /// on it, which also hides the browser's caret where it still is.
     background: Option<[u8; 3]>,
+    /// Which field (the browser numbers them), for pausing guesses there.
+    field: Option<u64>,
 }
 
 /// The field style of a caret event, if typing there can be predicted.
@@ -86,6 +89,7 @@ pub fn style(caret: &serde_json::Value) -> Option<Style> {
         italic: f["italic"].as_bool().unwrap_or(false),
         color,
         background: f["background"].as_str().and_then(parse_color),
+        field: f["field"].as_u64(),
     })
 }
 
@@ -125,11 +129,21 @@ pub struct Line {
 pub fn line(caret: &serde_json::Value) -> Option<Line> {
     let l = caret.get("line")?;
     Some(Line {
-        before: l["b"].as_str()?.chars().collect(),
-        after: l["a"].as_str()?.chars().collect(),
+        before: plain(l["b"].as_str()?),
+        after: plain(l["a"].as_str()?),
         limit: l["w"].as_f64()? as f32,
     })
 }
+
+/// Rich text editors type spaces as no-break spaces (so that they show):
+/// the same as typed spaces here.
+fn plain(s: &str) -> Vec<char> {
+    s.chars().map(|c| if c == '\u{a0}' { ' ' } else { c }).collect()
+}
+
+/// After the page did something else than guessed, no guesses in that
+/// field for this long.
+const PAUSE: Duration = Duration::from_secs(3);
 
 /// An edit the user made in a text field.
 #[derive(Clone, Debug, PartialEq)]
@@ -193,13 +207,21 @@ struct Base {
 /// the line the browser last showed: each caret event is matched against
 /// the states the edits lead through, so the edits the page has made are
 /// known, and one matching none (the page did something else: autocomplete,
-/// a script, a length limit) ends all guesses. An edit goes once the
-/// browser has made it and a picture shows it. What changed is redrawn on
-/// the field's background, so deleting, moving the caret and inserting in
-/// the middle of a line look as they will.
+/// a script, a length limit) ends all guesses and pauses them in that
+/// field. An edit goes once the browser has made it and a picture shows
+/// it. What changed is redrawn on the field's background, so deleting,
+/// moving the caret and inserting in the middle of a line look as they
+/// will.
 ///
-/// Elsewhere (rich text editors), only typed characters are drawn, at the
-/// caret, until a picture shows them.
+/// After an input whose effect is not guessed (another key, a click) and
+/// while paused, edits are still recorded but not drawn: the line the
+/// browser reports may already have some of them. Once a picture shows
+/// that input (and the pause is over), the next two reports tell how many
+/// (or, if typing stopped, a picture showing them all).
+///
+/// Elsewhere (rich text editors where the caret is not in plain text),
+/// only typed characters are drawn, at the caret, until a picture shows
+/// them.
 ///
 /// The input method's text being composed (never sent to the page until
 /// it is committed) is drawn after the edits, underlined.
@@ -215,6 +237,19 @@ pub struct Typing {
     /// How many of `ops` the browser has made (`base` is their result).
     confirmed: usize,
     preedit: String,
+    /// The edits pending were guessed without the browser's line (they
+    /// go when a picture shows them, even once the line is known).
+    simple: bool,
+    /// No guesses in this field until then.
+    paused: Option<(u64, Instant)>,
+    pauses: u32,
+    /// The newest input whose effect is not guessed: edits are recorded,
+    /// not drawn, until a picture shows it.
+    hold: Option<u64>,
+    /// `ops` were recorded while holding or paused.
+    recorded: bool,
+    /// `anchor` (a report) may already have made some of `ops`.
+    loose: bool,
     /// Characters guessed, and how long the page took to show them (ms).
     guessed: u32,
     waits: Vec<u32>,
@@ -224,12 +259,50 @@ pub struct Typing {
 impl Typing {
     /// Edits are matched against the browser's line (else only typing).
     fn lines(&self) -> bool {
-        self.base.is_some() && self.style.as_ref().is_some_and(|s| s.background.is_some())
+        !self.simple && self.base.is_some() && self.style.as_ref().is_some_and(|s| s.background.is_some())
+    }
+
+    fn paused(&self) -> bool {
+        matches!((self.paused, self.style.as_ref().and_then(|s| s.field)), (Some((f, until)), Some(g)) if f == g && Instant::now() < until)
+    }
+
+    /// Edits are recorded but not drawn (see `Typing`).
+    fn unsure(&self) -> bool {
+        self.hold.is_some() || self.paused() || self.recorded || self.loose
     }
 
     /// Whether anything is drawn.
     pub fn active(&self) -> bool {
-        !self.ops.is_empty() || !self.preedit.is_empty()
+        (!self.ops.is_empty() && !self.unsure()) || !self.preedit.is_empty()
+    }
+
+    /// The page did something else than guessed: all guesses go, and none
+    /// are made in this field for a while.
+    fn mismatch(&mut self, why: &str) {
+        if let Some(f) = self.style.as_ref().and_then(|s| s.field) {
+            self.paused = Some((f, Instant::now() + PAUSE));
+            self.pauses += 1;
+            if self.pauses <= 3 || self.pauses % 50 == 0 {
+                log(&format!("typing: {why}; no guesses in this field for {} s ({} times so far)", PAUSE.as_secs(), self.pauses));
+            }
+        }
+        // Edits on their way still change the line.
+        let last = self.ops.last().map(|o| o.0);
+        self.unknown(last);
+    }
+
+    /// Holding and the pause are over: from the line the browser last
+    /// reported, which may have made some of the recorded edits.
+    fn settle(&mut self) {
+        if self.recorded && self.hold.is_none() && !self.paused() {
+            self.recorded = false;
+            self.anchor = self.base.as_ref().map(|b| b.text.clone());
+            self.confirmed = 0;
+            self.loose = !self.ops.is_empty() && self.anchor.is_some();
+            if self.anchor.is_none() {
+                self.ops.clear();
+            }
+        }
     }
 
     /// A caret event: where the caret is, the field's style, and (from the
@@ -244,15 +317,53 @@ impl Typing {
             return;
         };
         let Some(line) = line else { return };
+        self.settle();
+        // Guesses made without it stay as they are until they go.
+        let keep = self.simple && !self.ops.is_empty();
         let mut s = line.before;
         let c = s.len();
         s.extend(line.after);
         let text = Text { s, c };
         self.base = Some(Base { text: text.clone(), x, y, h, limit: line.limit });
+        if keep || self.recorded || self.hold.is_some() {
+            return;
+        }
+        if self.loose {
+            // The earlier report made ops[..j], this one ops[..k] (the
+            // fewest, as below); the same text again tells nothing.
+            let a = self.anchor.clone().unwrap();
+            if a == text {
+                return;
+            }
+            let found = (0..self.ops.len()).find_map(|j| {
+                let mut t = a.clone();
+                for k in j..self.ops.len() {
+                    t = t.apply(&self.ops[k].1)?;
+                    if t == text {
+                        return Some((j, k + 1));
+                    }
+                }
+                None
+            });
+            match found {
+                Some((j, k)) => {
+                    self.ops.drain(..j);
+                    self.confirmed = k - j;
+                    self.loose = false;
+                }
+                // Not after it (the earlier report was older than thought):
+                // from this one.
+                None => self.anchor = Some(text),
+            }
+            return;
+        }
         let states = self.states();
-        // The most edits the browser may have made (it makes them in order).
-        match (self.confirmed..states.len()).rev().find(|&k| states[k] == text) {
+        // The edits the browser has made (in order). Edits can lead back to
+        // an earlier state (typing and deleting a character): the fewest,
+        // as reports come in order; pictures tell when it made more.
+        match (self.confirmed..states.len()).find(|&k| states[k] == text) {
             Some(k) if self.anchor.is_some() => self.confirmed = k,
+            _ if !self.ops.is_empty() && self.anchor.is_some() => self.mismatch("the page changed the text differently"),
             _ => self.clear(),
         }
     }
@@ -273,15 +384,35 @@ impl Typing {
     /// An edit made (input number `q`): drawn if it can be.
     pub fn op(&mut self, q: u64, op: Op) {
         if self.style.is_none() || self.caret.is_none() {
-            return self.clear();
+            return self.unknown(Some(q));
         }
-        let ok = if self.lines() {
-            self.states().last().and_then(|t| t.apply(&op)).is_some()
-        } else {
-            matches!(op, Op::Insert(_))
-        };
-        if !ok {
-            return self.clear();
+        self.settle();
+        // Recorded edits no report told about (two round trips after the
+        // last): they changed nothing there is to see (End at the end, an
+        // input with no picture), so the browser's line has them.
+        let rtt = facet::RTT_MS.load(std::sync::atomic::Ordering::Relaxed).max(20);
+        if self.loose && self.ops.last().is_some_and(|o| o.2.elapsed() > Duration::from_millis(2 * rtt + 50)) {
+            self.clear();
+        }
+        if self.hold.is_some() || self.paused() {
+            // Recorded where the browser's line will tell (see `Typing`).
+            if self.base.is_none() || self.style.as_ref().is_some_and(|s| s.background.is_none()) {
+                return self.unknown(Some(q));
+            }
+            self.recorded = true;
+            self.simple = false;
+        } else if !self.loose {
+            let ok = if self.lines() {
+                self.states().last().and_then(|t| t.apply(&op)).is_some()
+            } else {
+                matches!(op, Op::Insert(_))
+            };
+            if !ok {
+                return self.unknown(Some(q));
+            }
+            if self.ops.is_empty() {
+                self.simple = !self.lines();
+            }
         }
         if let Op::Insert(s) = &op {
             for _ in s.chars() {
@@ -291,10 +422,22 @@ impl Typing {
         self.ops.push((q, op, Instant::now()));
     }
 
+    /// An input whose effect is not guessed (number `q`, if numbered): no
+    /// guesses until a picture shows it.
+    pub fn unknown(&mut self, q: Option<u64>) {
+        self.clear();
+        if let Some(q) = q {
+            self.hold = Some(self.hold.map_or(q, |h| h.max(q)));
+        }
+    }
+
     /// No guesses: what the browser last showed is what there is.
     pub fn clear(&mut self) {
         self.ops.clear();
         self.confirmed = 0;
+        self.simple = false;
+        self.recorded = false;
+        self.loose = false;
         self.anchor = self.base.as_ref().map(|b| b.text.clone());
     }
 
@@ -303,7 +446,8 @@ impl Typing {
         self.preedit = s;
     }
 
-    /// The picture now shows input up to `shown`: true if guesses went.
+    /// The picture now shows input up to `shown`: true if what is drawn
+    /// changed.
     pub fn presented(&mut self, shown: u64) -> bool {
         while let Some(&(q, at)) = self.typed_at.front() {
             if q > shown {
@@ -323,11 +467,31 @@ impl Typing {
             ));
             self.waits.clear();
         }
+        let was = self.active();
         let before = self.ops.len();
-        // A guess the page never confirms (it refused the edit) goes too.
-        if self.ops.first().is_some_and(|o| o.2.elapsed() > Duration::from_secs(2)) {
-            self.clear();
+        if self.hold.is_some_and(|q| q <= shown) {
+            self.hold = None;
+        }
+        self.settle();
+        let late = self.ops.first().is_some_and(|o| o.2.elapsed() > Duration::from_secs(2));
+        if self.loose || self.recorded {
+            // A picture shows them all: the browser's last report has them.
+            if self.ops.last().is_some_and(|o| o.0 <= shown) && !self.recorded {
+                self.clear();
+            } else if late {
+                let last = self.ops.last().map(|o| o.0);
+                self.unknown(last);
+            }
+        } else if late {
+            // A guess the page never shows (it refused the edit).
+            self.mismatch("the page did not show an edit in 2 s");
         } else if self.lines() {
+            // In the picture, so made by the browser: where its last report
+            // is that state, the report was after them.
+            let done = self.ops.iter().take_while(|o| o.0 <= shown).count();
+            if done > self.confirmed && self.base.as_ref().map(|b| &b.text) == self.states().get(done) {
+                self.confirmed = done;
+            }
             // Made by the browser and in the picture: the new anchor.
             let r = self.ops.iter().take(self.confirmed).take_while(|o| o.0 <= shown).count();
             if r > 0 {
@@ -337,8 +501,12 @@ impl Typing {
             }
         } else {
             self.ops.retain(|o| o.0 > shown);
+            if self.ops.is_empty() {
+                // From the browser's line from now on, where it sends it.
+                self.clear();
+            }
         }
-        self.ops.len() != before
+        self.ops.len() != before || self.active() != was
     }
 
     /// The guesses drawn, or None (nothing to draw, or it cannot be drawn
@@ -352,7 +520,7 @@ impl Typing {
         let font = FontRef::try_from_slice(&data).ok()?;
         let m = Metrics::new(&font, style)?;
         let pre: Vec<char> = self.preedit.chars().collect();
-        if self.lines() {
+        if self.lines() && !self.unsure() {
             let base = self.base.as_ref()?;
             let states = self.states();
             if states.len() != self.ops.len() + 1 {
@@ -379,7 +547,9 @@ impl Typing {
             draw(&m, style, &s[p..], caret - p, (target.c - p)..(target.c - p + pre.len()), start, base.y, base.h, clear)
         } else {
             let (x, y, _, h) = self.caret?;
-            let mut s: Vec<char> = self.ops.iter().filter_map(|o| if let Op::Insert(t) = &o.1 { Some(t.chars()) } else { None }).flatten().collect();
+            // (Edits not drawn while unsure: the composition only.)
+            let guessed = if self.unsure() { &[][..] } else { &self.ops[..] };
+            let mut s: Vec<char> = guessed.iter().filter_map(|o| if let Op::Insert(t) = &o.1 { Some(t.chars()) } else { None }).flatten().collect();
             let n = s.len();
             s.extend(pre.iter().copied());
             draw(&m, style, &s, s.len(), n..s.len(), x, y, h, 0.0)
@@ -551,7 +721,7 @@ mod tests {
     fn event(t: &mut Typing, s: &str) {
         let (b, a) = s.split_once('|').unwrap();
         let line = Line { before: b.chars().collect(), after: a.chars().collect(), limit: 500.0 };
-        let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]) };
+        let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]), field: Some(1) };
         t.caret(Some((10.0, 10.0, 1.0, 14.0)), Some(style), Some(line));
     }
 
@@ -587,9 +757,141 @@ mod tests {
         event(&mut t, "abcdef|");
         assert!(!t.active());
         assert_eq!(t.states(), vec![text("abcdef|")]);
-        // Edits that leave the line are not guessed.
-        t.op(2, Op::Right);
+        // And none for a while in this field.
+        t.op(2, Op::Insert("g".into()));
         assert!(!t.active());
+        // Another field is not paused (once the browser caught up).
+        t.clear();
+        t.hold = None;
+        t.style.as_mut().unwrap().field = Some(2);
+        t.op(3, Op::Insert("g".into()));
+        assert!(t.active());
+        t.clear();
+        // Edits that leave the line are not guessed.
+        t.op(4, Op::Right);
+        assert!(!t.active());
+    }
+
+    #[test]
+    fn after_an_unknown_key() {
+        let mut t = Typing::default();
+        event(&mut t, "ab|");
+        // Down: where the caret goes is not guessed.
+        t.unknown(Some(1));
+        t.op(2, Op::End);
+        assert!(!t.active());
+        // A picture shows Down; the browser reported the new line, with
+        // End made or not: recorded, not drawn.
+        event(&mut t, "Bo|ld");
+        assert!(t.presented(1) || !t.active());
+        t.op(3, Op::Insert("e".into()));
+        assert!(!t.active());
+        // The next report tells: End made, "e" too.
+        event(&mut t, "Bolde|");
+        assert!(t.active() || t.ops.is_empty());
+        assert_eq!(t.states().last(), Some(&text("Bolde|")));
+        t.op(4, Op::Insert("r".into()));
+        assert!(t.active());
+        assert_eq!(t.states().last(), Some(&text("Bolder|")));
+        assert!(t.paused.is_none());
+    }
+
+    #[test]
+    fn recorded_edits_that_show_nothing() {
+        let mut t = Typing::default();
+        event(&mut t, "Hello|");
+        // Down puts the caret at the end already; End then changes nothing,
+        // and no picture shows it.
+        t.unknown(Some(1));
+        t.op(2, Op::End);
+        event(&mut t, "Bold|");
+        t.presented(1);
+        assert!(t.loose);
+        // Typing much later: guessed from the line.
+        t.ops[0].2 -= Duration::from_secs(1);
+        t.op(3, Op::Insert("e".into()));
+        assert!(t.active());
+        assert_eq!(t.states().last(), Some(&text("Bolde|")));
+    }
+
+    #[test]
+    fn typing_on_through_a_hold() {
+        let mut t = Typing::default();
+        event(&mut t, "ab|");
+        // Enter, then typing faster than pictures come.
+        t.unknown(Some(1));
+        for (q, c) in [(2, "c"), (3, "d"), (4, "e")] {
+            t.op(q, Op::Insert(c.into()));
+        }
+        assert!(!t.active());
+        // A picture shows Enter; the browser's report had "c" already.
+        event(&mut t, "c|");
+        t.presented(1);
+        t.op(5, Op::Insert("f".into()));
+        assert!(!t.active());
+        // The next one has "cd": from there, guessed.
+        event(&mut t, "cd|");
+        assert!(t.active());
+        assert_eq!(t.states().last(), Some(&text("cdef|")));
+        // Typing stops after a hold: the picture showing all settles it.
+        t.unknown(Some(6));
+        t.op(7, Op::Insert("x".into()));
+        event(&mut t, "x|");
+        assert!(t.presented(7) || !t.active());
+        assert!(t.ops.is_empty() && !t.unsure());
+        t.op(8, Op::Insert("y".into()));
+        assert_eq!(t.states().last(), Some(&text("xy|")));
+    }
+
+    #[test]
+    fn back_to_an_earlier_state() {
+        let mut t = Typing::default();
+        event(&mut t, "brw|");
+        t.op(1, Op::Insert("n".into()));
+        t.op(2, Op::Backspace);
+        // Before or after both edits: taken as before.
+        event(&mut t, "brw|");
+        assert_eq!(t.confirmed, 0);
+        event(&mut t, "brwn|");
+        assert_eq!(t.confirmed, 1);
+        event(&mut t, "brw|");
+        assert_eq!(t.confirmed, 2);
+        assert!(t.presented(2));
+        assert!(!t.active());
+        // No report after: the picture tells.
+        t.op(3, Op::Insert("n".into()));
+        t.op(4, Op::Backspace);
+        event(&mut t, "brw|");
+        assert!(t.presented(4));
+        assert!(!t.active());
+        assert!(t.paused.is_none());
+    }
+
+    #[test]
+    fn guesses_made_before_the_line_is_known() {
+        let mut t = Typing::default();
+        let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]), field: Some(1) };
+        // An empty paragraph: no line.
+        t.caret(Some((10.0, 10.0, 1.0, 14.0)), Some(style), None);
+        t.op(1, Op::Insert("a".into()));
+        t.op(2, Op::Insert("b".into()));
+        // The line comes with the first edit made: the guesses stay.
+        event(&mut t, "a|");
+        assert_eq!(t.ops.len(), 2);
+        assert!(t.presented(1));
+        assert!(t.active());
+        // Once they went, edits are matched against the line.
+        event(&mut t, "ab|");
+        assert!(t.presented(2));
+        assert!(!t.active());
+        t.op(3, Op::Left);
+        assert_eq!(t.states().last(), Some(&text("a|b")));
+    }
+
+    #[test]
+    fn no_break_spaces() {
+        let l = line(&serde_json::json!({"line": {"b": "a\u{a0}", "a": "", "w": 100.0}})).unwrap();
+        assert_eq!(l.before, ['a', ' ']);
     }
 
     #[test]
@@ -597,7 +899,7 @@ mod tests {
         // Needs a font file; DejaVu where the system has it.
         let Ok(data) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf") else { return };
         note_font(&Arc::new(data));
-        let style = Style { families: vec!["dejavu sans mono".into()], size: 16.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]) };
+        let style = Style { families: vec!["dejavu sans mono".into()], size: 16.0, weight: 400, italic: false, color: [0; 3], background: Some([255; 3]), field: Some(1) };
         let mut t = Typing::default();
         let line = |b: &str, a: &str| Some(Line { before: b.chars().collect(), after: a.chars().collect(), limit: 500.0 });
         // Monospace: each character is the same width.
@@ -621,6 +923,7 @@ mod tests {
         assert_eq!(o2.x, o.x);
         assert!(o2.w > o.w);
         // A line too long for the field is left to the page.
+        let mut t = Typing::default();
         t.caret(Some((100.0, 20.0, 1.0, 19.0)), Some(style.clone()), Some(Line { before: "abcd".chars().collect(), after: vec![], limit: 3.0 * ch }));
         t.op(2, Op::Insert("e".into()));
         assert!(t.overlay().is_none());
@@ -629,12 +932,15 @@ mod tests {
     #[test]
     fn without_lines_only_typing() {
         let mut t = Typing::default();
-        let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: None };
+        let style = Style { families: vec![], size: 12.0, weight: 400, italic: false, color: [0; 3], background: None, field: Some(1) };
         t.caret(Some((10.0, 10.0, 1.0, 14.0)), Some(style), None);
         t.op(1, Op::Insert("a".into()));
         assert!(t.active());
         t.op(2, Op::Backspace);
         assert!(!t.active());
+        // Guessed again once the browser made the backspace.
+        t.presented(2);
+        t.caret(Some((10.0, 10.0, 1.0, 14.0)), t.style.clone(), None);
         t.op(3, Op::Insert("b".into()));
         assert!(t.presented(3));
         assert!(!t.active());
