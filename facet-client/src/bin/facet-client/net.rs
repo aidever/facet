@@ -16,11 +16,12 @@ pub use facet_sdk::conn::{Tls, CERT_MISMATCH};
 /// Both connections of a session carry its id; the view says it reports
 /// the records it has drawn (on the input connection), so the server keeps
 /// pictures it has not sent yet where it can merge them, and that it numbers
-/// its input events, so the server says which ones pictures reflect.
+/// its input events, so the server says which ones pictures reflect, and
+/// that it takes records as the XOR with recent ones.
 pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String], session: &str) -> io::Result<Tls> {
     let mut extra = serde_json::json!({ "session": session });
     if role == "view" {
-        extra["caps"] = serde_json::json!(["drawn", "echo"]);
+        extra["caps"] = serde_json::json!(["drawn", "echo", "xor"]);
     }
     if !fonts.is_empty() {
         extra["fonts"] = serde_json::json!(fonts);

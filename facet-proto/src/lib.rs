@@ -37,6 +37,7 @@
 //!     and the time it had work to do (running totals); the server then
 //!     keeps only as many pictures on the way as it can draw over a round
 //!     trip and merges the rest.
+//!   - `"xor"`: the server may send records as `KIND_RECORD_XOR`.
 //!   - `"echo"`: the client numbers its input events (`"q"`, increasing);
 //!     the view stream says which ones the pictures reflect with
 //!     `{"t":"echo","q":n}`, sent ahead of the record that shows the page's
@@ -69,8 +70,16 @@ pub const KIND_FONT: u8 = 6;
 /// files the client did not list as cached in its view hello
 /// (`"fonts": [hex SHA-256, ...]`).
 pub const KIND_FONT_DATA: u8 = 7;
+/// A record as the byte-wise XOR with one the client received shortly
+/// before: `back: u8` (1: the record just before, up to
+/// [`xor::HISTORY`]), then the XOR (as long as both records). Only for
+/// viewers whose hello has the cap `"xor"`. A page that animates changes
+/// numbers in place, so most of the XOR is zeros, which compress far better
+/// than the record itself.
+pub const KIND_RECORD_XOR: u8 = 8;
 
 pub mod video;
+pub mod xor;
 
 /// The control connection (`"role": "control"`, any `"v"`): requests and
 /// replies, one JSON object per line each way, on the same TLS port.

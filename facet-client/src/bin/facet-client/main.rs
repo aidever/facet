@@ -47,7 +47,7 @@ use net::Outbox;
 use facet::webrender::api::DocumentId;
 use facet::gpu::{Gpu, GpuTarget};
 use facet::{EngineMsg, Frame, Session};
-use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_RECORD, KIND_VIDEO};
+use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_RECORD, KIND_RECORD_XOR, KIND_VIDEO};
 use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -437,6 +437,8 @@ fn session(
                 let mut downloads = files::Downloads::default();
                 let mut videos = video::Videos::default();
                 let result = (|| -> std::io::Result<()> {
+                    // The records received lately (see KIND_RECORD_XOR).
+                    let mut records = facet_proto::xor::History::default();
                     loop {
                         let mut kind = [0u8; 1];
                         if let Err(e) = z.read_exact(&mut kind) {
@@ -447,7 +449,17 @@ fn session(
                         }
                         let Some(payload) = facet::read_chunk(&mut z)? else { return Ok(()) };
                         let msg = match kind[0] {
-                            KIND_RECORD => EngineMsg::Record(facet::decode_record(&payload)?),
+                            KIND_RECORD => {
+                                let rec = facet::decode_record(&payload)?;
+                                records.push(payload);
+                                EngineMsg::Record(rec)
+                            }
+                            KIND_RECORD_XOR => match records.decode(&payload) {
+                                Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
+                                None => {
+                                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record XOR without its base"))
+                                }
+                            },
                             KIND_IMAGE if payload.len() > 8 => {
                                 let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
                                 match facet::decode_webp_bgra(&payload[8..]) {

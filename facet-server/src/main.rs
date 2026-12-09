@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, KIND_RECORD, PROTOCOL};
+use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, KIND_RECORD, KIND_RECORD_XOR, PROTOCOL};
 
 use access::{Access, Grant, Level};
 use browser::{Browser, MAGIC};
@@ -421,7 +421,7 @@ impl Server {
                     let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone() });
                     self.sessions.lock().unwrap().insert(s.clone(), entry);
                 }
-                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo);
+                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo, cap("xor"));
                 if let Some(s) = &session {
                     self.sessions.lock().unwrap().remove(s);
                 }
@@ -469,6 +469,7 @@ impl Server {
         mut sent_fonts: HashSet<[u8; 32]>,
         mut credit: Option<Credit>,
         echo: Option<Arc<browser::Echo>>,
+        xor: bool,
     ) -> std::io::Result<()> {
         let shared = &browser.shared;
         let mut hub = shared.lock();
@@ -508,7 +509,7 @@ impl Server {
         let mut stats = ViewStats::new(id);
 
         let result = (|| -> std::io::Result<()> {
-            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?;
+            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?.with_xor(xor);
             w.raw(MAGIC)?;
             let access = serde_json::json!({"t": "access", "access": grant.level.name(), "profile": browser.config().profile_id});
             w.raw(&frame(KIND_EVENT, access.to_string().as_bytes()))?;
@@ -677,7 +678,7 @@ impl Server {
                     }
                     let record = match &o {
                         Out::Raw(f) => {
-                            w.raw(f)?;
+                            w.frame(f)?;
                             // Live records only: the client counts from "live" on.
                             sent_records += (live_sent && f[0] == KIND_RECORD) as u64;
                             f[0] == KIND_RECORD
@@ -980,11 +981,36 @@ const VIEW_WINDOW_LOG: u32 = 26;
 struct ViewWriter<W: Write> {
     enc: Option<zstd::stream::write::Encoder<'static, W>>,
     out: Option<W>,
+    /// The viewer takes `KIND_RECORD_XOR`: the records it has.
+    xor: Option<facet_proto::xor::History>,
 }
 
 impl<W: Write> ViewWriter<W> {
     fn new(w: W) -> std::io::Result<Self> {
-        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None })
+        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None })
+    }
+
+    /// Sends records as the XOR with a recent one where that pays.
+    fn with_xor(mut self, on: bool) -> Self {
+        self.xor = on.then(Default::default);
+        self
+    }
+
+    /// Writes one log frame: a record possibly as `KIND_RECORD_XOR`.
+    fn frame(&mut self, f: &[u8]) -> std::io::Result<()> {
+        if let Some(h) = &mut self.xor {
+            if f.len() >= 5 && f[0] == KIND_RECORD {
+                if let Some((back, x)) = h.encode(&f[5..]) {
+                    let mut out = Vec::with_capacity(x.len() + 6);
+                    out.push(KIND_RECORD_XOR);
+                    out.extend_from_slice(&(x.len() as u32 + 1).to_le_bytes());
+                    out.push(back);
+                    out.extend_from_slice(&x);
+                    return self.raw(&out);
+                }
+            }
+        }
+        self.raw(f)
     }
 
     /// Level 3 with a long window: a page's next display list is mostly the
@@ -1007,6 +1033,10 @@ impl<W: Write> ViewWriter<W> {
     }
 
     fn sealed(&mut self, data: &[u8]) -> std::io::Result<()> {
+        // Records the viewer gets from here are not seen by `frame`.
+        if let Some(h) = &mut self.xor {
+            h.clear();
+        }
         if let Some(e) = self.enc.take() {
             self.out = Some(e.finish()?);
         }
