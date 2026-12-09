@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "facet-client"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -1159,18 +1159,18 @@ dependencies = [
 
 [[package]]
 name = "facet-proto"
-version = "2.1.6"
+version = "2.1.7"
 
 [[package]]
 name = "facet-relay"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "facet-sdk"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "base64",
  "dirs",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "facet-server"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "base64",
  "bincode",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "facet-web-bridge"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "facet-proto",
  "libc",
