@@ -36,7 +36,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,43 @@ static ENGINE: Mutex<Option<mpsc::Sender<EngineMsg>>> = Mutex::new(None);
 const MAC: bool = cfg!(target_os = "macos");
 /// The server pings every 15 s; this much silence means the link is dead.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Records the network thread may hand the engine ahead of what it has
+/// drawn. Beyond that it stops reading, the connection's window fills up
+/// and the server merges what piles up into the newest picture, so a slow
+/// client shows fewer pictures instead of older ones.
+const MAX_PENDING_RECORDS: usize = 8;
+
+/// Records handed to the engine and not yet drawn (see `MAX_PENDING_RECORDS`).
+#[derive(Default)]
+struct Backlog {
+    records: Mutex<usize>,
+    drawn: Condvar,
+}
+
+impl Backlog {
+    /// Waits while the engine is too far behind; false once `alive` ends.
+    fn wait_for_room(&self, alive: &AtomicBool) -> bool {
+        let mut n = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= MAX_PENDING_RECORDS {
+            if !alive.load(Ordering::Relaxed) {
+                return false;
+            }
+            n = self.drawn.wait_timeout(n, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+
+    fn handed(&self) {
+        *self.records.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
+    fn drawn(&self, n: usize) {
+        let mut r = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        *r = r.saturating_sub(n);
+        self.drawn.notify_all();
+    }
+}
 /// Input pings carry an id the server answers on the view stream (servers
 /// before 1.3.1 do not), measuring the latency shown in the title.
 const PING_EVERY: Duration = Duration::from_secs(2);
@@ -285,10 +322,12 @@ fn session(
     }
 
     let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let backlog = Arc::new(Backlog::default());
     *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
     {
         let (tx, proxy, fatal, outbox, pings) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
+        let (backlog, alive) = (backlog.clone(), alive.clone());
         thread::Builder::new()
             .name("net".into())
             .spawn(move || {
@@ -395,6 +434,12 @@ fn session(
                             }
                             _ => continue,
                         };
+                        if matches!(msg, EngineMsg::Record(_)) {
+                            if !backlog.wait_for_room(&alive) {
+                                return Ok(());
+                            }
+                            backlog.handed();
+                        }
                         if tx.send(msg).is_err() {
                             return Ok(());
                         }
@@ -404,7 +449,7 @@ fn session(
             })
             .unwrap_or_else(|e| fail(format!("network thread: {e}")));
     }
-    let why = engine(tx, rx, proxy, latest);
+    let why = engine(tx, rx, proxy, latest, &backlog);
     alive.store(false, Ordering::Relaxed);
     let _ = view_sock.shutdown(std::net::Shutdown::Both);
     if let Some(msg) = fatal.lock().unwrap().take() {
@@ -420,8 +465,11 @@ fn engine(
     rx: mpsc::Receiver<EngineMsg>,
     proxy: &EventLoopProxy<UserEvent>,
     latest: &Arc<Mutex<Option<Frame>>>,
+    backlog: &Backlog,
 ) -> String {
     let mut records = 0usize;
+    // Records applied in the last round, given back once it is drawn.
+    let mut applied = 0usize;
     let mut first_frame = true;
     let mut session = Session::new(tx);
     let mut last_view = None;
@@ -437,6 +485,11 @@ fn engine(
     // Video statistics, logged every 10 s while video plays.
     let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
     loop {
+        // The last round is drawn: the network thread may read on.
+        if applied > 0 {
+            backlog.drawn(applied);
+            applied = 0;
+        }
         let first = if session.scroll_active() {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(m) => m,
@@ -462,6 +515,7 @@ fn engine(
             match m {
                 EngineMsg::Record(rec) => {
                     records += 1;
+                    applied += 1;
                     if records == 1 {
                         log("first record received");
                     }

@@ -66,6 +66,8 @@ pub struct Hub {
     /// uncompressed (`frames[i]` has absolute index `tail_base + i`).
     pub segments: Vec<Segment>,
     pub frames: Vec<Frame>,
+    /// When each frame of `frames` was logged (how long a viewer waits).
+    times: Vec<Instant>,
     pub tail_base: usize,
     /// Absolute index of the first frame of the log.
     pub base: usize,
@@ -92,6 +94,14 @@ impl Hub {
         self.tail_base + self.frames.len()
     }
 
+    /// How long the oldest frame a viewer at `next` has not been sent has
+    /// been waiting; `None` when it has everything or is inside the sealed
+    /// part (a joining viewer's replay).
+    pub fn lag(&self, next: usize) -> Option<Duration> {
+        let i = next.checked_sub(self.tail_base)?;
+        self.times.get(i).map(|t| t.elapsed())
+    }
+
     /// The log from absolute index `next` on, appended to `out`; `None` if
     /// that position is no longer (or not as such) available: dropped, or
     /// inside a segment sealed since (a viewer that far behind reconnects).
@@ -111,6 +121,7 @@ impl Hub {
     fn clear_log(&mut self, base: usize) {
         self.segments.clear();
         self.frames.clear();
+        self.times.clear();
         self.base = base;
         self.tail_base = base;
         self.bytes = 0;
@@ -183,6 +194,7 @@ impl Shared {
         hub.bytes += frame.len();
         hub.tail_bytes += frame.len();
         hub.frames.push(Arc::new(frame));
+        hub.times.push(Instant::now());
         if hub.tail_bytes >= SEGMENT {
             // Seal what every viewer already has (a viewer sent part of the
             // tail must get the rest as frames, not as a segment).
@@ -205,6 +217,7 @@ impl Shared {
                         hub.tail_bytes -= raw_len;
                         hub.segments.push(Segment { start, data: Arc::new(data) });
                         hub.frames.drain(..n);
+                        hub.times.drain(..n);
                         hub.tail_base = cut;
                     }
                     Err(e) => eprintln!("facet-server: compressing the replay log: {e}"),
@@ -314,6 +327,7 @@ impl Shared {
                 let removed: usize = hub.frames[..n].iter().map(|f| f.len()).sum();
                 hub.tail_bytes -= removed;
                 hub.frames.drain(..n);
+                hub.times.drain(..n);
                 hub.tail_base = cut;
             }
             hub.segments.insert(0, Segment { start: cut - k, data: Arc::new(data) });
@@ -516,6 +530,19 @@ mod tests {
         // Newest of each, in log order.
         let first: serde_json::Value = serde_json::from_slice(&all[5..5 + u32::from_le_bytes(all[1..5].try_into().unwrap()) as usize]).unwrap();
         assert_eq!(first["s"], p - 2);
+    }
+
+    #[test]
+    fn lag_is_the_age_of_the_oldest_unsent_frame() {
+        let shared = Shared::new(1 << 30);
+        shared.new_generation(1);
+        shared.log(1, vec![1u8; 10]);
+        std::thread::sleep(Duration::from_millis(30));
+        shared.log(1, vec![2u8; 10]);
+        let hub = shared.lock();
+        assert!(hub.lag(0).unwrap() >= Duration::from_millis(30));
+        assert!(hub.lag(1).unwrap() < Duration::from_millis(30));
+        assert!(hub.lag(2).is_none(), "nothing unsent");
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod files;
 mod hub;
 mod images;
 mod logbuf;
+mod netinfo;
 mod profile;
 mod profiledata;
 mod sysstats;
@@ -35,13 +36,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, PROTOCOL};
+use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, KIND_RECORD, PROTOCOL};
 
 use access::{Access, Grant, Level};
 use browser::{Browser, MAGIC};
@@ -53,6 +55,115 @@ use hub::{Frame, Out, Viewer};
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// Clients ping their input connection at the same rate.
 const INPUT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A viewer whose oldest unsent log frame waited this long gets the newest
+/// picture instead of every one in between (also without a rate measurement).
+const COALESCE_AFTER: Duration = Duration::from_millis(100);
+/// Merging also pays off when sending the backlog as is would take longer
+/// than this at the measured rate.
+const FRAME_BUDGET: Duration = Duration::from_millis(33);
+/// About how much zstd shrinks log frames on the wire.
+const WIRE_RATIO: usize = 4;
+
+/// Whether to merge `log` (what a live viewer is about to get) into the
+/// newest state: it holds pictures that would be outdated on arrival.
+fn should_coalesce(log: &[Out], lag: Option<Duration>, info: Option<&netinfo::TcpStats>) -> bool {
+    let (mut records, mut bytes) = (0, 0);
+    for o in log {
+        match o {
+            Out::Raw(f) => {
+                records += (f[0] == KIND_RECORD) as usize;
+                bytes += f.len();
+            }
+            Out::Sealed(_) => return false, // a joining viewer's replay
+        }
+    }
+    let Some(lag) = lag else { return false };
+    records >= 2
+        && (lag >= COALESCE_AFTER
+            || info.and_then(|i| netinfo::send_time(i, bytes / WIRE_RATIO)).is_some_and(|t| t > FRAME_BUDGET))
+}
+
+/// What a viewer's connection went through, logged once a minute when it
+/// had to skip pictures or fell behind.
+struct ViewStats {
+    id: u64,
+    since: Instant,
+    merges: u32,
+    records_in: usize,
+    records_out: usize,
+    cuts: usize,
+    merge_time: Duration,
+    max_lag: Duration,
+    interrupted: u32,
+    tcp: Option<netinfo::TcpStats>,
+}
+
+impl ViewStats {
+    fn new(id: u64) -> Self {
+        ViewStats {
+            id,
+            since: Instant::now(),
+            merges: 0,
+            records_in: 0,
+            records_out: 0,
+            cuts: 0,
+            merge_time: Duration::ZERO,
+            max_lag: Duration::ZERO,
+            interrupted: 0,
+            tcp: None,
+        }
+    }
+
+    fn coalesced(&mut self, records_in: usize, records_out: usize, cuts: usize, took: Duration) {
+        self.merges += 1;
+        self.records_in += records_in;
+        self.records_out += records_out;
+        self.cuts += cuts;
+        self.merge_time = self.merge_time.max(took);
+    }
+
+    fn lag(&mut self, l: Duration) {
+        self.max_lag = self.max_lag.max(l);
+    }
+
+    fn tcp(&mut self, i: &netinfo::TcpStats) {
+        self.tcp = Some(*i);
+    }
+
+    fn interrupted(&mut self) {
+        self.interrupted += 1;
+    }
+
+    fn maybe_log(&mut self) {
+        if self.since.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        if self.merges > 0 || self.max_lag >= COALESCE_AFTER {
+            let tcp = self.tcp.map_or(String::new(), |t| {
+                format!(
+                    ", {:.1} Mbit/s{}, rtt {} ms (min {} ms)",
+                    t.delivery_rate as f64 * 8.0 / 1e6,
+                    if t.app_limited { " (app limited)" } else { "" },
+                    t.rtt.as_millis(),
+                    t.min_rtt.as_millis()
+                )
+            });
+            eprintln!(
+                "facet-server: viewer {}: max backlog {} ms; {} merges ({} records -> {}, {} tile cuts, slowest {} ms), {} interrupted writes{tcp}",
+                self.id,
+                self.max_lag.as_millis(),
+                self.merges,
+                self.records_in,
+                self.records_out,
+                self.cuts,
+                self.merge_time.as_millis(),
+                self.interrupted
+            );
+        }
+        *self = ViewStats { tcp: self.tcp, ..ViewStats::new(self.id) };
+    }
+}
 
 static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
 
@@ -266,6 +377,12 @@ impl Server {
         let generation = hub.generation;
         drop(hub);
 
+        let fd = tls.sock.as_raw_fd();
+        let mut lowat = netinfo::LOWAT_START;
+        netinfo::set_notsent_lowat(fd, lowat);
+        let coalesce = std::env::var_os("FACET_NO_COALESCE").is_none();
+        let mut stats = ViewStats::new(id);
+
         let result = (|| -> std::io::Result<()> {
             let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?;
             w.raw(MAGIC)?;
@@ -280,8 +397,14 @@ impl Server {
             w.flush()?;
             let ping = Arc::new(frame(KIND_EVENT, br#"{"t":"ping"}"#));
             let mut live_sent = false;
+            // Log frames of the last round that were not written because
+            // newer ones came in: merged with those (see below).
+            let mut carry: Vec<Frame> = Vec::new();
             loop {
-                let mut out: Vec<Out> = Vec::new();
+                let mut first: Vec<Frame> = Vec::new();
+                let mut log: Vec<Out> = Vec::new();
+                let mut media: Vec<Frame> = Vec::new();
+                let lag;
                 {
                     let mut hub = shared.lock();
                     let deadline = Instant::now() + PING_EVERY;
@@ -289,7 +412,7 @@ impl Server {
                         if hub.generation != generation {
                             return Ok(()); // the browser restarted; the client reconnects
                         }
-                        let mut log = Vec::new();
+                        let from = next;
                         match hub.read_from(next, &mut log) {
                             Some(end) => next = end,
                             None => {
@@ -297,46 +420,122 @@ impl Server {
                                 return Ok(());
                             }
                         }
-                        for o in log {
-                            if let Out::Raw(f) = &o {
-                                if f[0] == KIND_FONT && f.len() >= 45 {
-                                    let h: [u8; 32] = f[13..45].try_into().unwrap();
-                                    if sent_fonts.insert(h) {
-                                        if let Some(d) = hub.fonts.get(&h) {
-                                            out.push(Out::Raw(d.clone()));
-                                        }
-                                    }
-                                }
-                            }
-                            out.push(o);
-                        }
                         if let Some(v) = hub.viewers.get_mut(&id) {
                             v.next = next;
-                            out.extend(v.queue.drain(..).map(Out::Raw));
-                            out.extend(v.live.drain(..).map(Out::Raw));
-                            out.extend(v.video.drain(..).map(Out::Raw));
+                            first.extend(v.queue.drain(..));
+                            media.extend(v.live.drain(..));
+                            media.extend(v.video.drain(..));
                         }
-                        if !out.is_empty() {
+                        if !log.is_empty() || !first.is_empty() || !media.is_empty() || !carry.is_empty() {
+                            lag = if carry.is_empty() { hub.lag(from) } else { Some(COALESCE_AFTER) };
                             break;
                         }
                         if Instant::now() >= deadline {
-                            out.push(Out::Raw(ping.clone()));
+                            first.push(ping.clone());
+                            lag = None;
                             break;
                         }
                         hub = shared.wait(hub, deadline - Instant::now());
                     }
                 }
-                for o in &out {
-                    match o {
-                        Out::Raw(f) => w.raw(f)?,
-                        Out::Sealed(z) => w.sealed(z)?,
+                if !carry.is_empty() {
+                    let mut all: Vec<Out> = carry.drain(..).map(Out::Raw).collect();
+                    all.append(&mut log);
+                    log = all;
+                }
+
+                // Behind: send the newest picture instead of every one in between.
+                let info = netinfo::tcp_info(fd);
+                if coalesce && should_coalesce(&log, lag, info.as_ref()) {
+                    let t = Instant::now();
+                    let raw: Vec<&Frame> = log.iter().filter_map(|o| if let Out::Raw(f) = o { Some(f) } else { None }).collect();
+                    let mut c = compact::Compactor::delta();
+                    match raw.iter().try_for_each(|f| c.frame(f)) {
+                        Ok(()) => {
+                            let records = c.records_in;
+                            let cuts = c.cuts;
+                            let merged = c.finish();
+                            stats.coalesced(records, merged.iter().filter(|f| f[0] == KIND_RECORD).count(), cuts, t.elapsed());
+                            log = merged.into_iter().map(|f| Out::Raw(Arc::new(f))).collect();
+                        }
+                        Err(e) => eprintln!("facet-server: viewer {id}: merging its backlog: {e}"),
                     }
+                }
+                if let Some(l) = lag {
+                    stats.lag(l);
+                }
+                if let Some(i) = &info {
+                    stats.tcp(i);
+                    if let Some(v) = netinfo::lowat_for(i) {
+                        if v.abs_diff(lowat) > lowat / 4 {
+                            lowat = v;
+                            netinfo::set_notsent_lowat(fd, lowat);
+                        }
+                    }
+                }
+                // Font files the log's KIND_FONT frames announce, before them.
+                let mut fonts: HashMap<usize, ([u8; 32], Frame)> = HashMap::new();
+                {
+                    let hub = shared.lock();
+                    for (i, o) in log.iter().enumerate() {
+                        if let Out::Raw(f) = o {
+                            if f[0] == KIND_FONT && f.len() >= 45 {
+                                let h: [u8; 32] = f[13..45].try_into().unwrap();
+                                if !sent_fonts.contains(&h) {
+                                    if let Some(d) = hub.fonts.get(&h) {
+                                        sent_fonts.insert(h);
+                                        fonts.insert(i, (h, d.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pongs and one-off events first: they must not wait behind pictures.
+                for f in &first {
+                    w.raw(f)?;
+                }
+                let mut log = log.into_iter().enumerate().peekable();
+                while let Some((i, o)) = log.next() {
+                    if let Some((_, d)) = fonts.remove(&i) {
+                        w.raw(&d)?;
+                    }
+                    let record = match &o {
+                        Out::Raw(f) => {
+                            w.raw(f)?;
+                            f[0] == KIND_RECORD
+                        }
+                        Out::Sealed(z) => {
+                            w.sealed(z)?;
+                            false
+                        }
+                    };
+                    // Live, at a record boundary, with more to write: when the
+                    // log has moved on meanwhile, the rest is merged with it
+                    // instead of being sent as is.
+                    if record && live_sent && coalesce && log.peek().is_some() && shared.lock().end() > next {
+                        carry = log
+                            .by_ref()
+                            .filter_map(|(_, o)| if let Out::Raw(f) = o { Some(f) } else { None })
+                            .collect();
+                        // Their font files go out with them next round.
+                        for (h, _) in fonts.drain().map(|(_, v)| v) {
+                            sent_fonts.remove(&h);
+                        }
+                        stats.interrupted();
+                        break;
+                    }
+                }
+                for f in &media {
+                    w.raw(f)?;
                 }
                 if !live_sent {
                     live_sent = true;
                     w.raw(&frame(KIND_EVENT, br#"{"t":"live"}"#))?;
                 }
                 w.flush()?;
+                stats.maybe_log();
                 // Viewers' queues shrank: a waiting file transfer may go on.
                 shared.notify();
             }
@@ -567,6 +766,9 @@ fn main() {
 /// A viewer's stream: a sequence of zstd frames. Live data goes through a
 /// streaming encoder; sealed log segments (complete zstd frames) are copied
 /// in between, which ends the current encoder frame first.
+/// zstd window of the view stream (64 MiB; see `ViewWriter::encoder`).
+const VIEW_WINDOW_LOG: u32 = 26;
+
 struct ViewWriter<W: Write> {
     enc: Option<zstd::stream::write::Encoder<'static, W>>,
     out: Option<W>,
@@ -574,13 +776,24 @@ struct ViewWriter<W: Write> {
 
 impl<W: Write> ViewWriter<W> {
     fn new(w: W) -> std::io::Result<Self> {
-        Ok(ViewWriter { enc: Some(zstd::stream::write::Encoder::new(w, 3)?), out: None })
+        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None })
+    }
+
+    /// Level 3 with a long window: a page's next display list is mostly the
+    /// previous one, which a 2 MiB default window loses for large pages.
+    /// Decoders accept windows up to 2^27 by default, so every client can
+    /// read this.
+    fn encoder(w: W) -> std::io::Result<zstd::stream::write::Encoder<'static, W>> {
+        let mut e = zstd::stream::write::Encoder::new(w, 3)?;
+        e.window_log(VIEW_WINDOW_LOG)?;
+        e.long_distance_matching(true)?;
+        Ok(e)
     }
 
     fn raw(&mut self, data: &[u8]) -> std::io::Result<()> {
         if self.enc.is_none() {
             let w = self.out.take().expect("writer");
-            self.enc = Some(zstd::stream::write::Encoder::new(w, 3)?);
+            self.enc = Some(Self::encoder(w)?);
         }
         self.enc.as_mut().unwrap().write_all(data)
     }
@@ -620,5 +833,57 @@ mod view_tests {
         let mut s = String::new();
         d.read_to_string(&mut s).unwrap();
         assert_eq!(s, "magic-sealed-one-sealed-two-live");
+    }
+
+    /// The next display list of a large page is found in the previous one,
+    /// and a decoder with default limits (as clients use) reads the stream.
+    #[test]
+    fn long_window_reaches_the_previous_picture() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let block: Vec<u8> = (0..8 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let mut w = ViewWriter::new(Vec::new()).unwrap();
+        w.raw(&block).unwrap();
+        w.flush().unwrap();
+        w.raw(&block).unwrap();
+        w.flush().unwrap();
+        let bytes = w.enc.take().unwrap().finish().unwrap();
+        assert!(bytes.len() < block.len() + block.len() / 10, "{} bytes for two copies of {}", bytes.len(), block.len());
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(&bytes[..]).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), 2 * block.len());
+        assert!(out[block.len()..] == block[..]);
+    }
+
+    fn rec(n: usize) -> Out {
+        Out::Raw(Arc::new(frame(KIND_RECORD, &vec![0u8; n])))
+    }
+
+    #[test]
+    fn coalescing_decision() {
+        let ms = Duration::from_millis;
+        let two = [rec(10), rec(10)];
+        // One record: nothing to merge; a replay: never; no lag: not behind.
+        assert!(!should_coalesce(&[rec(10)], Some(ms(500)), None));
+        assert!(!should_coalesce(&[Out::Sealed(Arc::new(vec![])), rec(1), rec(1)], Some(ms(500)), None));
+        assert!(!should_coalesce(&two, None, None));
+        // Behind by time.
+        assert!(!should_coalesce(&two, Some(ms(5)), None));
+        assert!(should_coalesce(&two, Some(ms(100)), None));
+        // Behind by what the link can carry: 4 MB raw ~ 1 MB on the wire,
+        // 1 s at 1 MB/s; fine at 1 GB/s; no verdict from an app-limited rate.
+        let big = [rec(2 << 20), rec(2 << 20)];
+        let slow = netinfo::TcpStats { delivery_rate: 1 << 20, ..Default::default() };
+        let fast = netinfo::TcpStats { delivery_rate: 1 << 30, ..Default::default() };
+        let idle = netinfo::TcpStats { app_limited: true, ..slow };
+        assert!(should_coalesce(&big, Some(ms(5)), Some(&slow)));
+        assert!(!should_coalesce(&big, Some(ms(5)), Some(&fast)));
+        assert!(!should_coalesce(&big, Some(ms(5)), Some(&idle)));
     }
 }

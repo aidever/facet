@@ -19,8 +19,11 @@
 //! - **input**: the client sends one JSON object per line (mouse, keys, text,
 //!   resize, clipboard, uploads, pings). The server never writes to it; a
 //!   ping with an `"id"` is answered on the view stream with the event
-//!   `{"t":"pong","id":...}` (to every viewer, after what they have queued),
-//!   which clients use to show the latency. With a view-only token only
+//!   `{"t":"pong","id":...}` (to every viewer, ahead of the pictures it
+//!   has not been sent yet), which clients use to show the latency. A
+//!   viewer that falls behind is sent the newest picture instead of every
+//!   one in between, so what it gets is never older than a round trip or
+//!   so: the log frames it receives are not always the log's. With a view-only token only
 //!   pings and keyframe requests are accepted.
 //! - **control**: monitoring and management, see [`control`].
 
