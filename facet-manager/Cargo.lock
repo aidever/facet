@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "facet-manager"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "facet-sdk",
  "serde_json",
@@ -1023,11 +1023,11 @@ dependencies = [
 
 [[package]]
 name = "facet-proto"
-version = "2.1.7"
+version = "2.1.8"
 
 [[package]]
 name = "facet-sdk"
-version = "2.1.7"
+version = "2.1.8"
 dependencies = [
  "base64 0.22.1",
  "dirs 5.0.1",
