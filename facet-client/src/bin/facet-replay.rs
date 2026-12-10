@@ -65,11 +65,11 @@ fn main() {
         let mut got = None;
         while got.is_none() {
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(EngineMsg::FrameReady(d)) if d == doc => {
+                Ok(EngineMsg::FrameReady(d, _)) if d == doc => {
                     frames += 1;
                     got = Some(session.frame_ready(d, true));
                 }
-                Ok(EngineMsg::FrameReady(d)) => {
+                Ok(EngineMsg::FrameReady(d, _)) => {
                     session.frame_ready(d, false);
                 }
                 Ok(_) => {}

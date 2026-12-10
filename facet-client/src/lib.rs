@@ -579,7 +579,7 @@ pub enum EngineMsg {
     Video(Vec<(u64, Arc<Vec<u8>>)>),
     Event(String),
     /// A browser document (server-side id) has a frame ready to render.
-    FrameReady(DocumentId),
+    FrameReady(DocumentId, std::time::Instant),
     /// A wheel turn sent to the browser (for local scroll prediction).
     Wheel(f32, f32, usize),
     /// Draw the window again (it was resized or uncovered); see
@@ -602,7 +602,7 @@ impl RenderNotifier for Notifier {
     fn wake_up(&self, _composite_needed: bool) {}
     fn new_frame_ready(&self, _: DocumentId, _: FramePublishId, _: &FrameReadyParams) {
         self.published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.tx.send(EngineMsg::FrameReady(self.doc));
+        let _ = self.tx.send(EngineMsg::FrameReady(self.doc, std::time::Instant::now()));
     }
 }
 

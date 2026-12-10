@@ -738,9 +738,16 @@ impl Server {
                     }
                 }
 
-                // Pongs and one-off events first: they must not wait behind pictures.
-                for f in &first {
-                    w.raw(f)?;
+                // Pongs and one-off events first: flush right away before
+                // compressing/writing pictures so RTT probes never sit behind
+                // heavy records.
+                if !first.is_empty() {
+                    for f in &first {
+                        w.raw(f)?;
+                    }
+                    if !log.is_empty() || !media.is_empty() {
+                        w.flush()?;
+                    }
                 }
                 let mut log = log.into_iter().enumerate().peekable();
                 while let Some((i, o)) = log.next() {

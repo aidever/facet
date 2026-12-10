@@ -107,14 +107,12 @@ const MAC: bool = cfg!(target_os = "macos");
 /// The server pings every 15 s; this much silence means the link is dead.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Records the network thread may hand the engine ahead of what it has
+/// Records the record-gate thread may hand the engine ahead of what it has
 /// drawn (a record counts until WebRender has built its frame and the
-/// engine has drawn it). Beyond that it stops reading, the connection's
-/// window fills up and the server merges what piles up into the newest
-/// picture, so a slow client shows fewer pictures instead of older ones.
-/// Each record may hold a whole display list, and WebRender builds them one
-/// after the other, so few may wait.
-const MAX_PENDING_RECORDS: usize = 2;
+/// engine has drawn it). Beyond that, only the record-gate pauses; the `net`
+/// thread keeps draining `pong`, `echo`, `cursor`, `caret`, `audio`, and
+/// `video` with zero head-of-line blocking.
+const MAX_PENDING_RECORDS: usize = 4;
 /// A document whose frame does not come this long after its records (in
 /// case WebRender built one frame for several) no longer holds them back.
 const BUILD_STALL: Duration = Duration::from_millis(250);
@@ -523,9 +521,32 @@ fn session(
             }
         })
         .unwrap_or_else(|e| fail(format!("font-index thread: {e}")));
+    // Separate record-gating thread: applies `Backlog` backpressure ONLY to
+    // `Record`s (with their preceding `Image`/`Font`/`echo`/`replay`/`live`
+    // kept in strict order), so `net` never blocks `pong`, `cursor`, `caret`,
+    // `audio`, `video`, or `INPUT_TIMES.echoed` behind slow frames.
+    let (rtx, rrx) = mpsc::sync_channel::<EngineMsg>(128);
     {
-        let (tx, proxy, fatal, outbox, pings) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
-        let (backlog, alive) = (backlog.clone(), alive.clone());
+        let (tx, backlog, alive) = (tx.clone(), backlog.clone(), alive.clone());
+        thread::Builder::new()
+            .name("record-gate".into())
+            .spawn(move || {
+                while let Ok(msg) = rrx.recv() {
+                    if matches!(msg, EngineMsg::Record(_)) {
+                        if !backlog.wait_for_room(&alive) {
+                            break;
+                        }
+                        backlog.handed();
+                    }
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .unwrap_or_else(|e| fail(format!("record-gate thread: {e}")));
+    }
+    {
+        let (tx, rtx, proxy, fatal, outbox, pings) = (tx.clone(), rtx, proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
         thread::Builder::new()
             .name("net".into())
             .spawn(move || {
@@ -667,13 +688,7 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                 }
                                 _ => continue,
                             };
-                            if matches!(msg, EngineMsg::Record(_)) {
-                                if !backlog.wait_for_room(&alive) {
-                                    return Ok(());
-                                }
-                                backlog.handed();
-                            }
-                            if tx.send(msg).is_err() {
+                            if rtx.send(msg).is_err() {
                                 return Ok(());
                             }
                         }
@@ -685,6 +700,7 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
     }
     let why = engine(tx, rx, proxy, latest, &backlog, outbox, gpu);
     alive.store(false, Ordering::Relaxed);
+    backlog.drawn(0);
     let _ = view_sock.shutdown(std::net::Shutdown::Both);
     if let Some(msg) = fatal.lock().unwrap().take() {
         return End::Fatal(msg);
@@ -715,8 +731,8 @@ fn engine(
     let mut records = 0usize;
     // Records applied whose frame WebRender has not built yet, per
     // document (with when that document last made progress), and records
-    // drawn in the last round, given back to the network thread.
-    let mut building: HashMap<DocumentId, (VecDeque<(u64, u64)>, Instant)> = HashMap::new();
+    // drawn in the last round, given back to the record-gate thread.
+    let mut building: HashMap<DocumentId, (VecDeque<(u64, u64, Instant)>, Instant)> = HashMap::new();
     let mut released = 0usize;
     let mut first_frame = true;
     let mut session = Session::with_gpu(tx, gpu);
@@ -808,11 +824,12 @@ fn engine(
                     if catching_up {
                         released += 1;
                     } else if rec.generate_frame {
-                        let b = building.entry(rec.document_id).or_insert_with(|| (VecDeque::new(), Instant::now()));
+                        let now = Instant::now();
+                        let b = building.entry(rec.document_id).or_insert_with(|| (VecDeque::new(), now));
                         if b.0.is_empty() {
-                            b.1 = Instant::now();
+                            b.1 = now;
                         }
-                        b.0.push_back((rec.time_ns, std::mem::take(&mut echo)));
+                        b.0.push_back((rec.time_ns, std::mem::take(&mut echo), now));
                     } else {
                         released += 1;
                         drawn_live += 1;
@@ -822,14 +839,23 @@ fn engine(
                     }
                     session.apply(rec)
                 }
-                EngineMsg::FrameReady(doc) => {
+                EngineMsg::FrameReady(doc, ready_at) => {
                     if let Some((q, since)) = building.get_mut(&doc) {
-                        if let Some((t, e)) = q.pop_front() {
+                        // WebRender may coalesce multiple `generate_frame`
+                        // transactions sent in a burst into a single
+                        // `new_frame_ready`: retire every entry sent before
+                        // `ready_at` (or at least the oldest one).
+                        let mut popped = 0;
+                        while q.front().is_some_and(|&(_, _, sent_at)| sent_at <= ready_at || popped == 0) {
+                            let (t, e, _) = q.pop_front().unwrap();
                             released += 1;
                             drawn_live += 1;
-                            *since = Instant::now();
                             built_ns = Some(built_ns.map_or(t, |b| b.max(t)));
                             built_echo = built_echo.max(e);
+                            popped += 1;
+                        }
+                        if !q.is_empty() {
+                            *since = Instant::now();
                         }
                     }
                     if !dirty.contains(&doc) {
@@ -1000,8 +1026,8 @@ fn engine(
 /// numbers its records reflect, see `facet-server`'s `Echo`). Measured when
 /// the window shows that picture; all on this computer's clock.
 struct InputTimes {
-    /// (number, sent, when the server's echo of it arrived).
-    sent: Mutex<VecDeque<(u64, Instant, Option<Instant>)>>,
+    /// (number, sent, when the server's echo of it arrived, is_hover_move).
+    sent: Mutex<VecDeque<(u64, Instant, Option<Instant>, bool)>>,
     next: AtomicU64,
     shown: AtomicU64,
 }
@@ -1010,13 +1036,14 @@ static INPUT_TIMES: InputTimes =
     InputTimes { sent: Mutex::new(VecDeque::new()), next: AtomicU64::new(1), shown: AtomicU64::new(0) };
 
 impl InputTimes {
-    /// A number for an input event sent now.
-    fn sent(&self) -> u64 {
+    /// A number for an input event sent now (`hover` = pointer move with no
+    /// button held, which often produces no repaint on static areas).
+    fn sent(&self, hover: bool) -> u64 {
         let q = self.next.fetch_add(1, Ordering::Relaxed);
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
-        sent.push_back((q, Instant::now(), None));
+        sent.push_back((q, Instant::now(), None, hover));
         // Events no picture reflected (nothing changed on the page).
-        while sent.len() > 4096 || sent.front().is_some_and(|(_, t, _)| t.elapsed() > Duration::from_secs(10)) {
+        while sent.len() > 4096 || sent.front().is_some_and(|(_, t, _, _)| t.elapsed() > Duration::from_secs(10)) {
             sent.pop_front();
         }
         q
@@ -1027,7 +1054,7 @@ impl InputTimes {
     fn echoed(&self, q: u64) {
         let now = Instant::now();
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, _, e) in sent.iter_mut() {
+        for (n, _, e, _) in sent.iter_mut() {
             if *n > q {
                 break;
             }
@@ -1045,12 +1072,24 @@ impl InputTimes {
         }
         let now = Instant::now();
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(&(q, t, e)) = sent.front() {
+        // Idle hover moves over static parts of a page produce no repaint;
+        // when a later click/key/hover finally paints, only count the newest
+        // hover move (plus all non-hover events) instead of stale idle moves.
+        let mut last_hover: Option<(Duration, Duration)> = None;
+        while let Some(&(q, t, e, hover)) = sent.front() {
             if q > shown {
                 break;
             }
-            out.push((now - t, e.map_or(now, |e| e.min(now)) - t));
+            let sample = (now - t, e.map_or(now, |e| e.min(now)) - t);
+            if hover {
+                last_hover = Some(sample);
+            } else {
+                out.push(sample);
+            }
             sent.pop_front();
+        }
+        if let Some(h) = last_hover {
+            out.push(h);
         }
     }
 }
@@ -1225,7 +1264,8 @@ impl Input {
         }
         // Input the page sees is numbered, to measure input to photon.
         if matches!(v["t"].as_str(), Some("mm" | "md" | "mu" | "wh" | "kd" | "ku" | "text")) && self.outbox.connected() {
-            v["q"] = INPUT_TIMES.sent().into();
+            let hover = v["t"].as_str() == Some("mm") && self.buttons == 0;
+            v["q"] = INPUT_TIMES.sent(hover).into();
         }
         self.outbox.send(&v);
         v["q"].as_u64()
@@ -1249,7 +1289,7 @@ impl Input {
             return;
         }
         let ((x, y), m, bs) = (self.remote_pos(), self.mods(), self.buttons);
-        let q = INPUT_TIMES.sent();
+        let q = INPUT_TIMES.sent(t == "mm" && bs == 0);
         let fast = facet_proto::input::is_fast(t);
         let barrier = !fast && facet_proto::input::is_barrier(Some(t), true);
         let raw = format!("{{\"t\":\"{t}\",\"x\":{x},\"y\":{y},\"b\":{button},\"c\":{clicks},\"m\":{m},\"bs\":{bs},\"q\":{q}");
@@ -1261,7 +1301,7 @@ impl Input {
             return;
         }
         let ((x, y), m) = (self.remote_pos(), self.mods());
-        let q = INPUT_TIMES.sent();
+        let q = INPUT_TIMES.sent(false);
         let fast = facet_proto::input::is_fast("wh");
         let barrier = !fast && facet_proto::input::is_barrier(Some("wh"), true);
         let raw = format!("{{\"t\":\"wh\",\"x\":{x},\"y\":{y},\"dx\":{dx},\"dy\":{dy},\"mode\":{mode},\"m\":{m},\"q\":{q}");
