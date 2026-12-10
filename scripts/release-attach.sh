@@ -56,10 +56,10 @@ done
 
 # Incrementally merge SHA256SUMS.
 for attempt in 1 2 3; do
-  rm -f "$TMP/prev-sums" "$TMP/new-sums" "$TMP/merged-sums"
+  rm -f "$TMP/prev-sums" "$TMP/new-sums" "$TMP/SHA256SUMS"
   gh release download "$TAG" -R "$REPO" -p "SHA256SUMS" -O "$TMP/prev-sums" >/dev/null 2>&1 || true
   (cd "$DIST" && sha256sum -- * | grep -v ' SHA256SUMS$' > "$TMP/new-sums")
-  python3 - "$TMP/prev-sums" "$TMP/new-sums" "$TMP/merged-sums" <<'PY'
+  python3 - "$TMP/prev-sums" "$TMP/new-sums" "$TMP/SHA256SUMS" <<'PY'
 import os, sys
 sums = {}
 for path in (sys.argv[1], sys.argv[2]):
@@ -76,7 +76,7 @@ with open(sys.argv[3], "w", encoding="utf-8") as f:
     for name in sorted(sums):
         f.write(f"{sums[name]}  {name}\n")
 PY
-  if gh release upload "$TAG" -R "$REPO" --clobber "$TMP/merged-sums#SHA256SUMS"; then
+  if gh release upload "$TAG" -R "$REPO" --clobber "$TMP/SHA256SUMS"; then
     break
   fi
   sleep $((attempt * 2))
