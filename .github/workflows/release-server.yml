@@ -1,0 +1,55 @@
+name: release-server
+
+# Independent server / browser / relay release pipeline, decoupled from client
+# releases. Trigger with `server-v*` tags or workflow_dispatch.
+on:
+  push:
+    branches: [main]
+    tags: ["server-v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to attach server/relay binaries to (e.g. server-v2.1.9)
+        required: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server:
+    name: Server & Relay (Linux x86_64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: scripts/apt-install.sh libasound2-dev cmake nasm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: |
+          cargo test --release -p facet-proto -p facet-server
+          cargo test --release -p facet-sdk --all-features
+      - name: Build server & relay
+        run: cargo build --release -p facet-server -p facet-relay
+      - name: Collect server artifacts
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp target/release/facet-server dist/facet-server-linux-x86_64
+          cp target/release/facet-relay dist/facet-relay-linux-x86_64
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux
+          path: dist/*
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/server-v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          bash scripts/release-attach.sh "$TAG" "$VERSION" dist

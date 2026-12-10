@@ -28,16 +28,25 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Server tarball
+        id: tarball
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          V=${TAG#v}
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "facet-server-$V-linux-x86_64.tar.gz" -O docker/facet-server.tar.gz
+          V=${TAG#server-v}
+          V=${V#v}
+          if ! gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "facet-server-$V-linux-x86_64.tar.gz" -O docker/facet-server.tar.gz 2>/dev/null; then
+            echo "No facet-server-$V-linux-x86_64.tar.gz in release $TAG (client-only release); skipping Docker build."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "found=true" >> "$GITHUB_OUTPUT"
           ls -l docker/facet-server.tar.gz
           echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
           echo "V=$V" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
+        if: steps.tarball.outputs.found == 'true'
       - name: Build
+        if: steps.tarball.outputs.found == 'true'
         uses: docker/build-push-action@v6
         with:
           context: docker
@@ -49,6 +58,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ env.V }}
       - name: Smoke test
+        if: steps.tarball.outputs.found == 'true'
         run: |
           docker run -d --name facettest --shm-size 2g -e FACET_PUBLIC_HOST=127.0.0.1 -e FACET_GEOIP=0 -p 7878:7878 facet:test
           for i in $(seq 1 90); do
@@ -60,6 +70,7 @@ jobs:
           docker exec facettest facet-entrypoint link | grep -q '^facet://'
           docker rm -f facettest
       - name: Push
+        if: steps.tarball.outputs.found == 'true'
         run: |
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           for t in "$V" latest; do

@@ -1,0 +1,106 @@
+name: client-macos
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "client-v*", "client-macos-v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to attach artifacts to (e.g. client-macos-v2.1.9)
+        required: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  build-and-release:
+    name: Client & Manager (macOS Universal)
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Tools
+        run: brew install cmake nasm
+      - name: Tests
+        run: cargo test --release -p facet-proto -p facet-client
+      - name: Replay test
+        run: |
+          cargo build --release -p facet-client --bin facet-replay
+          scripts/replay-test.sh target/release/facet-replay
+      - name: Build facet-client (Universal)
+        run: |
+          CMAKE_OSX_ARCHITECTURES=arm64 cargo build --release -p facet-client --target aarch64-apple-darwin
+          CMAKE_OSX_ARCHITECTURES=x86_64 cargo build --release -p facet-client --target x86_64-apple-darwin
+      - name: Signing certificate
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: scripts/macos-import-cert.sh
+      - name: Bundle facet-client.app & sidecar
+        run: |
+          mkdir -p dist facet-manager/binaries
+          scripts/bundle-macos.sh target/aarch64-apple-darwin/release/facet-client target/x86_64-apple-darwin/release/facet-client dist
+          lipo -create -output facet-manager/binaries/facet-client-universal-apple-darwin \
+            target/aarch64-apple-darwin/release/facet-client \
+            target/x86_64-apple-darwin/release/facet-client
+          cp facet-manager/binaries/facet-client-universal-apple-darwin facet-manager/binaries/facet-client-aarch64-apple-darwin
+          cp facet-manager/binaries/facet-client-universal-apple-darwin facet-manager/binaries/facet-client-x86_64-apple-darwin
+          chmod +x facet-manager/binaries/*
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: facet-manager -> target
+      - name: Build facet-manager (macOS Universal)
+        working-directory: facet-manager
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          extra=()
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::no TAURI_SIGNING_PRIVATE_KEY: no updater files"
+            extra=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          npx --yes @tauri-apps/cli@2 build --ci --target universal-apple-darwin --bundles app "${extra[@]}"
+      - name: Package DMG
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          cp -R facet-manager/target/universal-apple-darwin/release/bundle/macos/*.app "$dir/"
+          ln -s /Applications "$dir/Applications"
+          codesign -dvv "$dir"/*.app 2>&1 | grep -E '^(Identifier|Authority|Signature)=' || true
+          mkdir -p facet-manager/target/dmg
+          for i in 1 2 3; do
+            hdiutil create -volname "Facet Manager" -srcfolder "$dir" -ov -format UDZO facet-manager/target/dmg/facet-manager.dmg && break
+            [ $i = 3 ] && { echo "::error::hdiutil failed"; exit 1; }
+            echo "hdiutil failed, retrying in 10 s ($i/3)"
+            sleep 10
+          done
+      - name: Collect macOS artifacts
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' facet-manager/Cargo.toml | head -1)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          b=facet-manager/target
+          for f in "$b"/dmg/*.dmg; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-macos-universal.dmg"; done
+          for f in "$b"/universal-apple-darwin/release/bundle/macos/*.app.tar.gz; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-macos-universal.app.tar.gz"; done
+          for f in "$b"/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-macos-universal.app.tar.gz.sig"; done
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-macos
+          path: dist/*
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          bash scripts/release-attach.sh "$TAG" "$VERSION" dist

@@ -1,0 +1,109 @@
+name: client-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "client-v*", "client-windows-v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to attach artifacts to (e.g. client-windows-v2.1.9)
+        required: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  client:
+    name: Client (Windows cross-build)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          scripts/apt-install.sh cmake nasm mingw-w64
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows client (static, no MinGW DLLs)
+        run: scripts/build-windows-gnu.sh
+      - name: Package viewer & sidecar
+        run: |
+          mkdir -p out sidecar win
+          cp target/x86_64-pc-windows-gnu/release/facet-client.exe win/
+          cp docs/client-ini-example.ini win/facet-client.ini.example
+          (cd win && zip -q ../out/facet-client-windows-x86_64.zip *)
+          cp target/x86_64-pc-windows-gnu/release/facet-client.exe sidecar/facet-client-x86_64-pc-windows-msvc.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-windows-viewer
+          path: out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-windows
+          path: sidecar/*
+
+  manager-and-release:
+    name: Manager & Smoke Test (Windows)
+    needs: client
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: client-windows-viewer
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: sidecar-windows
+          path: facet-manager/binaries
+      - name: Smoke test facet-client.exe
+        shell: pwsh
+        run: |
+          Expand-Archive dist\facet-client-windows-x86_64.zip -DestinationPath c
+          $p = Start-Process c\facet-client.exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: facet-manager -> target
+      - name: Build facet-manager (Windows)
+        shell: bash
+        working-directory: facet-manager
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          extra=()
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::no TAURI_SIGNING_PRIVATE_KEY: no updater files"
+            extra=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          npx --yes @tauri-apps/cli@2 build --ci --bundles nsis "${extra[@]}"
+      - name: Collect Windows artifacts
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' facet-manager/Cargo.toml | head -1)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          b=facet-manager/target/release/bundle
+          for f in "$b"/nsis/*.exe; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-windows-x86_64-setup.exe"; done
+          for f in "$b"/nsis/*.exe.sig; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-windows-x86_64-setup.exe.sig"; done
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-windows
+          path: dist/*
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          bash scripts/release-attach.sh "$TAG" "$VERSION" dist

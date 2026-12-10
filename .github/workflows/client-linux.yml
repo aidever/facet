@@ -1,0 +1,77 @@
+name: client-linux
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "client-v*", "client-linux-v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag to attach artifacts to (e.g. client-linux-v2.1.9)
+        required: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Client & Manager (Linux)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          scripts/apt-install.sh libasound2-dev libgtk-3-dev libfreetype-dev cmake nasm xvfb \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release -p facet-proto -p facet-client
+      - name: Build facet-client
+        run: cargo build --release -p facet-client
+      - name: Replay test
+        run: scripts/replay-test.sh target/release/facet-replay
+      - name: Stage viewer & sidecar
+        run: |
+          mkdir -p dist facet-manager/binaries
+          tar czf dist/facet-client-linux-x86_64.tar.gz -C target/release facet-client
+          cp target/release/facet-client facet-manager/binaries/facet-client-x86_64-unknown-linux-gnu
+          chmod +x facet-manager/binaries/facet-client-x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: facet-manager -> target
+      - name: Build facet-manager (Linux)
+        working-directory: facet-manager
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          extra=()
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::no TAURI_SIGNING_PRIVATE_KEY: no updater files"
+            extra=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          npx --yes @tauri-apps/cli@2 build --ci --bundles deb,appimage "${extra[@]}"
+      - name: Collect Linux artifacts
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' facet-manager/Cargo.toml | head -1)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          b=facet-manager/target/release/bundle
+          for f in "$b"/deb/*.deb; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-linux-amd64.deb"; done
+          for f in "$b"/appimage/*.AppImage; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-linux-x86_64.AppImage"; done
+          for f in "$b"/appimage/*.AppImage.sig; do [ -e "$f" ] && cp "$f" "dist/facet-manager-$v-linux-x86_64.AppImage.sig"; done
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-linux
+          path: dist/*
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          bash scripts/release-attach.sh "$TAG" "$VERSION" dist
