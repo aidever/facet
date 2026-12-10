@@ -104,6 +104,37 @@ def main():
         env["FONTCONFIG_FILE"] = dest
     out_prefs = dict(opts.get("firefox_user_prefs") or {})
     out_prefs.update(prefs)
+    # Remove Camoufox's cross-OS canvas placeholder overrides (which return new
+    # random pixels on every read) from both prefs and CAMOU_PREFS_* so Firefox's
+    # native EfficientCanvasRandomization runs with a per-profile persisted seed.
+    baseline_key = "privacy.baselineFingerprintingProtection.overrides"
+    placeholder_targets = {
+        "+CanvasImageExtractionPrompt",
+        "+CanvasExtractionBeforeUserInputIsBlocked",
+        "+CanvasExtractionFromThirdPartiesIsBlocked",
+    }
+    def clean_overrides(d):
+        val = d.get(baseline_key)
+        if isinstance(val, str):
+            kept = [t.strip() for t in val.split(",") if t.strip() and t.strip() not in placeholder_targets]
+            if kept:
+                d[baseline_key] = ",".join(kept)
+            else:
+                d.pop(baseline_key, None)
+    clean_overrides(out_prefs)
+    pref_keys = sorted((k for k in env if k.startswith("CAMOU_PREFS_")), key=lambda k: int(k.rsplit("_", 1)[1]))
+    if pref_keys:
+        try:
+            cp = json.loads("".join(env[k] for k in pref_keys))
+            if isinstance(cp, dict) and baseline_key in cp:
+                clean_overrides(cp)
+                raw = json.dumps(cp, separators=(",", ":"))
+                for k in pref_keys:
+                    env.pop(k, None)
+                for idx, off in enumerate(range(0, len(raw), 2047), 1):
+                    env[f"CAMOU_PREFS_{idx}"] = raw[off:off + 2047]
+        except Exception:
+            pass
     result = {"env": env, "prefs": out_prefs}
 
     cfg = json.loads("".join(env[k] for k in sorted((k for k in env if k.startswith("CAMOU_CONFIG_")), key=lambda k: int(k.rsplit("_", 1)[1]))) or "{}")

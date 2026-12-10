@@ -26,16 +26,102 @@ pub struct Fingerprint {
     pub prefs: Map<String, Value>,
 }
 
+const BASELINE_OVERRIDES_PREF: &str = "privacy.baselineFingerprintingProtection.overrides";
+const CANVAS_PLACEHOLDER_TARGETS: &[&str] = &[
+    "+CanvasImageExtractionPrompt",
+    "+CanvasExtractionBeforeUserInputIsBlocked",
+    "+CanvasExtractionFromThirdPartiesIsBlocked",
+];
+
+fn strip_canvas_placeholder_value(s: &str) -> Option<String> {
+    let kept: Vec<&str> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !CANVAS_PLACEHOLDER_TARGETS.contains(t))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(","))
+    }
+}
+
+/// Removes Camoufox's cross-OS canvas placeholder overrides (which return new
+/// random pixels on every read) from both `prefs` and `CAMOU_PREFS_*` so
+/// Firefox's native `EfficientCanvasRandomization` runs instead (with a
+/// per-profile persisted seed via `MOZ_FACET_CANVAS_SEED`).
+pub fn strip_canvas_placeholders(env: &mut HashMap<String, String>, prefs: &mut Map<String, Value>) {
+    if let Some(s) = prefs.get(BASELINE_OVERRIDES_PREF).and_then(Value::as_str).map(str::to_owned) {
+        match strip_canvas_placeholder_value(&s) {
+            Some(kept) => {
+                prefs.insert(BASELINE_OVERRIDES_PREF.into(), Value::String(kept));
+            }
+            None => {
+                prefs.remove(BASELINE_OVERRIDES_PREF);
+            }
+        }
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    for i in 1.. {
+        let key = format!("CAMOU_PREFS_{i}");
+        if env.contains_key(&key) {
+            chunks.push(key);
+        } else {
+            break;
+        }
+    }
+    if chunks.is_empty() {
+        return;
+    }
+    let joined: String = chunks.iter().filter_map(|k| env.get(k)).cloned().collect();
+    let Ok(mut obj) = serde_json::from_str::<Map<String, Value>>(&joined) else {
+        return;
+    };
+    let Some(s) = obj.get(BASELINE_OVERRIDES_PREF).and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    match strip_canvas_placeholder_value(&s) {
+        Some(kept) => {
+            obj.insert(BASELINE_OVERRIDES_PREF.into(), Value::String(kept));
+        }
+        None => {
+            obj.remove(BASELINE_OVERRIDES_PREF);
+        }
+    }
+    let Ok(serialized) = serde_json::to_string(&obj) else {
+        return;
+    };
+    for k in &chunks {
+        env.remove(k);
+    }
+    // Split into <=2047-byte chunks matching Camoufox's CAMOU_PREFS_N convention.
+    const CHUNK_SIZE: usize = 2047;
+    let bytes = serialized.as_bytes();
+    let mut start = 0;
+    let mut idx = 1;
+    while start < bytes.len() {
+        let mut end = (start + CHUNK_SIZE).min(bytes.len());
+        while end > start && !serialized.is_char_boundary(end) {
+            end -= 1;
+        }
+        env.insert(format!("CAMOU_PREFS_{idx}"), serialized[start..end].to_string());
+        start = end;
+        idx += 1;
+    }
+}
+
 /// `{"env": {...}, "prefs": {...}}`, or a plain object of environment
 /// variables (older files).
 pub fn parse(v: &Value) -> Fingerprint {
     let env_obj = v.get("env").unwrap_or(v).as_object().cloned().unwrap_or_default();
-    let env = env_obj
+    let mut env = env_obj
         .into_iter()
         .filter(|(k, _)| k != "prefs")
         .map(|(k, v)| (k, v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
         .collect();
-    let prefs = v.get("prefs").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+    let mut prefs = v.get("prefs").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+    strip_canvas_placeholders(&mut env, &mut prefs);
     Fingerprint { env, prefs }
 }
 
@@ -405,5 +491,25 @@ mod tests {
         assert_eq!(fp.prefs.keys().collect::<Vec<_>>(), vec!["a.b"]);
         assert_eq!(screen(&fp.env), Some((1440, 900)));
         assert!(valid_id("a-B_9") && !valid_id("../x") && !valid_id(""));
+    }
+
+    #[test]
+    fn strips_canvas_placeholders() {
+        let fp = parse(&json!({
+            "env": {
+                "CAMOU_PREFS_1": "{\"privacy.baselineFingerprintingProtection.overrides\":\"+CanvasImageExtractionPrompt,+CanvasExtractionBeforeUserInputIsBlocked,+CanvasExtractionFromThirdPartiesIsBlocked\",\"webgl.force-enabled\":true}"
+            },
+            "prefs": {
+                "privacy.baselineFingerprintingProtection.overrides": "+CanvasImageExtractionPrompt,+CanvasExtractionBeforeUserInputIsBlocked,+CanvasExtractionFromThirdPartiesIsBlocked,-SomeOtherTarget",
+                "a.b": 1
+            }
+        }));
+        assert_eq!(
+            fp.prefs.get(BASELINE_OVERRIDES_PREF),
+            Some(&json!("-SomeOtherTarget"))
+        );
+        let cp: Value = serde_json::from_str(&fp.env["CAMOU_PREFS_1"]).unwrap();
+        assert!(cp.get(BASELINE_OVERRIDES_PREF).is_none());
+        assert_eq!(cp["webgl.force-enabled"], json!(true));
     }
 }

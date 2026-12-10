@@ -192,11 +192,55 @@ index 1d0661d2f3..c3e195ab38 100644
  
    bool scheduleAnyComposite = false;
    wr::RenderReasons renderReasons = wr::RenderReasons::NONE;
+diff --git a/gfx/webrender_bindings/RendererOGL.cpp b/gfx/webrender_bindings/RendererOGL.cpp
+index 8d570e1dcf..5eff928d74 100644
+--- a/gfx/webrender_bindings/RendererOGL.cpp
++++ b/gfx/webrender_bindings/RendererOGL.cpp
+@@ -26,6 +26,9 @@
+ #  include "mozilla/layers/AndroidHardwareBuffer.h"
+ #endif
+ 
++extern "C" void wr_renderer_set_nvr_force_render(mozilla::wr::Renderer* aRenderer,
++                                                 bool aForce);
++
+ namespace mozilla {
+ namespace wr {
+ 
+@@ -238,9 +241,17 @@ RenderedFrameId RendererOGL::UpdateAndRender(
+ 
+   nsTArray<DeviceIntRect> dirtyRects;
+   bool didRasterize = false;
++  bool nvrForceRender =
++      aReadbackBuffer.isSome() || layers::ProfilerScreenshots::IsEnabled();
++  if (nvrForceRender) {
++    wr_renderer_set_nvr_force_render(mRenderer, true);
++  }
+   bool rendered =
+       wr_renderer_render(mRenderer, size.width, size.height, bufferAge,
+                          aOutStats, &dirtyRects, &didRasterize);
++  if (nvrForceRender) {
++    wr_renderer_set_nvr_force_render(mRenderer, false);
++  }
+   FlushPipelineInfo();
+ 
+   // Track whether any tiles were rasterized for reftest support.
 diff --git a/gfx/webrender_bindings/src/bindings.rs b/gfx/webrender_bindings/src/bindings.rs
-index fb367358be..9de3dd5ede 100644
+index fb367358be..ba12fadf06 100644
 --- a/gfx/webrender_bindings/src/bindings.rs
 +++ b/gfx/webrender_bindings/src/bindings.rs
-@@ -2107,6 +2107,54 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
+@@ -677,6 +677,11 @@ pub extern "C" fn wr_renderer_render(
+     }
+ }
+ 
++#[no_mangle]
++pub extern "C" fn wr_renderer_set_nvr_force_render(renderer: &mut Renderer, force: bool) {
++    renderer.set_nvr_force_render(force);
++}
++
+ #[no_mangle]
+ pub extern "C" fn wr_renderer_force_redraw(renderer: &mut Renderer) {
+     renderer.force_redraw();
+@@ -2107,6 +2112,54 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
      thread.0.shut_down();
  }
  
@@ -251,7 +295,7 @@ index fb367358be..9de3dd5ede 100644
  // Call MakeCurrent before this.
  #[no_mangle]
  pub extern "C" fn wr_window_new(
-@@ -2151,6 +2199,7 @@ pub extern "C" fn wr_window_new(
+@@ -2151,6 +2204,7 @@ pub extern "C" fn wr_window_new(
      use_layer_compositor: bool,
      limit_sdr_yuv_external_composites: bool,
  ) -> bool {
@@ -275,10 +319,10 @@ index b64b96bb50..985ef393c6 100644
      include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 diff --git a/gfx/wr/webrender/src/nvr.rs b/gfx/wr/webrender/src/nvr.rs
 new file mode 100644
-index 0000000000..f69341481d
+index 0000000000..ae0013205d
 --- /dev/null
 +++ b/gfx/wr/webrender/src/nvr.rs
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,591 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -522,6 +566,18 @@ index 0000000000..f69341481d
 +/// falls back to grayscale where the background is not opaque.
 +pub fn set_subpixel_text(on: bool) {
 +    SUBPIXEL_TEXT.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// When recording to `MOZ_NVR_PIPE` (or when `MOZ_NVR_SKIP_RENDERING` is set),
++/// the remote client renders from the recorded stream so server-side SWGL
++/// rasterization is unused. Set `MOZ_NVR_KEEP_RENDERING=1` to disable.
++pub(crate) fn skip_rendering() -> bool {
++    static SKIP: OnceLock<bool> = OnceLock::new();
++    *SKIP.get_or_init(|| {
++        std::env::var_os("MOZ_NVR_KEEP_RENDERING").is_none()
++            && (std::env::var_os("MOZ_NVR_PIPE").is_some()
++                || std::env::var_os("MOZ_NVR_SKIP_RENDERING").is_some())
++    })
 +}
 +
 +pub(crate) fn subpixel_text() -> bool {
@@ -877,6 +933,67 @@ index c55fec97ee..b2aadce2dc 100644
          if transaction.generate_frame.as_bool() {
              transaction.profile.start_time(profiler::API_SEND_TIME);
              transaction.profile.start_time(profiler::TOTAL_FRAME_CPU_TIME);
+diff --git a/gfx/wr/webrender/src/renderer/init.rs b/gfx/wr/webrender/src/renderer/init.rs
+index fef7eb2800..eccba898f5 100644
+--- a/gfx/wr/webrender/src/renderer/init.rs
++++ b/gfx/wr/webrender/src/renderer/init.rs
+@@ -763,6 +763,7 @@ pub fn create_webrender_instance(
+         shaders,
+         debug: debug::LazyInitializedDebugRenderer::new(),
+         debug_flags: DebugFlags::empty(),
++        nvr_force_render: false,
+         profile: TransactionProfile::new(),
+         frame_counter: 0,
+         resource_upload_time: 0.0,
+diff --git a/gfx/wr/webrender/src/renderer/mod.rs b/gfx/wr/webrender/src/renderer/mod.rs
+index 281bc71e4c..fca06d3390 100644
+--- a/gfx/wr/webrender/src/renderer/mod.rs
++++ b/gfx/wr/webrender/src/renderer/mod.rs
+@@ -739,6 +739,7 @@ pub struct Renderer {
+ 
+     debug: debug::LazyInitializedDebugRenderer,
+     debug_flags: DebugFlags,
++    nvr_force_render: bool,
+     profile: TransactionProfile,
+     frame_counter: u64,
+     resource_upload_time: f64,
+@@ -1069,7 +1070,7 @@ impl Renderer {
+                     // Nothing draws the frames, so the texture updates must not
+                     // wait for a render to be applied, otherwise they accumulate
+                     // while frames are only built.
+-                    if self.debug_flags.contains(DebugFlags::SKIP_RENDERING) {
++                    if self.should_skip_rendering() {
+                         self.apply_pending_resource_updates();
+                     }
+                 }
+@@ -1207,8 +1208,17 @@ impl Renderer {
+         }
+     }
+ 
++    fn should_skip_rendering(&self) -> bool {
++        self.debug_flags.contains(DebugFlags::SKIP_RENDERING)
++            || (crate::nvr::skip_rendering() && !self.nvr_force_render)
++    }
++
++    pub fn set_nvr_force_render(&mut self, force: bool) {
++        self.nvr_force_render = force;
++    }
++
+     fn frame_must_be_drawn(&self, doc: &RenderedDocument) -> bool {
+-        doc.frame.must_be_drawn() && !self.debug_flags.contains(DebugFlags::SKIP_RENDERING)
++        doc.frame.must_be_drawn() && !self.should_skip_rendering()
+     }
+ 
+     fn apply_pending_resource_updates(&mut self) {
+@@ -1564,7 +1574,7 @@ impl Renderer {
+         let doc_id = self.active_documents.keys().last().cloned();
+ 
+         let result = match doc_id {
+-            Some(_) if self.debug_flags.contains(DebugFlags::SKIP_RENDERING) => {
++            Some(_) if self.should_skip_rendering() => {
+                 self.apply_pending_resource_updates();
+                 self.last_time = zeitstempel::now();
+                 Ok(RenderResults::default())
 diff --git a/gfx/wr/webrender/src/scene_building.rs b/gfx/wr/webrender/src/scene_building.rs
 index 7f3f26e55b..8900cf6f01 100644
 --- a/gfx/wr/webrender/src/scene_building.rs
@@ -911,6 +1028,54 @@ index ebf1681395..089fad9fb3 100644
      pub fn items_data(&self) -> &[u8] {
          &self.payload.items_data
      }
+diff --git a/toolkit/components/resistfingerprinting/nsRFPService.cpp b/toolkit/components/resistfingerprinting/nsRFPService.cpp
+index 93c024bac4..37bdeafdbd 100644
+--- a/toolkit/components/resistfingerprinting/nsRFPService.cpp
++++ b/toolkit/components/resistfingerprinting/nsRFPService.cpp
+@@ -1359,8 +1359,42 @@ nsresult nsRFPService::GetBrowsingSessionKey(
+     return NS_OK;
+   }
+ 
++  nsID generatedKey = {};
++  const char* seedEnv = std::getenv("MOZ_FACET_CANVAS_SEED");
++  if (seedEnv && seedEnv[0] != '\0') {
++    // NVR (facet): derive a deterministic per-profile (and per-OriginAttributes)
++    // session key from MOZ_FACET_CANVAS_SEED so CanvasRandomization stays
++    // stable across browser restarts for the same profile while remaining
++    // distinct across profiles and across top-level sites.
++    HMAC hmac;
++    nsTArray<uint8_t> digest;
++    const char domain[] = "facet-canvas-v1:";
++    bool ok = NS_SUCCEEDED(hmac.Begin(
++                  SEC_OID_SHA256,
++                  Span(reinterpret_cast<const uint8_t*>(seedEnv),
++                       std::strlen(seedEnv)))) &&
++              NS_SUCCEEDED(hmac.Update(
++                  reinterpret_cast<const uint8_t*>(domain),
++                  sizeof(domain) - 1));
++    if (ok && !oaSuffix.IsEmpty()) {
++      ok = NS_SUCCEEDED(hmac.Update(
++          reinterpret_cast<const uint8_t*>(oaSuffix.get()),
++          oaSuffix.Length()));
++    }
++    if (ok && NS_SUCCEEDED(hmac.End(digest)) &&
++        digest.Length() >= sizeof(nsID)) {
++      std::memcpy(&generatedKey, digest.Elements(), sizeof(nsID));
++      generatedKey.m2 = (generatedKey.m2 & 0x0FFF) | 0x4000;
++      generatedKey.m3[0] = (generatedKey.m3[0] & 0x3F) | 0x80;
++    } else {
++      generatedKey = nsID::GenerateUUID();
++    }
++  } else {
++    generatedKey = nsID::GenerateUUID();
++  }
++
+   nsID& newKey =
+-      mBrowsingSessionKeys.InsertOrUpdate(oaSuffix, nsID::GenerateUUID());
++      mBrowsingSessionKeys.InsertOrUpdate(oaSuffix, generatedKey);
+ 
+   MOZ_LOG(gResistFingerprintingLog, LogLevel::Debug,
+           ("Generated browsing session key: %s\n", newKey.ToString().get()));
 diff --git a/widget/headless/HeadlessWidget.cpp b/widget/headless/HeadlessWidget.cpp
 index 0979e7f0a4..70379be4ce 100644
 --- a/widget/headless/HeadlessWidget.cpp

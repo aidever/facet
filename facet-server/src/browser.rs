@@ -354,10 +354,29 @@ fn random_hex(n: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Reads `<profile>/facet-canvas-seed`, creating a random 128-bit hex seed on
+/// first start so Firefox's `EfficientCanvasRandomization` stays deterministic
+/// across restarts for this profile while remaining distinct across profiles.
+fn load_or_create_canvas_seed(profile: &Path) -> std::io::Result<String> {
+    let path = profile.join("facet-canvas-seed");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let seed = random_hex(16);
+    std::fs::write(&path, format!("{seed}\n"))?;
+    Ok(seed)
+}
+
 fn start(cfg: &Config, fifo: &Path, input_port: u16, input_token: &str) -> std::io::Result<Child> {
     std::fs::create_dir_all(&cfg.profile)?;
     std::fs::create_dir_all(&cfg.downloads)?;
-    write_user_js(cfg)?;
+    let mut cfg = cfg.clone();
+    crate::profile::strip_canvas_placeholders(&mut cfg.env, &mut cfg.prefs);
+    let canvas_seed = load_or_create_canvas_seed(&cfg.profile)?;
+    write_user_js(&cfg)?;
     let mut cmd = Command::new(&cfg.binary);
     crate::die_with_server(&mut cmd);
     cmd.arg("--headless").arg("--no-remote").arg("-profile").arg(&cfg.profile);
@@ -368,6 +387,7 @@ fn start(cfg: &Config, fifo: &Path, input_port: u16, input_token: &str) -> std::
         }
     }
     cmd.envs(&cfg.env)
+        .env("MOZ_FACET_CANVAS_SEED", &canvas_seed)
         .env("MOZ_HEADLESS_WIDTH", cfg.screen.0.to_string())
         .env("MOZ_HEADLESS_HEIGHT", cfg.screen.1.to_string())
         .env("MOZ_NVR_PIPE", fifo)
