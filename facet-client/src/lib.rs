@@ -993,6 +993,9 @@ pub struct Session {
     gpu: Option<Rc<gpu::Gpu>>,
     /// Hardware-blended overlay pipeline (avoids `glReadPixels` pipeline stalls).
     overlay_gl: Option<OverlayGl>,
+    /// Separate GL overlay slots for window-space HUD widgets so each widget
+    /// caches its own GPU texture independently.
+    hud_gl: Vec<OverlayGl>,
 }
 
 impl Session {
@@ -1006,6 +1009,7 @@ impl Session {
         Session {
             gpu,
             overlay_gl: None,
+            hud_gl: Vec::new(),
             decoder: Decoder::default(),
             docs: HashMap::new(),
             views: HashMap::new(),
@@ -1068,6 +1072,11 @@ impl Session {
     /// Whether `scroll_tick` should be called (about every 50 ms).
     pub fn scroll_active(&self) -> bool {
         self.decoder.scroll.active()
+    }
+
+    /// Whether a smooth discrete-wheel animation is stepping (needs ~8 ms cadence).
+    pub fn scroll_animating(&self) -> bool {
+        self.decoder.scroll.animating()
     }
 
     pub fn scroll_tick(&mut self) {
@@ -1244,6 +1253,7 @@ impl Session {
         place: Place,
         popups: &[(DocumentId, i32, i32)],
         overlay: Option<&Overlay>,
+        hud: &[Overlay],
     ) -> Result<(), String> {
         use gleam::gl;
         let Some(gpu) = self.gpu.clone().filter(|g| g.presents()) else { return Ok(()) };
@@ -1298,14 +1308,28 @@ impl Session {
                 gl_pipe.draw(g, w as f32, h as f32, o, ox as f32, oy as f32, ow as f32, oh as f32);
             }
         }
+        if !hud.is_empty() {
+            g.bind_framebuffer(gl::FRAMEBUFFER, 0);
+            while self.hud_gl.len() < hud.len() {
+                self.hud_gl.push(OverlayGl::new(g));
+            }
+            for (gl_pipe, o) in self.hud_gl.iter_mut().zip(hud.iter()) {
+                gl_pipe.draw(g, w as f32, h as f32, o, o.x as f32, o.y as f32, o.w as f32, o.h as f32);
+            }
+        }
         gpu.swap()
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let (Some(gpu), Some(ov)) = (&self.gpu, self.overlay_gl.take()) {
-            ov.destroy(&gpu.gl);
+        if let Some(gpu) = &self.gpu {
+            if let Some(ov) = self.overlay_gl.take() {
+                ov.destroy(&gpu.gl);
+            }
+            for ov in self.hud_gl.drain(..) {
+                ov.destroy(&gpu.gl);
+            }
         }
     }
 }

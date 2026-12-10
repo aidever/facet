@@ -7,6 +7,7 @@
 //! The device is opened when the first packet arrives.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,46 +18,83 @@ use facet_proto::{AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE};
 
 use crate::diag::log;
 
-/// Buffered sound (stereo frames at 48 kHz) before playback starts, after
-/// the buffer ran dry.
-const START_FRAMES: usize = AUDIO_RATE as usize * 60 / 1000;
+/// Minimum buffered sound before playback starts (40 ms at 48 kHz).
+const MIN_START_FRAMES: usize = AUDIO_RATE as usize * 40 / 1000;
+/// Maximum adaptive jitter target after repeated underruns (100 ms).
+const MAX_START_FRAMES: usize = AUDIO_RATE as usize * 100 / 1000;
+/// Step added to the jitter target on an underrun (10 ms).
+const UNDERRUN_STEP: usize = AUDIO_RATE as usize * 10 / 1000;
+/// Crossfade window (4 ms at 48 kHz) when splicing out excess queued latency.
+const SPLICE_FRAMES: usize = AUDIO_RATE as usize * 4 / 1000;
 /// More than this is latency to drop (the network delivered a burst).
-const MAX_FRAMES: usize = AUDIO_RATE as usize * 250 / 1000;
+const MAX_FRAMES: usize = AUDIO_RATE as usize * 220 / 1000;
 
-#[derive(Default)]
 struct Buffer {
     /// Interleaved stereo samples at 48 kHz.
     samples: VecDeque<f32>,
     playing: bool,
     /// Fractional read position for resampling to the device rate.
     pos: f64,
+    /// Adaptive prefill target (frames at 48 kHz).
+    target_frames: usize,
+    /// Consecutive frames played without underrun (for shrinking `target_frames`).
+    stable_frames: usize,
+    /// Smoothed output gain (0..=1) for click-free start, underrun, and mute.
+    gain: f32,
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Buffer {
+            samples: VecDeque::new(),
+            playing: false,
+            pos: 0.0,
+            target_frames: MIN_START_FRAMES,
+            stable_frames: 0,
+            gain: 0.0,
+        }
+    }
 }
 
 pub struct Audio {
     tx: SyncSender<Vec<u8>>,
+    muted: Arc<AtomicBool>,
 }
 
 impl Audio {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::sync_channel(200);
+        let muted = Arc::new(AtomicBool::new(false));
+        let muted_rx = muted.clone();
         thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
-                if let Err(e) = run(rx) {
+                if let Err(e) = run(rx, muted_rx) {
                     log(&format!("audio: {e}; the browser's sound is not played"));
                 }
             })
             .expect("audio thread");
-        Audio { tx }
+        Audio { tx, muted }
     }
 
     /// Queues one Opus packet (dropped if the player is far behind).
     pub fn push(&self, packet: Vec<u8>) {
         let _ = self.tx.try_send(packet);
     }
+
+    /// Toggles local client-side mute and returns the new muted state.
+    pub fn toggle_mute(&self) -> bool {
+        let next = !self.muted.load(Ordering::Relaxed);
+        self.muted.store(next, Ordering::Relaxed);
+        next
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
 }
 
-fn run(rx: Receiver<Vec<u8>>) -> Result<(), String> {
+fn run(rx: Receiver<Vec<u8>>, muted: Arc<AtomicBool>) -> Result<(), String> {
     let mut decoder = opus::Decoder::new(AUDIO_RATE, opus::Channels::Stereo).map_err(|e| format!("opus: {e}"))?;
     let mut pcm = vec![0i16; AUDIO_FRAME * AUDIO_CHANNELS * 6];
     let buffer = Arc::new(Mutex::new(Buffer::default()));
@@ -85,7 +123,7 @@ fn run(rx: Receiver<Vec<u8>>) -> Result<(), String> {
             if Instant::now() < next_try {
                 continue;
             }
-            match open_output(buffer.clone()) {
+            match open_output(buffer.clone(), muted.clone()) {
                 Ok(s) => stream = Some(s),
                 Err(e) => {
                     if !reported {
@@ -109,17 +147,30 @@ fn run(rx: Receiver<Vec<u8>>) -> Result<(), String> {
         b.samples.extend(pcm[..n * AUDIO_CHANNELS].iter().map(|&s| s as f32 / 32768.0));
         let frames = b.samples.len() / AUDIO_CHANNELS;
         if frames > MAX_FRAMES {
-            let drop = (frames - START_FRAMES) * AUDIO_CHANNELS;
-            b.samples.drain(..drop);
+            let drop_frames = frames - b.target_frames;
+            // Crossfade the splice boundary over ~4 ms so latency trimming
+            // does not produce an audible click.
+            let xfade = SPLICE_FRAMES.min(drop_frames).min(b.target_frames);
+            for i in 0..xfade {
+                let t = i as f32 / xfade as f32;
+                for c in 0..AUDIO_CHANNELS {
+                    let old = b.samples[i * AUDIO_CHANNELS + c];
+                    let dst_idx = (drop_frames + i) * AUDIO_CHANNELS + c;
+                    let new = b.samples[dst_idx];
+                    b.samples[dst_idx] = old * (1.0 - t) + new * t;
+                }
+            }
+            b.samples.drain(..drop_frames * AUDIO_CHANNELS);
+            b.pos = 0.0;
         }
-        if !b.playing && b.samples.len() / AUDIO_CHANNELS >= START_FRAMES {
+        if !b.playing && b.samples.len() / AUDIO_CHANNELS >= b.target_frames {
             b.playing = true;
         }
     }
     Ok(())
 }
 
-fn open_output(buffer: Arc<Mutex<Buffer>>) -> Result<cpal::Stream, String> {
+fn open_output(buffer: Arc<Mutex<Buffer>>, muted: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no audio output device")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
@@ -127,6 +178,9 @@ fn open_output(buffer: Arc<Mutex<Buffer>>) -> Result<cpal::Stream, String> {
     let config: cpal::StreamConfig = supported.into();
     let channels = config.channels as usize;
     let step = AUDIO_RATE as f64 / config.sample_rate.0 as f64;
+    // ~4 ms smooth gain ramp per device sample.
+    let ramp = (1.0 / (config.sample_rate.0 as f32 * 0.004)).clamp(0.001, 0.05);
+    let shrink_after = config.sample_rate.0 as usize * 5;
     log(&format!(
         "audio output: {} ({} Hz, {} channels, {format:?})",
         device.name().unwrap_or_default(),
@@ -136,21 +190,34 @@ fn open_output(buffer: Arc<Mutex<Buffer>>) -> Result<cpal::Stream, String> {
     // Fills `out` (device frames) from the buffer, resampling linearly.
     let fill = move |out: &mut dyn FnMut(usize, f32), frames: usize| {
         let mut b = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let is_muted = muted.load(Ordering::Relaxed);
         for f in 0..frames {
             let avail = b.samples.len() / AUDIO_CHANNELS;
             if !b.playing || avail < 2 {
-                b.playing = false;
+                if b.playing {
+                    // Underrun: adaptively widen jitter target slightly.
+                    b.playing = false;
+                    b.target_frames = (b.target_frames + UNDERRUN_STEP).min(MAX_START_FRAMES);
+                    b.stable_frames = 0;
+                }
+                b.gain = (b.gain - ramp).max(0.0);
                 for c in 0..channels {
                     out(f * channels + c, 0.0);
                 }
                 continue;
+            }
+            let target_gain = if is_muted { 0.0 } else { 1.0 };
+            if b.gain < target_gain {
+                b.gain = (b.gain + ramp).min(target_gain);
+            } else if b.gain > target_gain {
+                b.gain = (b.gain - ramp).max(target_gain);
             }
             let i = b.pos as usize;
             let t = (b.pos - i as f64) as f32;
             let sample = |c: usize| {
                 let a = b.samples[i * AUDIO_CHANNELS + c];
                 let n = b.samples[(i + 1) * AUDIO_CHANNELS + c];
-                a + (n - a) * t
+                (a + (n - a) * t) * b.gain
             };
             let (l, r) = (sample(0), sample(1));
             for c in 0..channels {
@@ -168,6 +235,13 @@ fn open_output(buffer: Arc<Mutex<Buffer>>) -> Result<cpal::Stream, String> {
                 let used = used.min(avail - 1);
                 b.samples.drain(..used * AUDIO_CHANNELS);
                 b.pos -= used as f64;
+            }
+            b.stable_frames += 1;
+            if b.stable_frames >= shrink_after {
+                b.stable_frames = 0;
+                if b.target_frames > MIN_START_FRAMES {
+                    b.target_frames = b.target_frames.saturating_sub(UNDERRUN_STEP / 2).max(MIN_START_FRAMES);
+                }
             }
         }
     };

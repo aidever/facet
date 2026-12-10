@@ -24,6 +24,14 @@ const MAX_AHEAD: f32 = 1500.0;
 /// The server has stopped moving the frame this long: what is still
 /// pending will not come.
 const SETTLE: Duration = Duration::from_millis(150);
+/// Fraction of a discrete (`LineDelta`) wheel step applied immediately on the
+/// first frame so motion-to-photon stays <= 1 frame while the rest eases in.
+const DISCRETE_INITIAL_FRAC: f32 = 0.35;
+/// Exponential ease-out time constant (seconds) for discrete mouse-wheel
+/// interpolation (reaches ~95% in ~95 ms).
+const SMOOTH_TAU_SECS: f32 = 0.032;
+/// Snap threshold (layout pixels) below which remaining animation finishes.
+const ANIM_EPS: f32 = 0.5;
 
 struct Burst {
     /// Wheel delta mode: 0 pixels, 1 lines.
@@ -43,8 +51,13 @@ pub struct Predictor {
     gain: [Option<f32>; 2],
     /// Whether `gain[mode]` was estimated mid-burst (replaced on settle).
     provisional: [bool; 2],
-    /// Shown locally but not yet by the server.
+    /// Shown locally right now, not yet reflected by the server.
     pending: LayoutVector2D,
+    /// Remaining smooth-scroll delta for discrete (`LineDelta`) wheel steps,
+    /// easing into `pending` across subsequent frames.
+    anim: LayoutVector2D,
+    /// Last time `anim` was stepped.
+    last_anim: Option<Instant>,
     burst: Option<Burst>,
     last_server_move: Option<Instant>,
     /// Offsets to show now (with or without the pending part).
@@ -60,6 +73,8 @@ impl Default for Predictor {
             gain: [None, None],
             provisional: [false, false],
             pending: LayoutVector2D::zero(),
+            anim: LayoutVector2D::zero(),
+            last_anim: None,
             burst: None,
             last_server_move: None,
             updates: Vec::new(),
@@ -72,18 +87,30 @@ fn shifted(o: &[SampledScrollOffset], by: LayoutVector2D) -> Vec<SampledScrollOf
     o.iter().map(|s| SampledScrollOffset { offset: s.offset + by, generation: s.generation }).collect()
 }
 
-/// `p` moved toward zero by the part of `m` that goes the same way.
-fn consume(p: f32, m: f32) -> f32 {
+/// `p` moved toward zero by the part of `m` that goes the same way; returns
+/// `(new_p, remaining_m)`.
+fn consume_rem(p: f32, m: f32) -> (f32, f32) {
     if p == 0.0 || m == 0.0 || p.signum() != m.signum() {
-        p
+        (p, m)
     } else if m.abs() + 0.5 >= p.abs() {
-        0.0
+        let rem = if m.abs() > p.abs() { m - p } else { 0.0 };
+        (0.0, rem)
     } else {
-        p - m
+        (p - m, 0.0)
     }
 }
 
 impl Predictor {
+    fn push_target_update(&mut self, target: Key) {
+        let Some(base) = self.last.get(&target) else { return };
+        let next = shifted(base, self.pending);
+        if let Some((_, existing)) = self.updates.iter_mut().rev().find(|(k, _)| *k == target) {
+            *existing = next;
+        } else {
+            self.updates.push((target, next));
+        }
+    }
+
     /// The user turned the wheel (the same deltas as sent to the browser).
     pub fn wheel(&mut self, dx: f32, dy: f32, mode: usize, now: Instant) {
         let mode = mode.min(1);
@@ -98,16 +125,34 @@ impl Predictor {
         if !self.enabled {
             return;
         }
-        let Some(base) = self.last.get(&target) else { return };
-        self.pending += d * gain;
-        self.pending.x = self.pending.x.clamp(-MAX_AHEAD, MAX_AHEAD);
-        self.pending.y = self.pending.y.clamp(-MAX_AHEAD, MAX_AHEAD);
-        let next = shifted(base, self.pending);
-        if let Some((_, existing)) = self.updates.iter_mut().rev().find(|(k, _)| *k == target) {
-            *existing = next;
-        } else {
-            self.updates.push((target, next));
+        if !self.last.contains_key(&target) {
+            return;
         }
+        let step = d * gain;
+        if mode == 1 {
+            // Discrete notched mouse wheel: apply an immediate initial impulse
+            // so response stays <= 1 frame, then ease the remainder smoothly.
+            let immediate = step * DISCRETE_INITIAL_FRAC;
+            let rest = step - immediate;
+            self.pending += immediate;
+            self.anim += rest;
+            // Clamp total predicted lead to [-MAX_AHEAD, MAX_AHEAD].
+            let total_x = (self.pending.x + self.anim.x).clamp(-MAX_AHEAD, MAX_AHEAD);
+            let total_y = (self.pending.y + self.anim.y).clamp(-MAX_AHEAD, MAX_AHEAD);
+            self.pending.x = self.pending.x.clamp(-MAX_AHEAD, MAX_AHEAD);
+            self.pending.y = self.pending.y.clamp(-MAX_AHEAD, MAX_AHEAD);
+            self.anim.x = total_x - self.pending.x;
+            self.anim.y = total_y - self.pending.y;
+            self.last_anim = Some(now);
+        } else {
+            // Pixel-delta trackpad: 1:1 immediate tracking with zero lag.
+            self.pending += step + self.anim;
+            self.anim = LayoutVector2D::zero();
+            self.last_anim = None;
+            self.pending.x = self.pending.x.clamp(-MAX_AHEAD, MAX_AHEAD);
+            self.pending.y = self.pending.y.clamp(-MAX_AHEAD, MAX_AHEAD);
+        }
+        self.push_target_update(target);
     }
 
     /// The server's offsets of a scroll frame; returns what to show.
@@ -136,10 +181,15 @@ impl Predictor {
                 }
             }
             if Some(key) == self.target {
-                self.pending = LayoutVector2D::new(consume(self.pending.x, moved.x), consume(self.pending.y, moved.y));
-            } else if self.pending != LayoutVector2D::zero()
+                let (px, rx) = consume_rem(self.pending.x, moved.x);
+                let (py, ry) = consume_rem(self.pending.y, moved.y);
+                let (ax, _) = consume_rem(self.anim.x, rx);
+                let (ay, _) = consume_rem(self.anim.y, ry);
+                self.pending = LayoutVector2D::new(px, py);
+                self.anim = LayoutVector2D::new(ax, ay);
+            } else if (self.pending != LayoutVector2D::zero() || self.anim != LayoutVector2D::zero())
                 && self.burst.is_some()
-                && moved.x * self.pending.x + moved.y * self.pending.y > 0.0
+                && moved.x * (self.pending.x + self.anim.x) + moved.y * (self.pending.y + self.anim.y) > 0.0
             {
                 // The wheel scrolls another frame now (a nested scroller):
                 // undo the prediction and follow that one from now on.
@@ -157,6 +207,8 @@ impl Predictor {
     }
 
     fn drop_pending(&mut self) {
+        self.anim = LayoutVector2D::zero();
+        self.last_anim = None;
         if self.pending == LayoutVector2D::zero() {
             return;
         }
@@ -193,10 +245,40 @@ impl Predictor {
 
     /// Call regularly while `active`; `rtt` is the measured round trip.
     pub fn tick(&mut self, now: Instant, rtt: Duration) {
+        if self.anim != LayoutVector2D::zero() {
+            let dt = self.last_anim.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+            self.last_anim = Some(now);
+            if dt > 0.0 {
+                let alpha = (1.0 - (-dt / SMOOTH_TAU_SECS).exp()).clamp(0.0, 1.0);
+                let step_axis = |rem: &mut f32| -> f32 {
+                    if rem.abs() <= ANIM_EPS {
+                        std::mem::take(rem)
+                    } else {
+                        let s = *rem * alpha;
+                        *rem -= s;
+                        if rem.abs() <= ANIM_EPS {
+                            s + std::mem::take(rem)
+                        } else {
+                            s
+                        }
+                    }
+                };
+                let dx = step_axis(&mut self.anim.x);
+                let dy = step_axis(&mut self.anim.y);
+                self.pending.x = (self.pending.x + dx).clamp(-MAX_AHEAD, MAX_AHEAD);
+                self.pending.y = (self.pending.y + dy).clamp(-MAX_AHEAD, MAX_AHEAD);
+                if let Some(target) = self.target {
+                    self.push_target_update(target);
+                }
+            }
+        }
         let Some(b) = &self.burst else { return };
         let since_wheel = now.saturating_duration_since(b.last_wheel);
         let since_move = self.last_server_move.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
-        if self.pending != LayoutVector2D::zero() && since_wheel > rtt + SETTLE && since_move > SETTLE {
+        if (self.pending != LayoutVector2D::zero() || self.anim != LayoutVector2D::zero())
+            && since_wheel > rtt + SETTLE
+            && since_move > SETTLE
+        {
             self.drop_pending();
         }
         if since_wheel > (rtt + Duration::from_millis(300)).max(Duration::from_millis(600)) && since_move > Duration::from_millis(300) {
@@ -206,7 +288,12 @@ impl Predictor {
 
     /// Whether `tick` has work (a burst or prediction in progress).
     pub fn active(&self) -> bool {
-        self.burst.is_some()
+        self.burst.is_some() || self.anim != LayoutVector2D::zero()
+    }
+
+    /// Whether a smooth discrete-wheel animation is actively stepping.
+    pub fn animating(&self) -> bool {
+        self.anim != LayoutVector2D::zero()
     }
 
     /// Offsets to send to WebRender now.
@@ -299,5 +386,28 @@ mod tests {
         let u = p.take_updates();
         assert_eq!(u.len(), 1);
         assert_eq!(u[0].1[0].offset.y, 200.0);
+    }
+
+    #[test]
+    fn smooth_discrete_wheel_interpolates() {
+        let mut p = Predictor { enabled: true, target: Some(key(1)), gain: [None, Some(30.0)], ..Default::default() };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        p.server(key(1), off(0.0), ms(0));
+        // Discrete wheel notch (mode 1): immediate impulse + smooth ease-out.
+        p.wheel(0.0, 3.0, 1, ms(10));
+        let u0 = p.take_updates();
+        assert_eq!(u0.len(), 1);
+        let y0 = u0[0].1[0].offset.y;
+        assert!(y0 > 25.0 && y0 < 40.0, "expected immediate impulse ~31.5, got {y0}");
+        assert!(p.animating());
+        // Stepping forward advances smoothly toward 90.0.
+        p.tick(ms(26), Duration::from_millis(50));
+        let y1 = p.take_updates()[0].1[0].offset.y;
+        assert!(y1 > y0 && y1 < 90.0, "expected progress from {y0}, got {y1}");
+        // Server catches up to full 90.0: pending & anim are both consumed cleanly.
+        let shown = p.server(key(1), off(90.0), ms(40));
+        assert_eq!(shown[0].offset.y, 90.0);
+        assert!(!p.animating());
     }
 }

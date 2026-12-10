@@ -165,6 +165,10 @@ impl Outbox {
         self.connected.load(Ordering::Acquire)
     }
 
+    pub fn has_datagrams(&self) -> bool {
+        self.fast.lock().unwrap_or_else(|e| e.into_inner()).conn.is_some()
+    }
+
     /// Sends one message; false if there is no connection.
     pub fn send(&self, v: &serde_json::Value) -> bool {
         if !self.connected() {

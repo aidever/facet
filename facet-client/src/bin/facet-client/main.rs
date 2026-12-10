@@ -29,6 +29,7 @@ mod diag;
 mod files;
 mod fontcache;
 mod headless;
+mod hud;
 mod net;
 mod predict;
 mod video;
@@ -56,7 +57,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, UserAttentionType, Window, WindowId};
 
 const APP: &str = "Facet";
 /// `--title`: shown after the page title (e.g. the server's name).
@@ -73,6 +74,8 @@ struct Screen {
     placement: Mutex<Placement>,
     /// Typing drawn before the page shows it (see `predict`).
     overlay: Mutex<Option<facet::Overlay>>,
+    /// Window-space HUD overlays (connecting card, toasts, stats panel).
+    hud: Mutex<Vec<facet::Overlay>>,
 }
 
 static SCREEN: Screen = Screen {
@@ -80,6 +83,7 @@ static SCREEN: Screen = Screen {
     size: AtomicU64::new(0),
     placement: Mutex::new(Placement { scale: 1.0, ox: 0.0, oy: 0.0 }),
     overlay: Mutex::new(None),
+    hud: Mutex::new(Vec::new()),
 };
 
 impl Screen {
@@ -248,10 +252,9 @@ fn connection(
     outbox: Arc<Outbox>,
     proxy: EventLoopProxy<UserEvent>,
     latest: Arc<Mutex<Option<Frame>>>,
-    audio: Option<audio::Audio>,
+    audio: Option<Arc<audio::Audio>>,
     gpu: (GpuMode, Option<GpuTarget>),
 ) {
-    let audio = audio.map(Arc::new);
     let gpu = start_gpu(gpu.0, gpu.1);
     let mut delay = Duration::from_secs(1);
     let mut rejected = 0;
@@ -762,7 +765,13 @@ fn engine(
         }
         let waiting = building.values().any(|(q, _)| !q.is_empty());
         let first = if session.scroll_active() || waiting {
-            let timeout = if session.scroll_active() { Duration::from_millis(16) } else { Duration::from_millis(50) };
+            let timeout = if session.scroll_animating() {
+                Duration::from_millis(8)
+            } else if session.scroll_active() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(50)
+            };
             match rx.recv_timeout(timeout) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -936,7 +945,8 @@ fn engine(
             let shown_doc = main.filter(|_| base.is_some());
             let p = facet::Place { scale: place.scale, ox: place.ox, oy: place.oy };
             let overlay = SCREEN.overlay.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Err(e) = session.compose(w, h, BACKGROUND, shown_doc, p, &layers, overlay.as_ref()) {
+            let hud = SCREEN.hud.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Err(e) = session.compose(w, h, BACKGROUND, shown_doc, p, &layers, overlay.as_ref(), &hud) {
                 if !std::mem::replace(&mut compose_failed, true) {
                     log(&format!("presenting failed: {e}"));
                 }
@@ -1451,6 +1461,44 @@ struct App {
     /// What the title shows of it, and when that was last checked.
     input_shown: Option<String>,
     input_checked: Option<Instant>,
+    /// Shared handle to the audio player (for instant client-side mute).
+    audio_ctl: Option<Arc<audio::Audio>>,
+    /// Server host:port shown on the connecting card.
+    server_addr: String,
+    /// True once at least one browser frame has been presented.
+    has_frame: bool,
+    /// True after a disconnect so the next connect shows a brief toast.
+    was_disconnected: bool,
+    /// In-window HUD overlays (connecting card, toasts, live stats panel).
+    hud: hud::Hud,
+    hud_layers: Vec<facet::Overlay>,
+    fps: u32,
+    last_hud_refresh: Option<Instant>,
+    /// High-rate mouse move coalescing (1000 Hz mice -> <= ~166 Hz on wire,
+    /// with 0 ms delay on the first move after idle).
+    last_move_sent: Option<Instant>,
+    pending_move: bool,
+}
+
+/// Minimum interval between consecutive `mm` events during rapid pointer
+/// sweeps (first move after idle still goes out immediately).
+const MOUSE_COALESCE: Duration = Duration::from_millis(6);
+
+/// Decodes the embedded Facet PNG icon for the native window titlebar/taskbar.
+fn load_window_icon() -> Option<Icon> {
+    static BYTES: &[u8] = include_bytes!("../../../../facet-manager/icons/64x64.png");
+    let mut dec = png::Decoder::new(BYTES);
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
 fn fmt_latency(d: Duration) -> String {
@@ -1502,17 +1550,15 @@ impl App {
     }
 
     /// Sends a settled window size to the browser (the server keeps it
-    /// inside the fingerprint's screen).
-    fn flush_resize(&mut self, el: &ActiveEventLoop) {
-        let Some((size, at)) = self.pending_resize else { return };
+    /// inside the fingerprint's screen); returns the next deadline if waiting.
+    fn flush_resize(&mut self) -> Option<Instant> {
+        let (size, at) = self.pending_resize?;
         let due = at + RESIZE_SETTLE;
         if Instant::now() < due {
-            el.set_control_flow(ControlFlow::WaitUntil(due));
-            return;
+            return Some(due);
         }
-        el.set_control_flow(ControlFlow::Wait);
         if !self.input.outbox.connected() {
-            return; // sent once connected
+            return None; // sent once connected
         }
         self.pending_resize = None;
         let dpr = self.input.dpr;
@@ -1523,6 +1569,79 @@ impl App {
             log(&format!("browser window -> {w}x{h} at scale {dpr}"));
             self.input.send(json!({"t": "resize", "w": w, "h": h, "scale": dpr}));
         }
+        None
+    }
+
+    /// Sends any coalesced pointer move immediately (called before clicks,
+    /// wheels, keys, or when `MOUSE_COALESCE` elapses).
+    fn flush_mouse_move(&mut self) {
+        if self.pending_move {
+            self.pending_move = false;
+            self.last_move_sent = Some(Instant::now());
+            self.input.mouse("mm", 0, 0);
+        }
+    }
+
+    /// Rebuilds the window-space HUD overlays and triggers a repaint if they
+    /// changed.
+    fn sync_hud(&mut self) {
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
+        let info = hud::Telemetry {
+            rtt_ms: self.latency.map(|d| d.as_millis() as u32),
+            input_ms: self.input_latency.current().map(|d| d.as_millis() as u32),
+            picture_age_ms: self.picture_age.map(|(d, _)| d.as_millis() as u32),
+            fps: self.fps,
+            gpu: SCREEN.presents.load(Ordering::Relaxed),
+            quic: self.input.outbox.has_datagrams(),
+            muted: self.audio_ctl.as_ref().is_some_and(|a| a.is_muted()),
+            view_only: self.input.view_only,
+            has_frame: self.has_frame,
+            status: self.status.clone(),
+            server: self.server_addr.clone(),
+        };
+        let layers = self.hud.render(size.width, size.height, window.scale_factor(), &info);
+        self.last_hud_refresh = Some(Instant::now());
+        if layers != self.hud_layers {
+            self.hud_layers = layers.clone();
+            *SCREEN.hud.lock().unwrap_or_else(|e| e.into_inner()) = layers;
+            if SCREEN.presents.load(Ordering::SeqCst) {
+                SCREEN.repaint();
+            } else {
+                window.request_redraw();
+            }
+        }
+    }
+
+    /// Copies the latest rendered browser frame to the local clipboard.
+    fn copy_screenshot(&mut self) {
+        let Some(cb) = self.clipboard.as_mut() else {
+            self.hud.show_toast("Clipboard unavailable", hud::Tone::Warn, Duration::from_secs(2));
+            self.sync_hud();
+            return;
+        };
+        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(f) = frame else {
+            self.hud.show_toast("Screenshot unavailable in direct GPU mode", hud::Tone::Info, Duration::from_secs(3));
+            self.sync_hud();
+            return;
+        };
+        let mut rgba = Vec::with_capacity(f.pixels.len() * 4);
+        for &px in f.pixels.iter() {
+            rgba.push(((px >> 16) & 0xff) as u8);
+            rgba.push(((px >> 8) & 0xff) as u8);
+            rgba.push((px & 0xff) as u8);
+            rgba.push(255);
+        }
+        let img = arboard::ImageData { width: f.width as usize, height: f.height as usize, bytes: std::borrow::Cow::Owned(rgba) };
+        match cb.set_image(img) {
+            Ok(()) => self.hud.show_toast("Screenshot copied to clipboard", hud::Tone::Good, Duration::from_secs(2)),
+            Err(e) => {
+                log(&format!("screenshot clipboard: {e}"));
+                self.hud.show_toast("Screenshot failed", hud::Tone::Warn, Duration::from_secs(2));
+            }
+        }
+        self.sync_hud();
     }
 
     /// "picture N ms" when pictures arrive noticeably later than a round
@@ -1549,6 +1668,13 @@ impl App {
         let page = if self.input.view_only {
             ro = format!("{page} · view only");
             ro.as_str()
+        } else {
+            page
+        };
+        let muted_str;
+        let page = if self.audio_ctl.as_ref().is_some_and(|a| a.is_muted()) {
+            muted_str = format!("{page} · muted");
+            muted_str.as_str()
         } else {
             page
         };
@@ -1586,7 +1712,35 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        self.flush_resize(el);
+        let now = Instant::now();
+        let mut next: Option<Instant> = self.flush_resize();
+        let mut push_deadline = |d: Instant| {
+            next = Some(match next {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+        if self.pending_move {
+            let due = self.last_move_sent.map_or(now, |t| t + MOUSE_COALESCE);
+            if now >= due {
+                self.flush_mouse_move();
+            } else {
+                push_deadline(due);
+            }
+        }
+        if self.hud.expire(now) || (self.hud.visible && self.last_hud_refresh.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250))) {
+            self.sync_hud();
+        }
+        if let Some(d) = self.hud.next_deadline() {
+            push_deadline(d);
+        }
+        if self.hud.visible {
+            push_deadline(now + Duration::from_millis(250));
+        }
+        match next {
+            Some(d) => el.set_control_flow(ControlFlow::WaitUntil(d)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
     }
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -1599,6 +1753,9 @@ impl ApplicationHandler<UserEvent> for App {
             _ => PhysicalSize::new(self.initial.0, self.initial.1),
         };
         let mut attrs = Window::default_attributes().with_title(APP).with_inner_size(size);
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         if self.start_fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         } else if !self.sized {
@@ -1629,8 +1786,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.update_title();
         let link = self.link.take().unwrap();
         let (outbox, proxy, latest) = (self.input.outbox.clone(), self.proxy.clone(), self.latest.clone());
-        let audio = self.audio.then(audio::Audio::start);
+        let audio = self.audio.then(|| Arc::new(audio::Audio::start()));
+        self.audio_ctl = audio.clone();
         SCREEN.set_size(window.inner_size());
+        self.sync_hud();
         let gpu = (self.gpu, self.gpu_target(&window));
         // WebRender/SWGL use deep stacks; Windows threads default to 1-2 MB.
         thread::Builder::new()
@@ -1643,8 +1802,18 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         let Some(window) = self.window.clone() else { return };
         match event {
-            UserEvent::Frame => window.request_redraw(),
+            UserEvent::Frame => {
+                if !self.has_frame {
+                    self.has_frame = true;
+                    self.sync_hud();
+                }
+                window.request_redraw();
+            }
             UserEvent::Presented => {
+                if !self.has_frame {
+                    self.has_frame = true;
+                    self.sync_hud();
+                }
                 self.input.placement = *SCREEN.placement.lock().unwrap_or_else(|e| e.into_inner());
                 self.after_present();
             }
@@ -1654,7 +1823,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Connected => {
                 self.status = None;
+                if std::mem::take(&mut self.was_disconnected) {
+                    self.hud.show_toast("Reconnected", hud::Tone::Good, Duration::from_secs(2));
+                }
                 self.update_title();
+                self.sync_hud();
                 // A new browser run (or server) does not know our size.
                 self.sent_size = None;
                 self.window_resized(window.inner_size());
@@ -1670,12 +1843,17 @@ impl ApplicationHandler<UserEvent> for App {
                 if view_only != self.input.view_only {
                     log(&format!("access: {a}"));
                     self.input.view_only = view_only;
+                    if view_only {
+                        self.hud.show_toast("View-only session", hud::Tone::Info, Duration::from_secs(3));
+                    }
                     self.update_title();
+                    self.sync_hud();
                 }
             }
             UserEvent::Loading(on) => {
                 self.status = on.then(|| "loading…".to_owned());
                 self.update_title();
+                self.sync_hud();
             }
             UserEvent::Latency(d) => {
                 // Input stopped: its figure goes after a few seconds.
@@ -1694,6 +1872,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if let Some(d) = d {
                     self.latency_log.add(d);
+                    self.hud.note_sample(d.as_millis().min(u32::MAX as u128) as u32);
+                }
+                if self.hud.visible {
+                    self.sync_hud();
                 }
             }
             UserEvent::PictureAge(age) => {
@@ -1706,8 +1888,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Disconnected(why) => {
                 self.latency = None;
                 self.picture_age = None;
+                self.was_disconnected = true;
                 self.status = Some(format!("reconnecting… ({why})"));
                 self.update_title();
+                self.sync_hud();
                 self.input.held.clear();
                 self.input.buttons = 0;
             }
@@ -1768,8 +1952,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Downloaded(path) => {
                 log(&format!("downloaded {}", path.display()));
                 window.request_user_attention(Some(UserAttentionType::Informational));
-                self.status = Some(format!("downloaded {}", path.file_name().unwrap_or_default().to_string_lossy()));
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.hud.show_toast(format!("Downloaded {name}"), hud::Tone::Good, Duration::from_secs(4));
+                self.status = Some(format!("downloaded {name}"));
                 self.update_title();
+                self.sync_hud();
                 let (proxy, status) = (self.proxy.clone(), self.status.clone().unwrap_or_default());
                 thread::spawn(move || {
                     thread::sleep(Duration::from_secs(6));
@@ -1780,6 +1967,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.status.as_deref() == Some(s.as_str()) {
                     self.status = None;
                     self.update_title();
+                    self.sync_hud();
                 }
             }
         }
@@ -1798,6 +1986,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.window_resized(size);
                 SCREEN.set_size(size);
+                self.sync_hud();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -1822,9 +2011,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.pos = position;
-                self.input.mouse("mm", 0, 0);
+                let now = Instant::now();
+                if self.last_move_sent.is_none_or(|t| now.saturating_duration_since(t) >= MOUSE_COALESCE) {
+                    self.pending_move = false;
+                    self.last_move_sent = Some(now);
+                    self.input.mouse("mm", 0, 0);
+                } else {
+                    self.pending_move = true;
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                self.flush_mouse_move();
                 if state == ElementState::Pressed {
                     self.typing.unknown(None);
                     self.show_typing();
@@ -1858,6 +2055,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.flush_mouse_move();
                 let (dx, dy, mode) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 3.0, -y as f64 * 3.0, 1),
                     MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y, 0),
@@ -1872,23 +2070,57 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if injected_text(&event).is_none() && event.logical_key == Key::Named(NamedKey::F11)
-                    || (MAC && self.input.modifiers.super_key() && event.logical_key == Key::Character("q".into())) =>
+                if injected_text(&event).is_none()
+                    && (event.logical_key == Key::Named(NamedKey::F11)
+                        || (MAC && self.input.modifiers.super_key() && event.logical_key == Key::Character("q".into()))
+                        || (self.input.modifiers.alt_key()
+                            && if MAC { self.input.modifiers.super_key() } else { self.input.modifiers.control_key() }
+                            && matches!(
+                                dom_code(event.physical_key).as_str(),
+                                "KeyH" | "KeyM" | "KeyS"
+                            ))) =>
             {
                 if event.state != ElementState::Pressed || event.repeat {
                     return;
                 }
-                if event.logical_key != Key::Named(NamedKey::F11) {
-                    el.exit(); // Cmd+Q quits the client, not the remote browser
+                if event.logical_key == Key::Named(NamedKey::F11) {
+                    // F11 is the client's own fullscreen toggle (the browser
+                    // follows the new window size like any other resize).
+                    if let Some(w) = &self.window {
+                        let full = w.fullscreen().is_some();
+                        w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+                        self.page_fullscreen = false;
+                        log(&format!("fullscreen {}", if full { "off" } else { "on" }));
+                        if !full {
+                            self.hud.show_toast("Fullscreen (F11 to exit)", hud::Tone::Info, Duration::from_secs(2));
+                            self.sync_hud();
+                        }
+                    }
                     return;
                 }
-                // F11 is the client's own fullscreen toggle (the browser
-                // follows the new window size like any other resize).
-                if let Some(w) = &self.window {
-                    let full = w.fullscreen().is_some();
-                    w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
-                    self.page_fullscreen = false;
-                    log(&format!("fullscreen {}", if full { "off" } else { "on" }));
+                match dom_code(event.physical_key).as_str() {
+                    "KeyH" => {
+                        self.hud.toggle_stats();
+                        self.sync_hud();
+                    }
+                    "KeyM" => {
+                        if let Some(a) = &self.audio_ctl {
+                            let muted = a.toggle_mute();
+                            log(&format!("audio {}", if muted { "muted" } else { "unmuted" }));
+                            self.hud.show_toast(
+                                if muted { "Audio Muted" } else { "Audio Unmuted" },
+                                if muted { hud::Tone::Warn } else { hud::Tone::Good },
+                                Duration::from_secs(2),
+                            );
+                            self.update_title();
+                            self.sync_hud();
+                        } else {
+                            self.hud.show_toast("Audio disabled", hud::Tone::Info, Duration::from_secs(2));
+                            self.sync_hud();
+                        }
+                    }
+                    "KeyS" => self.copy_screenshot(),
+                    _ => el.exit(), // Cmd+Q quits the client, not the remote browser
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
@@ -2216,12 +2448,16 @@ impl App {
             None => buf.fill(BACKGROUND),
         }
         drop(latest);
+        for o in &self.hud_layers {
+            predict::blend(&mut buf, w, h, o, o.x, o.y);
+        }
         let _ = buf.present();
         self.after_present();
     }
 
     /// A picture is on the screen: input to photon, the input method.
     fn after_present(&mut self) {
+        self.fps = self.hud.note_frame(Instant::now());
         // The picture may have moved or been scaled.
         self.place_ime();
         // Typing the page now shows needs no guess any more.
@@ -2373,6 +2609,7 @@ fn main() {
     } else {
         None
     };
+    let server_addr = link.server.clone();
     let mut app = App {
         proxy: event_loop.create_proxy(),
         link: Some(link),
@@ -2422,6 +2659,16 @@ fn main() {
         input_shown: None,
         input_checked: None,
         latency_log: LatencyLog::default(),
+        audio_ctl: None,
+        server_addr,
+        has_frame: false,
+        was_disconnected: false,
+        hud: hud::Hud::default(),
+        hud_layers: Vec::new(),
+        fps: 0,
+        last_hud_refresh: None,
+        last_move_sent: None,
+        pending_move: false,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.
