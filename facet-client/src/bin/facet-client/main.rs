@@ -488,6 +488,38 @@ fn session(
     let backlog = Arc::new(Backlog::default());
     *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
+    // Dedicated video decoding thread: keeps OpenH264 decode off the net
+    // thread so audio, cursor, caret and page records are never stalled by video.
+    let (vtx, vrx) = mpsc::sync_channel::<Vec<u8>>(8);
+    {
+        let (tx, outbox) = (tx.clone(), outbox.clone());
+        thread::Builder::new()
+            .name("video".into())
+            .spawn(move || {
+                let mut videos = video::Videos::default();
+                while let Ok(payload) = vrx.recv() {
+                    if let Some(planes) = videos.handle(&payload, || {
+                        outbox.send(&json!({"t": "keyframe"}));
+                    }) {
+                        if tx.send(EngineMsg::Video(planes)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .unwrap_or_else(|e| fail(format!("video thread: {e}")));
+    }
+    // Background font indexer for typing prediction: avoids blocking first
+    // paint on parsing 30+ MB of TTF/TTC tables.
+    let (font_tx, font_rx) = mpsc::channel::<Arc<Vec<u8>>>();
+    thread::Builder::new()
+        .name("font-index".into())
+        .spawn(move || {
+            while let Ok(data) = font_rx.recv() {
+                predict::note_font(&data);
+            }
+        })
+        .unwrap_or_else(|e| fail(format!("font-index thread: {e}")));
     {
         let (tx, proxy, fatal, outbox, pings) = (tx.clone(), proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
         let (backlog, alive) = (backlog.clone(), alive.clone());
@@ -495,7 +527,7 @@ fn session(
             .name("net".into())
             .spawn(move || {
                 let mut downloads = files::Downloads::default();
-                let mut videos = video::Videos::default();
+                let mut last_kf_req = Instant::now() - Duration::from_secs(10);
                 let result = (|| -> std::io::Result<()> {
                     // The records received lately (see KIND_RECORD_XOR).
                     let mut records = facet_proto::xor::History::default();
@@ -545,7 +577,7 @@ fn session(
                                     let hash: [u8; 32] = payload[8..40].try_into().unwrap();
                                     match fonts.get(&hash) {
                                         Some(data) => {
-                                            predict::note_font(&data);
+                                            let _ = font_tx.send(data.clone());
                                             EngineMsg::Font(id, data)
                                         }
                                         None => {
@@ -614,12 +646,15 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                     continue;
                                 }
                                 KIND_VIDEO => {
-                                    match videos.handle(&payload, || {
-                                        outbox.send(&json!({"t": "keyframe"}));
-                                    }) {
-                                        Some(planes) => EngineMsg::Video(planes),
-                                        None => continue,
+                                    if let Err(mpsc::TrySendError::Full(_)) = vtx.try_send(payload) {
+                                        // Decoder fell behind: drop frame instead of stalling the view stream,
+                                        // and ask for a fresh keyframe at most once per second.
+                                        if last_kf_req.elapsed() > Duration::from_secs(1) {
+                                            last_kf_req = Instant::now();
+                                            outbox.send(&json!({"t": "keyframe"}));
+                                        }
                                     }
+                                    continue;
                                 }
                                 KIND_FILE => {
                                     if let Some(path) = downloads.handle(&payload) {
@@ -723,11 +758,12 @@ fn engine(
         if drawn_live != reported {
             reported = drawn_live;
             let busy = started.elapsed().saturating_sub(idle);
-            outbox.send(&json!({"t": "drawn", "n": drawn_live, "busy": busy.as_micros().max(1) as u64}));
+            outbox.send_drawn(drawn_live, busy.as_micros().max(1) as u64);
         }
         let waiting = building.values().any(|(q, _)| !q.is_empty());
         let first = if session.scroll_active() || waiting {
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            let timeout = if session.scroll_active() { Duration::from_millis(16) } else { Duration::from_millis(50) };
+            match rx.recv_timeout(timeout) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if session.scroll_active() {
@@ -747,10 +783,14 @@ fn engine(
             session.scroll_tick();
         }
         // Apply everything that is already queued before rendering, so a burst
-        // of records costs one frame instead of one per record.
+        // of records costs one frame instead of one per record. Keep the batch
+        // window tight in live mode (4 ms) so local wheel/typing/video frames
+        // are never held up for 30 ms.
         let mut msg = Some(first);
         let mut changed = false;
-        let deadline = Instant::now() + Duration::from_millis(30);
+        let drain_budget = if catching_up { Duration::from_millis(50) } else { Duration::from_millis(4) };
+        let deadline = Instant::now() + drain_budget;
+        let mut urgent = false;
         while let Some(m) = msg.take() {
             match m {
                 EngineMsg::Record(rec) => {
@@ -789,10 +829,14 @@ fn engine(
                 }
                 EngineMsg::Wheel(dx, dy, mode) => {
                     if !catching_up {
-                        session.wheel(dx, dy, mode)
+                        session.wheel(dx, dy, mode);
+                        urgent = true;
                     }
                 }
-                EngineMsg::Repaint => changed |= presents,
+                EngineMsg::Repaint => {
+                    changed |= presents;
+                    urgent = true;
+                }
                 EngineMsg::Image(key, px) => session.image(key, px),
                 EngineMsg::Font(id, data) => session.font(id, data),
                 EngineMsg::Video(planes) => {
@@ -837,7 +881,7 @@ fn engine(
                 }
                 EngineMsg::Closed(err) => return err.unwrap_or_else(|| "the server closed the connection".into()),
             }
-            if Instant::now() < deadline {
+            if (!urgent || catching_up) && Instant::now() < deadline {
                 msg = rx.try_recv().ok();
             }
         }
@@ -905,12 +949,19 @@ fn engine(
             log(&format!("first frame rendered: {}x{} after {records} records", base.width, base.height));
         }
         if !presents {
-            let mut out = base.clone();
-            for (&(x, y, _, _), doc) in popups.iter().zip(&popup_docs) {
-                if let Some(f) = doc.and_then(|d| frames.get(&d)) {
-                    overlay(&mut out, f, x, y);
+            let has_popups = popups.iter().zip(&popup_docs).any(|(_, doc)| doc.is_some_and(|d| frames.contains_key(&d)));
+            let out = if has_popups {
+                let mut out = base.clone();
+                for (&(x, y, _, _), doc) in popups.iter().zip(&popup_docs) {
+                    if let Some(f) = doc.and_then(|d| frames.get(&d)) {
+                        overlay(&mut out, f, x, y);
+                    }
                 }
-            }
+                out
+            } else {
+                // Zero-copy Arc clone: avoids copying 8-20 MB of pixels every frame.
+                base.clone()
+            };
             *latest.lock().unwrap() = Some(out);
         }
         if built_echo != 0 {
@@ -1129,10 +1180,11 @@ fn overlay(base: &mut Frame, top: &Frame, x: i32, y: i32) {
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let dst_pixels = Arc::make_mut(&mut base.pixels);
     for by in y0..y1 {
         let ty = by - y;
         let src = &top.pixels[(ty * tw + (x0 - x)) as usize..(ty * tw + (x1 - x)) as usize];
-        base.pixels[(by * bw + x0) as usize..(by * bw + x1) as usize].copy_from_slice(src);
+        dst_pixels[(by * bw + x0) as usize..(by * bw + x1) as usize].copy_from_slice(src);
     }
 }
 
@@ -1183,8 +1235,27 @@ impl Input {
     }
 
     fn mouse(&mut self, t: &str, button: u32, clicks: u32) {
+        if self.view_only || !self.outbox.connected() {
+            return;
+        }
         let ((x, y), m, bs) = (self.remote_pos(), self.mods(), self.buttons);
-        self.send(json!({"t": t, "x": x, "y": y, "b": button, "c": clicks, "m": m, "bs": bs}));
+        let q = INPUT_TIMES.sent();
+        let fast = facet_proto::input::is_fast(t);
+        let barrier = !fast && facet_proto::input::is_barrier(Some(t), true);
+        let raw = format!("{{\"t\":\"{t}\",\"x\":{x},\"y\":{y},\"b\":{button},\"c\":{clicks},\"m\":{m},\"bs\":{bs},\"q\":{q}");
+        self.outbox.send_fast_raw(raw, fast, barrier);
+    }
+
+    fn wheel(&mut self, dx: f64, dy: f64, mode: usize) {
+        if self.view_only || !self.outbox.connected() {
+            return;
+        }
+        let ((x, y), m) = (self.remote_pos(), self.mods());
+        let q = INPUT_TIMES.sent();
+        let fast = facet_proto::input::is_fast("wh");
+        let barrier = !fast && facet_proto::input::is_barrier(Some("wh"), true);
+        let raw = format!("{{\"t\":\"wh\",\"x\":{x},\"y\":{y},\"dx\":{dx},\"dy\":{dy},\"mode\":{mode},\"m\":{m},\"q\":{q}");
+        self.outbox.send_fast_raw(raw, fast, barrier);
     }
 
     /// Logs keyboard events that explain stuck or missing keys, without
@@ -1332,6 +1403,12 @@ struct App {
     initial: (u32, u32),
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    /// Last size passed to `surface.resize` (avoids redundant OS resize calls every frame).
+    surface_size: (u32, u32),
+    /// Last cursor shape applied to the window.
+    last_cursor: Option<u32>,
+    /// Cached downscale tables + scratch row for `blit` when `scale < 1.0`.
+    scale_cache: Option<ScaleCache>,
     /// Start in borderless fullscreen instead of a maximized window.
     start_fullscreen: bool,
     /// `--width/--height` given: start with that window size, not maximized.
@@ -1661,13 +1738,18 @@ impl ApplicationHandler<UserEvent> for App {
                 self.place_ime();
                 self.show_typing();
             }
-            UserEvent::Cursor(c) => match cursor_icon(c) {
-                Some(icon) => {
-                    window.set_cursor_visible(true);
-                    window.set_cursor(icon);
+            UserEvent::Cursor(c) => {
+                if self.last_cursor != Some(c) {
+                    self.last_cursor = Some(c);
+                    match cursor_icon(c) {
+                        Some(icon) => {
+                            window.set_cursor_visible(true);
+                            window.set_cursor(icon);
+                        }
+                        None => window.set_cursor_visible(false),
+                    }
                 }
-                None => window.set_cursor_visible(false),
-            },
+            }
             // Someone else's file picker: only who operates the browser answers.
             UserEvent::Pick(_) if self.input.view_only => {}
             UserEvent::Pick(req) => {
@@ -1780,8 +1862,8 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 3.0, -y as f64 * 3.0, 1),
                     MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y, 0),
                 };
-                let ((x, y), m) = (self.input.remote_pos(), self.input.mods());
-                self.input.send(json!({"t": "wh", "x": x, "y": y, "dx": dx, "dy": dy, "mode": mode, "m": m}));
+                let m = self.input.mods();
+                self.input.wheel(dx, dy, mode);
                 // Ctrl+wheel zooms; it does not scroll.
                 if !self.input.view_only && m & 2 == 0 {
                     if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1940,73 +2022,155 @@ impl Placement {
 
 const BACKGROUND: u32 = 0x0020_2124;
 
-/// Copies `f` into `buf` (window-sized) at `p`, area-averaged when scaled down.
-fn blit(buf: &mut [u32], w: usize, h: usize, f: &Frame, p: Placement) {
-    buf.fill(BACKGROUND);
-    let (fw, fh) = (f.width as usize, f.height as usize);
-    let dw = ((fw as f64 * p.scale).round() as usize).min(w);
-    let dh = ((fh as f64 * p.scale).round() as usize).min(h);
-    let (ox, oy) = (p.ox as usize, p.oy as usize);
-    if p.scale >= 1.0 {
-        for y in 0..dh.min(h - oy) {
-            let n = dw.min(w - ox);
-            buf[(oy + y) * w + ox..(oy + y) * w + ox + n].copy_from_slice(&f.pixels[y * fw..y * fw + n]);
+/// Cached flattened fixed-point (Q16) area-averaging tables for downscaling.
+struct ScaleCache {
+    key: (usize, usize, usize, usize, u64),
+    col_ranges: Vec<(u32, u32)>,
+    col_entries: Vec<(u32, u32)>, // (src_x, weight_q16)
+    row_ranges: Vec<(u32, u32)>,
+    row_entries: Vec<(u32, u32)>, // (src_y, weight_q16)
+    acc: Vec<[u32; 3]>,
+}
+
+impl ScaleCache {
+    fn get_or_build(cache: &mut Option<Self>, fw: usize, fh: usize, dw: usize, dh: usize, scale: f64) -> &mut Self {
+        let key = (fw, fh, dw, dh, scale.to_bits());
+        if cache.as_ref().is_none_or(|c| c.key != key) {
+            let (col_ranges, col_entries) = spans_q16(fw, dw, scale);
+            let (row_ranges, row_entries) = spans_q16(fh, dh, scale);
+            *cache = Some(ScaleCache {
+                key,
+                col_ranges,
+                col_entries,
+                row_ranges,
+                row_entries,
+                acc: vec![[0u32; 3]; dw],
+            });
         }
-        return;
+        cache.as_mut().unwrap()
     }
-    // Area-averaging downscale: every destination pixel is the weighted mean
-    // of the source pixels it covers. Bilinear sampling skips source pixels
-    // when shrinking, which makes text jagged and blurry.
-    let cols = spans(fw, dw, p.scale);
-    let rows = spans(fh, dh, p.scale);
-    let n = dw.min(w - ox);
-    let mut acc = vec![[0f32; 3]; n];
-    for (y, row_spans) in rows.iter().enumerate().take(h - oy) {
-        acc.iter_mut().for_each(|a| *a = [0.0; 3]);
-        for &(sy, wy) in row_spans {
-            let src = &f.pixels[sy * fw..(sy + 1) * fw];
-            for (a, col_spans) in acc.iter_mut().zip(&cols) {
-                let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
-                for &(sx, wx) in col_spans {
-                    let px = src[sx];
-                    r += ((px >> 16) & 0xff) as f32 * wx;
-                    g += ((px >> 8) & 0xff) as f32 * wx;
-                    b += (px & 0xff) as f32 * wx;
-                }
-                a[0] += r * wy;
-                a[1] += g * wy;
-                a[2] += b * wy;
+}
+
+/// Fills only the letterbox border strips around `(ox, oy, n, rows)` instead of
+/// writing the entire framebuffer twice.
+fn fill_letterbox(buf: &mut [u32], w: usize, h: usize, ox: usize, oy: usize, dw: usize, dh: usize) {
+    let x1 = (ox + dw).min(w);
+    let y1 = (oy + dh).min(h);
+    if oy > 0 {
+        buf[..oy * w].fill(BACKGROUND);
+    }
+    if y1 < h {
+        buf[y1 * w..h * w].fill(BACKGROUND);
+    }
+    if ox > 0 || x1 < w {
+        for y in oy..y1 {
+            let row = &mut buf[y * w..(y + 1) * w];
+            if ox > 0 {
+                row[..ox].fill(BACKGROUND);
             }
-        }
-        let out = &mut buf[(oy + y) * w + ox..(oy + y) * w + ox + n];
-        for (d, a) in out.iter_mut().zip(&acc) {
-            let c = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
-            *d = c(a[0]) << 16 | c(a[1]) << 8 | c(a[2]);
+            if x1 < w {
+                row[x1..].fill(BACKGROUND);
+            }
         }
     }
 }
 
-/// For each of `dst` output pixels, the source pixels it covers and their
-/// weights (summing to 1) when `src` pixels are shrunk by `scale` (< 1).
-fn spans(src: usize, dst: usize, scale: f64) -> Vec<Vec<(usize, f32)>> {
-    (0..dst)
-        .map(|i| {
-            let (a, b) = ((i as f64 / scale).min(src as f64), ((i + 1) as f64 / scale).min(src as f64));
-            let mut v = Vec::new();
-            let mut j = a.floor() as usize;
-            while (j as f64) < b && j < src {
-                let cover = b.min(j as f64 + 1.0) - a.max(j as f64);
-                if cover > 0.0 {
-                    v.push((j, (cover / (b - a)) as f32));
+/// Copies `f` into `buf` (window-sized) at `p`, area-averaged when scaled down.
+fn blit(buf: &mut [u32], w: usize, h: usize, f: &Frame, p: Placement, cache: &mut Option<ScaleCache>) {
+    let (fw, fh) = (f.width as usize, f.height as usize);
+    let dw = ((fw as f64 * p.scale).round() as usize).min(w);
+    let dh = ((fh as f64 * p.scale).round() as usize).min(h);
+    let (ox, oy) = (p.ox as usize, p.oy as usize);
+    let vis_w = dw.min(w.saturating_sub(ox));
+    let vis_h = dh.min(h.saturating_sub(oy));
+    fill_letterbox(buf, w, h, ox, oy, vis_w, vis_h);
+    if vis_w == 0 || vis_h == 0 {
+        return;
+    }
+    if p.scale >= 1.0 {
+        if ox == 0 && vis_w == w && fw == w {
+            buf[oy * w..(oy + vis_h) * w].copy_from_slice(&f.pixels[..vis_h * fw]);
+        } else {
+            for y in 0..vis_h {
+                buf[(oy + y) * w + ox..(oy + y) * w + ox + vis_w]
+                    .copy_from_slice(&f.pixels[y * fw..y * fw + vis_w]);
+            }
+        }
+        return;
+    }
+    // Cached fixed-point (Q16) area-averaging downscale: zero per-frame Vec
+    // allocations and pure integer arithmetic.
+    let sc = ScaleCache::get_or_build(cache, fw, fh, dw, dh, p.scale);
+    let acc = &mut sc.acc[..vis_w];
+    let col_ranges = &sc.col_ranges[..vis_w];
+    let col_entries = &sc.col_entries;
+    for y in 0..vis_h {
+        for a in acc.iter_mut() {
+            *a = [0, 0, 0];
+        }
+        let (rs, re) = sc.row_ranges[y];
+        for &(sy, wy) in &sc.row_entries[rs as usize..re as usize] {
+            let src = &f.pixels[sy as usize * fw..(sy as usize + 1) * fw];
+            for (a, &(cs, ce)) in acc.iter_mut().zip(col_ranges) {
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for &(sx, wx) in &col_entries[cs as usize..ce as usize] {
+                    let px = src[sx as usize];
+                    r += ((px >> 16) & 0xff) * wx;
+                    g += ((px >> 8) & 0xff) * wx;
+                    b += (px & 0xff) * wx;
                 }
-                j += 1;
+                // `r,g,b` are Q16 (max 255<<16); shift right by 8 before
+                // multiplying by `wy` (Q16) so product fits in u32 (Q24).
+                a[0] += (r >> 8) * wy;
+                a[1] += (g >> 8) * wy;
+                a[2] += (b >> 8) * wy;
             }
-            if v.is_empty() {
-                v.push((src.saturating_sub(1).min(a as usize), 1.0));
+        }
+        let out = &mut buf[(oy + y) * w + ox..(oy + y) * w + ox + vis_w];
+        for (d, a) in out.iter_mut().zip(acc.iter()) {
+            let r = ((a[0] + (1 << 23)) >> 24).min(255);
+            let g = ((a[1] + (1 << 23)) >> 24).min(255);
+            let b = ((a[2] + (1 << 23)) >> 24).min(255);
+            *d = r << 16 | g << 8 | b;
+        }
+    }
+}
+
+/// Flattened Q16 fixed-point source spans for shrinking `src` pixels to `dst`.
+fn spans_q16(src: usize, dst: usize, scale: f64) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    let mut ranges = Vec::with_capacity(dst);
+    let mut entries = Vec::with_capacity(dst * 3);
+    for i in 0..dst {
+        let start = entries.len() as u32;
+        let (a, b) = ((i as f64 / scale).min(src as f64), ((i + 1) as f64 / scale).min(src as f64));
+        let span = b - a;
+        let mut j = a.floor() as usize;
+        let mut sum = 0u32;
+        while (j as f64) < b && j < src {
+            let cover = b.min(j as f64 + 1.0) - a.max(j as f64);
+            if cover > 0.0 && span > 0.0 {
+                let w = ((cover / span) * 65536.0).round() as u32;
+                if w > 0 {
+                    entries.push((j as u32, w));
+                    sum += w;
+                }
             }
-            v
-        })
-        .collect()
+            j += 1;
+        }
+        if entries.len() as u32 == start {
+            entries.push((src.saturating_sub(1).min(a as usize) as u32, 65536));
+        } else if sum != 65536 {
+            // Adjust the last weight so weights sum to exactly 65536.
+            let last = entries.last_mut().unwrap();
+            if sum > 65536 {
+                last.1 = last.1.saturating_sub(sum - 65536);
+            } else {
+                last.1 += 65536 - sum;
+            }
+        }
+        ranges.push((start, entries.len() as u32));
+    }
+    (ranges, entries)
 }
 
 impl App {
@@ -2031,8 +2195,11 @@ impl App {
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-        if surface.resize(w, h).is_err() {
-            return;
+        if self.surface_size != (size.width, size.height) {
+            if surface.resize(w, h).is_err() {
+                return;
+            }
+            self.surface_size = (size.width, size.height);
         }
         let Ok(mut buf) = surface.buffer_mut() else { return };
         let (w, h) = (size.width as usize, size.height as usize);
@@ -2041,7 +2208,7 @@ impl App {
             Some(f) => {
                 let p = Placement::fit((w, h), (f.width as usize, f.height as usize));
                 self.input.placement = p;
-                blit(&mut buf, w, h, f, p);
+                blit(&mut buf, w, h, f, p, &mut self.scale_cache);
                 if let Some(o) = self.typing_overlay.as_ref().filter(|_| p.scale == 1.0) {
                     predict::blend(&mut buf, w, h, o, p.ox as i32 + o.x, p.oy as i32 + o.y);
                 }
@@ -2226,6 +2393,9 @@ fn main() {
         initial: (width, height),
         window: None,
         surface: None,
+        surface_size: (0, 0),
+        last_cursor: None,
+        scale_cache: None,
         start_fullscreen,
         sized,
         hidpi,

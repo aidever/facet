@@ -31,6 +31,7 @@ pub struct Merge {
 
 pub type Frames = Vec<(u8, Vec<u8>)>;
 
+#[cfg(test)]
 fn frame_bytes(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(5 + payload.len());
     f.push(kind);
@@ -76,10 +77,11 @@ impl Merge {
             // A copy brought it already.
             return Vec::new();
         }
-        self.cur.push(&frame_bytes(kind, &payload));
+        self.cur.push_frame(kind, &payload);
         self.applied = advance(pos, kind);
         if ends_segment(kind) {
-            self.prev = std::mem::take(&mut self.cur);
+            std::mem::swap(&mut self.prev, &mut self.cur);
+            self.cur.clear();
         }
         let mut out = vec![(kind, payload)];
         out.extend(self.drain());
@@ -113,9 +115,8 @@ impl Merge {
             }
             let skip = self.applied.1 as usize;
             out.extend(frames.into_iter().skip(skip));
-            let mut whole = SegmentBytes::default();
-            whole.push(&bytes);
-            self.prev = whole;
+            self.prev.clear();
+            self.prev.push(&bytes);
             self.cur.clear();
             self.applied = (self.applied.0.wrapping_add(1), 0);
             self.from_copies += 1;

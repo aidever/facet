@@ -71,9 +71,12 @@ pub fn decode_webp_bgra(webp: &[u8]) -> Option<Vec<u8>> {
         }
         Some(buf)
     } else {
-        let mut out = Vec::with_capacity(n * 4);
-        for p in buf.chunks_exact(3) {
-            out.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        let mut out = vec![0u8; n * 4];
+        for (dst, src) in out.chunks_exact_mut(4).zip(buf.chunks_exact(3)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
         }
         Some(out)
     }
@@ -608,7 +611,7 @@ impl RenderNotifier for Notifier {
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u32>,
+    pub pixels: Arc<Vec<u32>>,
 }
 
 /// Video planes as SWGL rectangle textures, by `image_key_u64`. Handing them
@@ -666,6 +669,8 @@ struct DocRenderer {
     doc: DocumentId,
     fb: Vec<u32>,
     fb_size: DeviceIntSize,
+    /// Reusable ping-pong output buffers to avoid per-frame multi-MB allocations.
+    out_pool: [Arc<Vec<u32>>; 2],
     video: VideoTextures,
     /// Video textures whose images were deleted; freed after the next render.
     video_unused: Vec<u64>,
@@ -724,6 +729,7 @@ impl DocRenderer {
             doc,
             fb: Vec::new(),
             fb_size: DeviceIntSize::zero(),
+            out_pool: [Arc::new(Vec::new()), Arc::new(Vec::new())],
             video,
             video_unused: Vec::new(),
             published,
@@ -851,7 +857,26 @@ impl DocRenderer {
             full = true;
         }
         match &self.backend {
-            Backend::Swgl(_) => self.gl.finish(),
+            Backend::Swgl(_) => {
+                self.gl.finish();
+                // Mask alpha only in the dirty region(s) instead of scanning the entire frame.
+                let full_rect = DeviceIntRect::from_size(size);
+                let rects: &[DeviceIntRect] = match &results {
+                    Ok(r) if !full && !r.dirty_rects.is_empty() => &r.dirty_rects,
+                    _ => std::slice::from_ref(&full_rect),
+                };
+                let stride = size.width as usize;
+                for r in rects {
+                    let Some(r) = r.intersection(&full_rect) else { continue };
+                    let (x0, x1) = (r.min.x as usize, r.max.x as usize);
+                    for y in r.min.y..r.max.y {
+                        let at = y as usize * stride;
+                        for px in &mut self.fb[at + x0..at + x1] {
+                            *px &= 0x00ff_ffff;
+                        }
+                    }
+                }
+            }
             Backend::Gl { .. } if !readback => {}
             Backend::Gl { fbo, .. } => {
                 // Rows come top-down (surface_origin_is_top_left).
@@ -868,7 +893,7 @@ impl DocRenderer {
                         let src = &px[row * w * 4..(row + 1) * w * 4];
                         let at = y as usize * size.width as usize + r.min.x as usize;
                         for (d, s) in self.fb[at..at + w].iter_mut().zip(src.chunks_exact(4)) {
-                            *d = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                            *d = u32::from_le_bytes([s[0], s[1], s[2], 0]);
                         }
                     }
                 }
@@ -896,12 +921,28 @@ impl DocRenderer {
                 US.store(0, Relaxed);
             }
         }
-        // BGRA8, i.e. 0xAARRGGBB little-endian words.
-        Frame {
-            width: size.width as u32,
-            height: size.height as u32,
-            pixels: if readback { self.fb.iter().map(|p| p & 0x00ff_ffff).collect() } else { Vec::new() },
-        }
+        // BGRA8 with top byte cleared (0x00RRGGBB). Reuse a ping-pong buffer
+        // when unshared to avoid multi-megabyte allocations every frame.
+        let pixels = if readback {
+            let slot = if Arc::strong_count(&self.out_pool[0]) == 1 {
+                Some(&mut self.out_pool[0])
+            } else if Arc::strong_count(&self.out_pool[1]) == 1 {
+                Some(&mut self.out_pool[1])
+            } else {
+                None
+            };
+            if let Some(arc) = slot {
+                let v = Arc::make_mut(arc);
+                v.resize(self.fb.len(), 0);
+                v.copy_from_slice(&self.fb);
+                arc.clone()
+            } else {
+                Arc::new(self.fb.clone())
+            }
+        } else {
+            Arc::new(Vec::new())
+        };
+        Frame { width: size.width as u32, height: size.height as u32, pixels }
     }
 
     /// The framebuffer object holding the last picture rendered, and its size.
@@ -950,6 +991,8 @@ pub struct Session {
     seqs: HashMap<DocumentId, u64>,
     /// Render on the GPU (else SWGL).
     gpu: Option<Rc<gpu::Gpu>>,
+    /// Hardware-blended overlay pipeline (avoids `glReadPixels` pipeline stalls).
+    overlay_gl: Option<OverlayGl>,
 }
 
 impl Session {
@@ -962,6 +1005,7 @@ impl Session {
     pub fn with_gpu(tx: Sender<EngineMsg>, gpu: Option<Rc<gpu::Gpu>>) -> Self {
         Session {
             gpu,
+            overlay_gl: None,
             decoder: Decoder::default(),
             docs: HashMap::new(),
             views: HashMap::new(),
@@ -1212,17 +1256,22 @@ impl Session {
         g.disable(gl::SCISSOR_TEST);
         g.color_mask(true, true, true, true);
         g.viewport(0, 0, w as i32, h as i32);
-        let c = |shift: u32| ((background >> shift) & 0xff) as f32 / 255.0;
-        g.clear_color(c(16), c(8), c(0), 1.0);
-        g.clear(gl::COLOR_BUFFER_BIT);
         let base = main.and_then(|m| self.docs.get(&m)).and_then(|d| d.picture());
+        let wh = h as i32;
+        let to_window = |x: i32, y: i32| {
+            ((place.ox + x as f64 * place.scale).round() as i32, wh - (place.oy + y as f64 * place.scale).round() as i32)
+        };
+        let covers_window = base.is_some_and(|(_, size)| {
+            let (d0, d1) = (to_window(0, 0), to_window(size.width, size.height));
+            d0.0 <= 0 && d1.0 >= w as i32 && d1.1 <= 0 && d0.1 >= wh
+        });
+        if !covers_window {
+            let c = |shift: u32| ((background >> shift) & 0xff) as f32 / 255.0;
+            g.clear_color(c(16), c(8), c(0), 1.0);
+            g.clear(gl::COLOR_BUFFER_BIT);
+        }
         if let Some((fbo, size)) = base {
             let filter = if place.scale < 1.0 { gl::LINEAR } else { gl::NEAREST };
-            // Pictures are stored top-down; the window's rows go bottom-up.
-            let wh = h as i32;
-            let to_window = |x: i32, y: i32| {
-                ((place.ox + x as f64 * place.scale).round() as i32, wh - (place.oy + y as f64 * place.scale).round() as i32)
-            };
             let blit = |fbo: u32, src: (i32, i32, i32, i32), at: (i32, i32)| {
                 // `src` in the picture; `at`: where its (0, 0) is in `main`.
                 let (d0, d1) = (to_window(at.0 + src.0, at.1 + src.1), to_window(at.0 + src.2, at.1 + src.3));
@@ -1240,52 +1289,137 @@ impl Session {
                 }
             }
             g.bind_framebuffer(gl::FRAMEBUFFER, 0);
-            if let Some(o) = overlay.filter(|_| place.scale == 1.0) {
-                draw_overlay(g, w as i32, h as i32, o, place.ox as i32 + o.x, place.oy as i32 + o.y);
+            if let Some(o) = overlay {
+                let gl_pipe = self.overlay_gl.get_or_insert_with(|| OverlayGl::new(g));
+                let ox = place.ox + o.x as f64 * place.scale;
+                let oy = place.oy + o.y as f64 * place.scale;
+                let ow = o.w as f64 * place.scale;
+                let oh = o.h as f64 * place.scale;
+                gl_pipe.draw(g, w as f32, h as f32, o, ox as f32, oy as f32, ow as f32, oh as f32);
             }
         }
         gpu.swap()
     }
 }
 
-/// Draws `o` over the window's back buffer with its corner at (`x`, `y`)
-/// (top-down window pixels): the pixels under it are read, blended and
-/// written back (small, so no shader is needed).
-fn draw_overlay(g: &Rc<dyn gleam::gl::Gl>, w: i32, h: i32, o: &Overlay, x: i32, y: i32) {
-    use gleam::gl;
-    let (x0, y0) = (x.max(0), y.max(0));
-    let (x1, y1) = ((x + o.w as i32).min(w), (y + o.h as i32).min(h));
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let (cw, ch) = (x1 - x0, y1 - y0);
-    g.bind_framebuffer(gl::FRAMEBUFFER, 0);
-    // Rows bottom-up.
-    let mut px = g.read_pixels(x0, h - y1, cw, ch, gl::BGRA, gl::UNSIGNED_BYTE);
-    for r in 0..ch {
-        let wy = y1 - 1 - r;
-        let oy = wy - y;
-        for c in 0..cw {
-            let ox = x0 + c - x;
-            let s = o.pixels[(oy * o.w as i32 + ox) as usize];
-            let i = ((r * cw + c) * 4) as usize;
-            let d = u32::from_le_bytes([px[i], px[i + 1], px[i + 2], px[i + 3]]);
-            let out = blend_premultiplied(s, d) | 0xff00_0000;
-            px[i..i + 4].copy_from_slice(&out.to_le_bytes());
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let (Some(gpu), Some(ov)) = (&self.gpu, self.overlay_gl.take()) {
+            ov.destroy(&gpu.gl);
         }
     }
-    let tex = g.gen_textures(1)[0];
-    g.bind_texture(gl::TEXTURE_2D, tex);
-    g.tex_image_2d(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, cw, ch, 0, gl::BGRA, gl::UNSIGNED_BYTE, Some(&px));
-    let fbo = g.gen_framebuffers(1)[0];
-    g.bind_framebuffer(gl::READ_FRAMEBUFFER, fbo);
-    g.framebuffer_texture_2d(gl::READ_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, tex, 0);
-    g.bind_framebuffer(gl::DRAW_FRAMEBUFFER, 0);
-    g.blit_framebuffer(0, 0, cw, ch, x0, h - y1, x1, h - y0, gl::COLOR_BUFFER_BIT, gl::NEAREST);
-    g.bind_framebuffer(gl::FRAMEBUFFER, 0);
-    g.delete_framebuffers(&[fbo]);
-    g.bind_texture(gl::TEXTURE_2D, 0);
-    g.delete_textures(&[tex]);
+}
+
+/// Persistent GL 3.2 hardware-blended quad for drawing `Overlay` directly
+/// over framebuffer 0 with premultiplied alpha — zero `glReadPixels` stalls
+/// and zero per-frame texture/FBO allocations.
+struct OverlayGl {
+    program: u32,
+    vao: u32,
+    tex: u32,
+    u_rect: i32,
+    tex_size: (u32, u32),
+    uploaded: Option<(u32, u32, Vec<u32>)>,
+}
+
+impl OverlayGl {
+    fn new(g: &Rc<dyn gleam::gl::Gl>) -> Self {
+        use gleam::gl;
+        let compile = |kind: u32, src: &str| {
+            let s = g.create_shader(kind);
+            g.shader_source(s, &[src.as_bytes()]);
+            g.compile_shader(s);
+            s
+        };
+        let vs = compile(
+            gl::VERTEX_SHADER,
+            "#version 150\n\
+             uniform vec4 u_rect;\n\
+             out vec2 v_uv;\n\
+             void main() {\n\
+                 vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n\
+                 gl_Position = vec4(mix(u_rect.x, u_rect.z, p.x), mix(u_rect.y, u_rect.w, p.y), 0.0, 1.0);\n\
+                 v_uv = vec2(p.x, 1.0 - p.y);\n\
+             }\n",
+        );
+        let fs = compile(
+            gl::FRAGMENT_SHADER,
+            "#version 150\n\
+             uniform sampler2D u_tex;\n\
+             in vec2 v_uv;\n\
+             out vec4 o_color;\n\
+             void main() {\n\
+                 o_color = texture(u_tex, v_uv);\n\
+             }\n",
+        );
+        let program = g.create_program();
+        g.attach_shader(program, vs);
+        g.attach_shader(program, fs);
+        g.link_program(program);
+        g.delete_shader(vs);
+        g.delete_shader(fs);
+        let u_rect = g.get_uniform_location(program, "u_rect");
+        let u_tex = g.get_uniform_location(program, "u_tex");
+        g.use_program(program);
+        g.uniform_1i(u_tex, 0);
+        g.use_program(0);
+        let vao = g.gen_vertex_arrays(1)[0];
+        let tex = g.gen_textures(1)[0];
+        g.bind_texture(gl::TEXTURE_2D, tex);
+        g.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+        g.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
+        g.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+        g.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+        g.bind_texture(gl::TEXTURE_2D, 0);
+        OverlayGl { program, vao, tex, u_rect, tex_size: (0, 0), uploaded: None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&mut self, g: &Rc<dyn gleam::gl::Gl>, w: f32, h: f32, o: &Overlay, x: f32, y: f32, ow: f32, oh: f32) {
+        use gleam::gl;
+        if o.w == 0 || o.h == 0 || ow <= 0.0 || oh <= 0.0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        g.active_texture(gl::TEXTURE0);
+        g.bind_texture(gl::TEXTURE_2D, self.tex);
+        let changed = self.uploaded.as_ref().is_none_or(|(uw, uh, up)| *uw != o.w || *uh != o.h || *up != o.pixels);
+        if changed {
+            // Safety: `o.pixels` is little-endian 0xAARRGGBB = BGRA byte order.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(o.pixels.as_ptr() as *const u8, o.pixels.len() * std::mem::size_of::<u32>())
+            };
+            g.pixel_store_i(gl::UNPACK_ALIGNMENT, 4);
+            if self.tex_size != (o.w, o.h) {
+                g.tex_image_2d(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, o.w as i32, o.h as i32, 0, gl::BGRA, gl::UNSIGNED_BYTE, Some(bytes));
+                self.tex_size = (o.w, o.h);
+            } else {
+                g.tex_sub_image_2d(gl::TEXTURE_2D, 0, 0, 0, o.w as i32, o.h as i32, gl::BGRA, gl::UNSIGNED_BYTE, bytes);
+            }
+            self.uploaded = Some((o.w, o.h, o.pixels.clone()));
+        }
+        // Convert top-down window pixels to NDC (-1..1, bottom-up).
+        let x0 = (x / w) * 2.0 - 1.0;
+        let x1 = ((x + ow) / w) * 2.0 - 1.0;
+        let y_top = 1.0 - (y / h) * 2.0;
+        let y_bot = 1.0 - ((y + oh) / h) * 2.0;
+        g.disable(gl::DEPTH_TEST);
+        g.enable(gl::BLEND);
+        g.blend_func_separate(gl::ONE, gl::ONE_MINUS_SRC_ALPHA, gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
+        g.use_program(self.program);
+        g.uniform_4f(self.u_rect, x0, y_bot, x1, y_top);
+        g.bind_vertex_array(self.vao);
+        g.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
+        g.bind_vertex_array(0);
+        g.use_program(0);
+        g.disable(gl::BLEND);
+        g.bind_texture(gl::TEXTURE_2D, 0);
+    }
+
+    fn destroy(self, g: &Rc<dyn gleam::gl::Gl>) {
+        g.delete_textures(&[self.tex]);
+        g.delete_vertex_arrays(&[self.vao]);
+        g.delete_program(self.program);
+    }
 }
 
 #[cfg(test)]

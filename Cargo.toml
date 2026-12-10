@@ -16,6 +16,7 @@ glean = "=70.2.1"
 [profile.release]
 panic = "abort"
 strip = true
+lto = "thin"
 
 [profile.dev]
 panic = "abort"

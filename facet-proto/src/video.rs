@@ -184,6 +184,45 @@ pub struct I420<'a> {
 pub fn i420_to_plane(pic: &I420, p: &PlaneInfo, index: usize) -> Vec<u8> {
     let (dw, dh) = (p.width as usize, p.height as usize);
     let (cw, ch) = (pic.width / 2, pic.height / 2);
+
+    // Fast paths for the common 1:1 8-bit cases (avoid intermediate row buffer & index tables).
+    if p.sample_bytes == 1 {
+        if p.components == 1 {
+            let (data, stride, sw, sh) = match index {
+                0 => (pic.y, pic.y_stride, pic.width, pic.height),
+                1 => (pic.u, pic.uv_stride, cw, ch),
+                _ => (pic.v, pic.uv_stride, cw, ch),
+            };
+            if sw == dw && sh == dh && dh > 0 && (dh - 1) * stride + dw <= data.len() {
+                if stride == dw {
+                    return data[..dw * dh].to_vec();
+                }
+                let mut out = vec![0u8; dw * dh];
+                for y in 0..dh {
+                    let s = y * stride;
+                    out[y * dw..(y + 1) * dw].copy_from_slice(&data[s..s + dw]);
+                }
+                return out;
+            }
+        } else if index > 0 && p.components == 2 && cw == dw && ch == dh && dh > 0 {
+            let need = (dh - 1) * pic.uv_stride + dw;
+            if need <= pic.u.len() && need <= pic.v.len() {
+                let mut out = vec![0u8; dw * 2 * dh];
+                for y in 0..dh {
+                    let s = y * pic.uv_stride;
+                    let u_row = &pic.u[s..s + dw];
+                    let v_row = &pic.v[s..s + dw];
+                    let dst = &mut out[y * dw * 2..(y + 1) * dw * 2];
+                    for ((d, &u), &v) in dst.chunks_exact_mut(2).zip(u_row).zip(v_row) {
+                        d[0] = u;
+                        d[1] = v;
+                    }
+                }
+                return out;
+            }
+        }
+    }
+
     // Source planes for this plane's components: (data, stride, w, h).
     let sources: Vec<(&[u8], usize, usize, usize)> = match (index, p.components) {
         (0, _) => vec![(pic.y, pic.y_stride, pic.width, pic.height)],
@@ -267,5 +306,18 @@ mod tests {
         let pic = I420 { width: w, height: h, y: &i420[..w * h], u: &i420[w * h..w * h + 6], v: &i420[w * h + 6..], y_stride: w, uv_stride: 3 };
         assert_eq!(i420_to_plane(&pic, &y, 0), yd);
         assert_eq!(i420_to_plane(&pic, &uv, 1), uvd);
+    }
+
+    #[test]
+    fn fast_8bit_y_and_nv12_with_stride() {
+        // 4x2 Y with stride 6, 2x1 U/V with stride 4
+        let y_src = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8, 99, 99];
+        let u_src = [10, 20, 88, 88];
+        let v_src = [30, 40, 77, 77];
+        let pic = I420 { width: 4, height: 2, y: &y_src, u: &u_src, v: &v_src, y_stride: 6, uv_stride: 4 };
+        let y_info = PlaneInfo { key: 1, width: 4, height: 2, sample_bytes: 1, components: 1 };
+        let uv_info = PlaneInfo { key: 2, width: 2, height: 1, sample_bytes: 1, components: 2 };
+        assert_eq!(i420_to_plane(&pic, &y_info, 0), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(i420_to_plane(&pic, &uv_info, 1), vec![10, 30, 20, 40]);
     }
 }

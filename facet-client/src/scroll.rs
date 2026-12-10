@@ -41,6 +41,8 @@ pub struct Predictor {
     target: Option<Key>,
     /// Server movement per unit of wheel delta, per delta mode (learned).
     gain: [Option<f32>; 2],
+    /// Whether `gain[mode]` was estimated mid-burst (replaced on settle).
+    provisional: [bool; 2],
     /// Shown locally but not yet by the server.
     pending: LayoutVector2D,
     burst: Option<Burst>,
@@ -56,6 +58,7 @@ impl Default for Predictor {
             last: HashMap::new(),
             target: None,
             gain: [None, None],
+            provisional: [false, false],
             pending: LayoutVector2D::zero(),
             burst: None,
             last_server_move: None,
@@ -99,7 +102,12 @@ impl Predictor {
         self.pending += d * gain;
         self.pending.x = self.pending.x.clamp(-MAX_AHEAD, MAX_AHEAD);
         self.pending.y = self.pending.y.clamp(-MAX_AHEAD, MAX_AHEAD);
-        self.updates.push((target, shifted(base, self.pending)));
+        let next = shifted(base, self.pending);
+        if let Some((_, existing)) = self.updates.iter_mut().rev().find(|(k, _)| *k == target) {
+            *existing = next;
+        } else {
+            self.updates.push((target, next));
+        }
     }
 
     /// The server's offsets of a scroll frame; returns what to show.
@@ -112,6 +120,20 @@ impl Predictor {
             self.last_server_move = Some(now);
             if let Some(b) = self.burst.as_mut() {
                 *b.moved.entry(key).or_insert_with(LayoutVector2D::zero) += moved;
+                // Online warm-start: learn target & initial gain during the
+                // very first burst instead of waiting 600 ms for it to settle.
+                if self.target.is_none() || self.gain[b.mode].is_none() {
+                    let sent2 = b.sent.x * b.sent.x + b.sent.y * b.sent.y;
+                    let total = b.moved[&key];
+                    if sent2 > 0.0 && total.length() >= 20.0 {
+                        let g = (total.x * b.sent.x + total.y * b.sent.y) / sent2;
+                        if (0.05..=100.0).contains(&g.abs()) {
+                            self.target = Some(key);
+                            self.gain[b.mode] = Some(g);
+                            self.provisional[b.mode] = true;
+                        }
+                    }
+                }
             }
             if Some(key) == self.target {
                 self.pending = LayoutVector2D::new(consume(self.pending.x, moved.x), consume(self.pending.y, moved.y));
@@ -162,9 +184,10 @@ impl Predictor {
             return;
         }
         self.gain[b.mode] = Some(match self.gain[b.mode] {
-            Some(g) if g.signum() == gain.signum() && Some(*key) == self.target => 0.6 * g + 0.4 * gain,
+            Some(g) if !self.provisional[b.mode] && g.signum() == gain.signum() && Some(*key) == self.target => 0.6 * g + 0.4 * gain,
             _ => gain,
         });
+        self.provisional[b.mode] = false;
         self.target = Some(*key);
     }
 
@@ -259,5 +282,22 @@ mod tests {
         let u = p.take_updates();
         assert_eq!((u[0].0, u[0].1[0].offset.y), (key(1), 0.0));
         assert_eq!(p.target, Some(key(2)));
+    }
+
+    #[test]
+    fn warm_starts_mid_first_burst() {
+        let mut p = Predictor { enabled: true, ..Default::default() };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        p.server(key(1), off(0.0), ms(0));
+        p.wheel(0.0, 100.0, 0, ms(10));
+        assert!(p.take_updates().is_empty());
+        // First server scroll response arrives mid-burst: warm-starts target & gain.
+        p.server(key(1), off(100.0), ms(60));
+        // Second wheel turn predicts immediately without waiting 600 ms to settle.
+        p.wheel(0.0, 100.0, 0, ms(80));
+        let u = p.take_updates();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].1[0].offset.y, 200.0);
     }
 }

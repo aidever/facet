@@ -46,7 +46,32 @@ pub struct SegmentBytes {
 impl SegmentBytes {
     pub fn push(&mut self, data: &[u8]) {
         self.len += data.len();
+        if data.len() >= DICT {
+            self.bytes.clear();
+            self.bytes.extend_from_slice(&data[data.len() - DICT..]);
+            return;
+        }
         self.bytes.extend_from_slice(data);
+        if self.bytes.len() > 4 * DICT {
+            self.bytes.drain(..self.bytes.len() - DICT);
+        }
+    }
+
+    /// Pushes a framed `(kind, payload)` without allocating an intermediate buffer.
+    pub fn push_frame(&mut self, kind: u8, payload: &[u8]) {
+        let total = 5 + payload.len();
+        self.len += total;
+        if payload.len() >= DICT {
+            // Only the tail of `payload` survives in the dictionary window.
+            self.bytes.clear();
+            self.bytes.extend_from_slice(&payload[payload.len() - DICT..]);
+            return;
+        }
+        let mut hdr = [0u8; 5];
+        hdr[0] = kind;
+        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(&hdr);
+        self.bytes.extend_from_slice(payload);
         if self.bytes.len() > 4 * DICT {
             self.bytes.drain(..self.bytes.len() - DICT);
         }
@@ -159,5 +184,22 @@ mod tests {
         assert!(!s.whole());
         assert_eq!(s.len, 100 + 5 * DICT);
         assert_eq!(s.dict(), &vec![2; DICT][..]);
+    }
+
+    #[test]
+    fn push_frame_matches_push() {
+        let mut a = SegmentBytes::default();
+        let mut b = SegmentBytes::default();
+        let small = vec![7u8; 123];
+        a.push(&crate::frame(3, &small));
+        b.push_frame(3, &small);
+        assert_eq!(a.len, b.len);
+        assert_eq!(a.dict(), b.dict());
+
+        let big: Vec<u8> = (0..DICT * 2 + 17).map(|i| (i % 251) as u8).collect();
+        a.push(&crate::frame(0, &big));
+        b.push_frame(0, &big);
+        assert_eq!(a.len, b.len);
+        assert_eq!(a.dict(), b.dict());
     }
 }

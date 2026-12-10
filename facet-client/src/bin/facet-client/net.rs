@@ -6,8 +6,8 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use facet_proto::{input, Link};
@@ -32,12 +32,50 @@ pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &
     facet_sdk::conn::connect(link, role, &format!("facet-client {}", env!("CARGO_PKG_VERSION")), read_timeout, extra)
 }
 
+/// Background TCP writer queue: decouples the UI thread from TLS encryption
+/// and socket backpressure, and batches bursts into a single write+flush.
+struct TxQueue {
+    state: Mutex<TxState>,
+    wake: Condvar,
+}
+
+struct TxState {
+    lines: VecDeque<String>,
+    open: bool,
+}
+
+impl TxQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(TxQueue {
+            state: Mutex::new(TxState { lines: VecDeque::with_capacity(64), open: true }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn push(&self, line: String) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.open {
+            return false;
+        }
+        s.lines.push_back(line);
+        self.wake.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.open = false;
+        self.wake.notify_all();
+    }
+}
+
 /// The input connection, shared by everything that sends to the browser,
-/// and its QUIC datagrams (see `facet_proto::input`). Writes after the
-/// connection broke are dropped.
+/// and its QUIC datagrams (see `facet_proto::input`). Writes are queued to a
+/// dedicated writer thread so the UI thread never blocks on TLS/TCP I/O.
 #[derive(Default)]
 pub struct Outbox {
-    tcp: Mutex<Option<Tls>>,
+    tx: Mutex<Option<Arc<TxQueue>>>,
+    connected: Arc<AtomicBool>,
     fast: Mutex<Fast>,
     /// Bumped with each input connection (datagrams join the current one).
     generation: AtomicU64,
@@ -59,8 +97,53 @@ impl Outbox {
             c.close(0u32.into(), b"");
         }
         *f = Fast::default();
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.tcp.lock().unwrap_or_else(|e| e.into_inner()) = tls;
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut tx_slot = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = tx_slot.take() {
+            old.close();
+        }
+        match tls {
+            Some(mut tls) => {
+                let q = TxQueue::new();
+                *tx_slot = Some(q.clone());
+                self.connected.store(true, Ordering::Release);
+                let connected = self.connected.clone();
+                let _ = std::thread::Builder::new().name(format!("input-tx-{gen}")).spawn(move || {
+                    let mut batch = Vec::with_capacity(4096);
+                    loop {
+                        batch.clear();
+                        {
+                            let mut s = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while s.lines.is_empty() && s.open {
+                                s = q.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if s.lines.is_empty() && !s.open {
+                                break;
+                            }
+                            while let Some(line) = s.lines.pop_front() {
+                                batch.extend_from_slice(line.as_bytes());
+                                batch.push(b'\n');
+                                if batch.len() >= 32 * 1024 {
+                                    break;
+                                }
+                            }
+                        }
+                        if tls.write_all(&batch).and_then(|_| tls.flush()).is_err() {
+                            q.close();
+                            connected.store(false, Ordering::Release);
+                            tls.conn.send_close_notify();
+                            let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                    }
+                    tls.conn.send_close_notify();
+                    let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+                });
+            }
+            None => {
+                self.connected.store(false, Ordering::Release);
+            }
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -79,11 +162,14 @@ impl Outbox {
     }
 
     pub fn connected(&self) -> bool {
-        self.tcp.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.connected.load(Ordering::Acquire)
     }
 
     /// Sends one message; false if there is no connection.
     pub fn send(&self, v: &serde_json::Value) -> bool {
+        if !self.connected() {
+            return false;
+        }
         // Held throughout: barriers are counted in the order sent.
         let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
         let t = v["t"].as_str();
@@ -99,24 +185,57 @@ impl Outbox {
             }
             v.to_string()
         };
-        {
-            let mut g = self.tcp.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tls) = g.as_mut() else { return false };
-            if tls.write_all(format!("{line}\n").as_bytes()).and_then(|_| tls.flush()).is_err() {
-                if let Some(mut t) = g.take() {
-                    t.conn.send_close_notify();
-                    let _ = t.sock.shutdown(std::net::Shutdown::Both);
-                }
+        self.enqueue(&mut f, line, fast, t == Some("drawn"))
+    }
+
+    /// Zero-`Value` fast path for high-frequency pointer/wheel/key events.
+    /// `json_without_closing_brace` must be a valid JSON object missing only
+    /// its trailing `}` (e.g. `{"t":"mm","x":1.0,"y":2.0,...,"q":7}`).
+    pub fn send_fast_raw(&self, mut json_without_closing_brace: String, fast: bool, barrier: bool) -> bool {
+        if !self.connected() {
+            return false;
+        }
+        let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        if fast {
+            use std::fmt::Write as _;
+            let _ = write!(json_without_closing_brace, ",\"qb\":{}}}", f.barriers);
+        } else {
+            if barrier {
+                f.barriers += 1;
+            }
+            json_without_closing_brace.push('}');
+        }
+        self.enqueue(&mut f, json_without_closing_brace, fast, false)
+    }
+
+    /// Zero-`Value` path for `drawn` flow-control updates.
+    pub fn send_drawn(&self, n: u64, busy_us: u64) -> bool {
+        if !self.connected() {
+            return false;
+        }
+        let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        let line = format!("{{\"t\":\"drawn\",\"n\":{n},\"busy\":{busy_us}}}");
+        self.enqueue(&mut f, line, false, true)
+    }
+
+    fn enqueue(&self, f: &mut Fast, line: String, fast: bool, is_drawn: bool) -> bool {
+        let q = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(q) = q else { return false };
+        if fast {
+            if !q.push(line.clone()) {
                 return false;
             }
-        }
-        if fast {
             f.datagram(line);
-        } else if t == Some("drawn") {
+        } else if is_drawn {
+            if !q.push(line.clone()) {
+                return false;
+            }
             // Running totals: a copy that comes first does no harm.
             if let Some(c) = &f.conn {
                 let _ = c.send_datagram(bytes::Bytes::from(line));
             }
+        } else if !q.push(line) {
+            return false;
         }
         true
     }
