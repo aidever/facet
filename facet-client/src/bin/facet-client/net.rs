@@ -21,13 +21,23 @@ pub use facet_sdk::conn::{Tls, CERT_MISMATCH};
 /// its input events, so the server says which ones pictures reflect, and
 /// that it takes records as the XOR with recent ones and copies of small
 /// pieces of the view stream as datagrams.
-pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String], session: &str) -> io::Result<Tls> {
+pub fn connect(
+    link: &Link,
+    role: &str,
+    read_timeout: Option<Duration>,
+    fonts: &[String],
+    images: &[String],
+    session: &str,
+) -> io::Result<Tls> {
     let mut extra = serde_json::json!({ "session": session });
     if role == "view" {
         extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "vdiff", "dup", "imgcache", "qaudio"]);
     }
     if !fonts.is_empty() {
         extra["fonts"] = serde_json::json!(fonts);
+    }
+    if !images.is_empty() {
+        extra["images"] = serde_json::json!(images);
     }
     facet_sdk::conn::connect(link, role, &format!("facet-client {}", env!("CARGO_PKG_VERSION")), read_timeout, extra)
 }

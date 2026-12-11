@@ -250,6 +250,18 @@ fn parse_hash(s: &str) -> Option<[u8; 32]> {
     Some(h)
 }
 
+/// 32 hex digits (16-byte truncated SHA-256 for cached images).
+fn parse_hash16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut h = [0u8; 16];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(h)
+}
+
 /// The address other machines most likely reach this one at: the source
 /// address of the default route (no packet is sent).
 fn guess_public_host() -> Option<String> {
@@ -471,6 +483,14 @@ impl Server {
                     .flatten()
                     .filter_map(|h| parse_hash(h.as_str()?))
                     .collect();
+                // Image hashes the client has cached on disk (see KIND_IMAGE_REF).
+                let have_images: Vec<[u8; 16]> = hello["images"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| parse_hash16(h.as_str()?))
+                    .take(IMG_CACHE_CAP)
+                    .collect();
                 // A client that reports what it has drawn gets flow control;
                 // one that numbers its input events, their echoes.
                 let cap = |name: &str| hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == name));
@@ -490,6 +510,7 @@ impl Server {
                     &grant,
                     tls,
                     have,
+                    have_images,
                     drawn.map(Credit::new),
                     echo,
                     cap("xor"),
@@ -551,6 +572,7 @@ impl Server {
         grant: &Grant,
         tls: Tls,
         mut sent_fonts: HashSet<[u8; 32]>,
+        have_images: Vec<[u8; 16]>,
         mut credit: Option<Credit>,
         echo: Option<Arc<browser::Echo>>,
         xor: bool,
@@ -600,7 +622,7 @@ impl Server {
         let result = (|| -> std::io::Result<()> {
             let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?
                 .with_xor(xor, vdiff)
-                .with_imgcache(imgcache);
+                .with_imgcache(imgcache, &have_images);
             w.raw(MAGIC)?;
             if dup {
                 if let Some(d) = down.clone() {
@@ -1153,11 +1175,6 @@ impl ImgCache {
         }
         false
     }
-
-    fn clear(&mut self) {
-        self.seen.clear();
-        self.order.clear();
-    }
 }
 
 struct ViewWriter<W: Write> {
@@ -1251,9 +1268,16 @@ impl<W: Write> ViewWriter<W> {
         self
     }
 
-    /// Sends repeated `KIND_IMAGE` frames as 24-byte `KIND_IMAGE_REF` references.
-    fn with_imgcache(mut self, on: bool) -> Self {
-        self.imgcache = on.then(Default::default);
+    /// Sends repeated `KIND_IMAGE` frames as 24-byte `KIND_IMAGE_REF` references,
+    /// pre-seeded with hashes the client already holds on disk.
+    fn with_imgcache(mut self, on: bool, initial: &[[u8; 16]]) -> Self {
+        self.imgcache = on.then(|| {
+            let mut c = ImgCache::default();
+            for &h in initial {
+                c.check_or_insert(h);
+            }
+            c
+        });
         self
     }
 
@@ -1320,12 +1344,9 @@ impl<W: Write> ViewWriter<W> {
     }
 
     fn sealed(&mut self, data: &[u8]) -> std::io::Result<()> {
-        // Records/images the viewer gets from here are not seen by `frame`.
+        // Records the viewer gets from here are not seen by `frame`.
         if let Some(h) = &mut self.xor {
             h.clear();
-        }
-        if let Some(c) = &mut self.imgcache {
-            c.clear();
         }
         if let Some(e) = self.enc.take() {
             self.out = Some(e.finish()?);
@@ -1463,7 +1484,7 @@ mod view_tests {
 
     #[test]
     fn imgcache_deduplicates_repeated_images() {
-        let mut w = ViewWriter::new(Vec::new()).unwrap().with_imgcache(true);
+        let mut w = ViewWriter::new(Vec::new()).unwrap().with_imgcache(true, &[]);
         let mut img1 = 42u64.to_le_bytes().to_vec();
         img1.extend_from_slice(&[0xAB; 256]);
         let mut img2 = 99u64.to_le_bytes().to_vec();

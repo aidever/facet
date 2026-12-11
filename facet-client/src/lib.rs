@@ -1311,7 +1311,7 @@ impl Session {
             g.clear(gl::COLOR_BUFFER_BIT);
         }
         if let Some((fbo, size)) = base {
-            let filter = if place.scale < 1.0 { gl::LINEAR } else { gl::NEAREST };
+            let filter = if (place.scale - 1.0).abs() > 1e-4 { gl::LINEAR } else { gl::NEAREST };
             let blit = |fbo: u32, src: (i32, i32, i32, i32), at: (i32, i32)| {
                 // `src` in the picture; `at`: where its (0, 0) is in `main`.
                 let (d0, d1) = (to_window(at.0 + src.0, at.1 + src.1), to_window(at.0 + src.2, at.1 + src.3));

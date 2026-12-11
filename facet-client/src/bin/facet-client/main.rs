@@ -30,6 +30,7 @@ mod files;
 mod fontcache;
 mod headless;
 mod hud;
+mod imgcache;
 mod net;
 mod predict;
 mod video;
@@ -70,6 +71,15 @@ static IMG_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static IMG_CACHE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DUP_WINS: AtomicU64 = AtomicU64::new(0);
 
+/// Local instant zoom preview while waiting for the server's crisp re-render.
+#[derive(Clone, Copy)]
+struct ZoomPreview {
+    factor: f64,
+    anchor: (f64, f64),
+    target_q: u64,
+    since: Instant,
+}
+
 /// When the GPU draws the window itself, from the engine thread (see
 /// `Session::compose`): the window's size, where the picture sits in it.
 struct Screen {
@@ -81,6 +91,8 @@ struct Screen {
     overlay: Mutex<Option<facet::Overlay>>,
     /// Window-space HUD overlays (connecting card, toasts, stats panel).
     hud: Mutex<Vec<facet::Overlay>>,
+    /// Local instant zoom transform (cleared once `built_echo >= target_q`).
+    zoom: Mutex<Option<ZoomPreview>>,
 }
 
 static SCREEN: Screen = Screen {
@@ -89,6 +101,7 @@ static SCREEN: Screen = Screen {
     placement: Mutex::new(Placement { scale: 1.0, ox: 0.0, oy: 0.0 }),
     overlay: Mutex::new(None),
     hud: Mutex::new(Vec::new()),
+    zoom: Mutex::new(None),
 };
 
 impl Screen {
@@ -103,6 +116,38 @@ impl Screen {
     fn repaint(&self) {
         if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(EngineMsg::Repaint);
+        }
+    }
+    /// Applies an immediate local zoom multiplier anchored at window pixel `anchor`.
+    fn nudge_zoom(&self, mul: f64, anchor: (f64, f64), target_q: u64) {
+        let mut slot = self.zoom.lock().unwrap_or_else(|e| e.into_inner());
+        let factor = slot.map_or(1.0, |z| z.factor) * mul;
+        *slot = Some(ZoomPreview {
+            factor: factor.clamp(0.5, 2.5),
+            anchor,
+            target_q,
+            since: Instant::now(),
+        });
+    }
+    /// Returns the active local zoom preview, expiring stale previews after 900 ms.
+    fn active_zoom(&self) -> Option<ZoomPreview> {
+        let mut slot = self.zoom.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(z) = *slot {
+            if z.since.elapsed() > Duration::from_millis(900) {
+                *slot = None;
+                return None;
+            }
+            return Some(z);
+        }
+        None
+    }
+    /// Clears the local zoom preview once the server's frame reflects `target_q`.
+    fn settle_zoom(&self, built_echo: u64) {
+        let mut slot = self.zoom.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(z) = *slot {
+            if (built_echo > 0 && built_echo >= z.target_q) || z.since.elapsed() > Duration::from_millis(900) {
+                *slot = None;
+            }
         }
     }
 }
@@ -380,15 +425,16 @@ fn session(
     IMG_CACHE_TOTAL.store(0, Ordering::Relaxed);
     DUP_WINS.store(0, Ordering::Relaxed);
     let mut fonts = fontcache::FontCache::open();
+    let disk_images = imgcache::DiskImageCache::open();
     let session_id = format!("{:016x}", rand_u64());
     // Dial the input TCP+TLS connection in parallel with the view connection +
     // magic handshake so cross-border connects/reconnects save ~2 RTT (~400 ms).
     let input_handle = {
         let link = link.clone();
         let sid = session_id.clone();
-        thread::spawn(move || net::connect(&link, "input", None, &[], &sid))
+        thread::spawn(move || net::connect(&link, "input", None, &[], &[], &sid))
     };
-    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed(), &session_id) {
+    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed(), &disk_images.listed(), &session_id) {
         Ok(v) => v,
         Err(e) => return classify(e),
     };
@@ -694,8 +740,10 @@ fn session(
                                         IMG_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                                         EngineMsg::Image(key, px)
                                     } else {
+                                        let webp = payload[8..].to_vec();
+                                        disk_images.store_async(hash, webp.clone());
                                         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                                        if img_job_tx.send((payload[8..].to_vec(), reply_tx)).is_ok() {
+                                        if img_job_tx.send((webp, reply_tx)).is_ok() {
                                             pending_imgs.push_back((key, hash, reply_rx));
                                         }
                                         continue;
@@ -728,7 +776,16 @@ fn session(
                                             EngineMsg::Image(key, px.clone())
                                         }
                                         None => {
-                                            log(&format!("image ref {key:x}: cache miss"));
+                                            // Cross-session disk cache hit: decode asynchronously on worker pool.
+                                            if let Some(webp) = disk_images.get(&hash) {
+                                                IMG_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                                                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                                if img_job_tx.send((webp, reply_tx)).is_ok() {
+                                                    pending_imgs.push_back((key, hash, reply_rx));
+                                                }
+                                            } else {
+                                                log(&format!("image ref {key:x}: cache miss"));
+                                            }
                                             continue;
                                         }
                                     }
@@ -1109,11 +1166,18 @@ fn engine(
             continue;
         }
         let base = main.and_then(|m| frames.get(&m));
+        if built_echo > 0 {
+            SCREEN.settle_zoom(built_echo);
+        }
         if presents {
             let (w, h) = SCREEN.size();
             let place = match base {
                 Some(b) => Placement::fit((w as usize, h as usize), (b.width as usize, b.height as usize)),
                 None => Placement { scale: 1.0, ox: 0.0, oy: 0.0 },
+            };
+            let draw_place = match SCREEN.active_zoom() {
+                Some(z) => place.with_zoom(z),
+                None => place,
             };
             let layers: Vec<(DocumentId, i32, i32)> = popups
                 .iter()
@@ -1121,7 +1185,7 @@ fn engine(
                 .filter_map(|(&(x, y, _, _), d)| d.filter(|d| frames.contains_key(d)).map(|d| (d, x, y)))
                 .collect();
             let shown_doc = main.filter(|_| base.is_some());
-            let p = facet::Place { scale: place.scale, ox: place.ox, oy: place.oy };
+            let p = facet::Place { scale: draw_place.scale, ox: draw_place.ox, oy: draw_place.oy };
             let overlay = SCREEN.overlay.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let hud = SCREEN.hud.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Err(e) = session.compose(w, h, BACKGROUND, shown_doc, p, &layers, overlay.as_ref(), &hud) {
@@ -1448,16 +1512,16 @@ impl Input {
         self.outbox.send_fast_raw(raw, fast, barrier);
     }
 
-    fn wheel(&mut self, dx: f64, dy: f64, mode: usize) {
+    fn wheel(&mut self, dx: f64, dy: f64, mode: usize) -> Option<u64> {
         if self.view_only || !self.outbox.connected() {
-            return;
+            return None;
         }
         let ((x, y), m) = (self.remote_pos(), self.mods());
         let q = INPUT_TIMES.sent(false);
         let fast = facet_proto::input::is_fast("wh");
         let barrier = !fast && facet_proto::input::is_barrier(Some("wh"), true);
         let raw = format!("{{\"t\":\"wh\",\"x\":{x},\"y\":{y},\"dx\":{dx},\"dy\":{dy},\"mode\":{mode},\"m\":{m},\"q\":{q}");
-        self.outbox.send_fast_raw(raw, fast, barrier);
+        self.outbox.send_fast_raw(raw, fast, barrier).then_some(q)
     }
 
     /// Logs keyboard events that explain stuck or missing keys, without
@@ -2267,11 +2331,26 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y, 0),
                 };
                 let m = self.input.mods();
-                self.input.wheel(dx, dy, mode);
-                // Ctrl+wheel zooms; it does not scroll.
+                let q = self.input.wheel(dx, dy, mode);
+                // Ctrl+wheel zooms; show an instant local zoom preview around the
+                // cursor while waiting for the server's crisp re-rendered frame.
                 if !self.input.view_only && m & 2 == 0 {
                     if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let _ = tx.send(EngineMsg::Wheel(dx as f32, dy as f32, mode));
+                    }
+                } else if !self.input.view_only && dy != 0.0 {
+                    if let Some(q) = q {
+                        let mul = if mode == 1 {
+                            if dy < 0.0 { 1.10 } else { 1.0 / 1.10 }
+                        } else {
+                            (-dy * 0.0025).exp()
+                        };
+                        SCREEN.nudge_zoom(mul, (self.input.pos.x, self.input.pos.y), q);
+                        if SCREEN.presents.load(Ordering::SeqCst) {
+                            SCREEN.repaint();
+                        } else if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
                     }
                 }
             }
@@ -2285,7 +2364,15 @@ impl ApplicationHandler<UserEvent> for App {
                     let fast = facet_proto::input::is_fast("wh");
                     let barrier = !fast && facet_proto::input::is_barrier(Some("wh"), true);
                     let raw = format!("{{\"t\":\"wh\",\"x\":{x},\"y\":{y},\"dx\":0,\"dy\":{dy},\"mode\":0,\"m\":{m},\"q\":{q}");
-                    self.input.outbox.send_fast_raw(raw, fast, barrier);
+                    if self.input.outbox.send_fast_raw(raw, fast, barrier) {
+                        let mul = (1.0 + delta).clamp(0.5, 2.0);
+                        SCREEN.nudge_zoom(mul, (self.input.pos.x, self.input.pos.y), q);
+                        if SCREEN.presents.load(Ordering::SeqCst) {
+                            SCREEN.repaint();
+                        } else if let Some(w) = &self.window {
+                            w.request_redraw();
+                        }
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
@@ -2497,6 +2584,15 @@ impl Placement {
         let oy = ((win.1 as f64 - frame.1 as f64 * scale) / 2.0).max(0.0).floor();
         Placement { scale, ox, oy }
     }
+
+    /// Applies an instant local zoom transform anchored at `z.anchor` (window pixels).
+    fn with_zoom(self, z: ZoomPreview) -> Self {
+        Placement {
+            scale: self.scale * z.factor,
+            ox: z.anchor.0 - (z.anchor.0 - self.ox) * z.factor,
+            oy: z.anchor.1 - (z.anchor.1 - self.oy) * z.factor,
+        }
+    }
 }
 
 const BACKGROUND: u32 = 0x0020_2124;
@@ -2557,6 +2653,29 @@ fn fill_letterbox(buf: &mut [u32], w: usize, h: usize, ox: usize, oy: usize, dw:
 /// Copies `f` into `buf` (window-sized) at `p`, area-averaged when scaled down.
 fn blit(buf: &mut [u32], w: usize, h: usize, f: &Frame, p: Placement, cache: &mut Option<ScaleCache>) {
     let (fw, fh) = (f.width as usize, f.height as usize);
+    if p.scale > 1.0 || p.ox < 0.0 || p.oy < 0.0 {
+        // Fast zoomed/panned blit (used during local instant zoom previews).
+        let inv = 1.0 / p.scale.max(1e-6);
+        let x_lut: Vec<Option<usize>> = (0..w)
+            .map(|dx| {
+                let sx = ((dx as f64 - p.ox) * inv).floor() as isize;
+                (sx >= 0 && (sx as usize) < fw).then_some(sx as usize)
+            })
+            .collect();
+        for dy in 0..h {
+            let row = &mut buf[dy * w..(dy + 1) * w];
+            let sy = ((dy as f64 - p.oy) * inv).floor() as isize;
+            if sy < 0 || (sy as usize) >= fh {
+                row.fill(BACKGROUND);
+                continue;
+            }
+            let src = &f.pixels[sy as usize * fw..(sy as usize + 1) * fw];
+            for (dst, &sx) in row.iter_mut().zip(&x_lut) {
+                *dst = sx.map_or(BACKGROUND, |x| src[x]);
+            }
+        }
+        return;
+    }
     let dw = ((fw as f64 * p.scale).round() as usize).min(w);
     let dh = ((fh as f64 * p.scale).round() as usize).min(h);
     let (ox, oy) = (p.ox as usize, p.oy as usize);
@@ -2687,9 +2806,13 @@ impl App {
             Some(f) => {
                 let p = Placement::fit((w, h), (f.width as usize, f.height as usize));
                 self.input.placement = p;
-                blit(&mut buf, w, h, f, p, &mut self.scale_cache);
-                if let Some(o) = self.typing_overlay.as_ref().filter(|_| p.scale == 1.0) {
-                    predict::blend(&mut buf, w, h, o, p.ox as i32 + o.x, p.oy as i32 + o.y);
+                let draw_p = match SCREEN.active_zoom() {
+                    Some(z) => p.with_zoom(z),
+                    None => p,
+                };
+                blit(&mut buf, w, h, f, draw_p, &mut self.scale_cache);
+                if let Some(o) = self.typing_overlay.as_ref().filter(|_| draw_p.scale == 1.0) {
+                    predict::blend(&mut buf, w, h, o, draw_p.ox as i32 + o.x, draw_p.oy as i32 + o.y);
                 }
             }
             None => buf.fill(BACKGROUND),
