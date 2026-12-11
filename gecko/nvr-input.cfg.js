@@ -989,6 +989,7 @@ addMessageListener("FacetDrop", msg => {
   // window at the rects reported here (device pixels, relative to the window).
   const openPopups = new Set();
   let lastPopups = "";
+  let lastMenuItems = "";
   function reportPopups(force) {
     const win = browserWindow();
     if (!win) {
@@ -996,6 +997,7 @@ addMessageListener("FacetDrop", msg => {
     }
     const scale = win.windowUtils.toTopLevelWidgetRect(0, 0, 1, 1).width || 1;
     const list = [];
+    const menuItems = [];
     for (const p of openPopups) {
       if (!p.isConnected || p.state !== "open") {
         openPopups.delete(p);
@@ -1003,17 +1005,44 @@ addMessageListener("FacetDrop", msg => {
       }
       const r = p.getOuterScreenRect();
       const pw = (p.ownerDocument && p.ownerDocument.defaultView) || win;
-      list.push({
-        x: Math.round((r.left - pw.mozInnerScreenX) * scale),
-        y: Math.round((r.top - pw.mozInnerScreenY) * scale),
-        w: Math.round(r.width * scale),
-        h: Math.round(r.height * scale),
-      });
+      const px = Math.round((r.left - pw.mozInnerScreenX) * scale);
+      const py = Math.round((r.top - pw.mozInnerScreenY) * scale);
+      const pwid = Math.round(r.width * scale);
+      const ph = Math.round(r.height * scale);
+      list.push({ x: px, y: py, w: pwid, h: ph });
+      // Report visible enabled <menuitem> hit rects for <select> dropdowns and
+      // context menus so the client can highlight hovered items locally in 0 ms.
+      if (p.localName === "menupopup") {
+        try {
+          const items = p.querySelectorAll("menuitem");
+          for (const item of items) {
+            if (item.hidden || item.disabled || menuItems.length >= 256) {
+              continue;
+            }
+            const ir = item.getBoundingClientRect();
+            const iw = Math.round(ir.width * scale);
+            const ih = Math.round(ir.height * scale);
+            if (iw > 4 && ih > 4) {
+              menuItems.push([
+                px + Math.round(ir.left * scale),
+                py + Math.round(ir.top * scale),
+                iw,
+                ih,
+              ]);
+            }
+          }
+        } catch (e) {}
+      }
     }
     const json = JSON.stringify(list);
     if (force || json !== lastPopups) {
       lastPopups = json;
       send({ t: "popups", list });
+    }
+    const mjson = JSON.stringify(menuItems);
+    if (force || mjson !== lastMenuItems) {
+      lastMenuItems = mjson;
+      send({ t: "menu-items", items: menuItems });
     }
   }
   const hooked = new WeakSet();

@@ -243,6 +243,9 @@ enum UserEvent {
     Fatal(String),
     Clip(clip::Contents),
     Cursor(u32),
+    /// Visible enabled menuitem rects `(x, y, w, h)` in browser device pixels
+    /// for open `<select>` dropdowns and context menus (0 ms local hover).
+    MenuItems(Vec<(i32, i32, i32, i32)>),
     /// Where the focused editable's caret is in the browser window (device
     /// pixels: x, y, w, h), or None when nothing editable has focus.
     Caret(Option<(f64, f64, f64, f64)>, Option<predict::Style>, Option<predict::Line>),
@@ -881,6 +884,26 @@ fn session(
                                         }
                                         "cursor" => {
                                             let _ = proxy.send_event(UserEvent::Cursor(v["c"].as_u64().unwrap_or(0) as u32));
+                                            continue;
+                                        }
+                                        "menu-items" => {
+                                            let items = v["items"]
+                                                .as_array()
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(|it| {
+                                                            let a = it.as_array()?;
+                                                            Some((
+                                                                a.first()?.as_i64()? as i32,
+                                                                a.get(1)?.as_i64()? as i32,
+                                                                a.get(2)?.as_i64()? as i32,
+                                                                a.get(3)?.as_i64()? as i32,
+                                                            ))
+                                                        })
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let _ = proxy.send_event(UserEvent::MenuItems(items));
                                             continue;
                                         }
                                         "caret" => {
@@ -1850,6 +1873,10 @@ struct App {
     /// multi-file drops merge into a single upload & drop event).
     dropped_files: Vec<PathBuf>,
     drop_at: Option<Instant>,
+    /// Visible enabled menuitem rects (browser device pixels) for open `<select>`
+    /// dropdowns and context menus, enabling 0 ms local hover highlight.
+    menu_items: Vec<(i32, i32, i32, i32)>,
+    menu_hover_overlay: Option<facet::Overlay>,
 }
 
 /// Minimum interval between consecutive `mm` events during rapid pointer
@@ -1987,12 +2014,19 @@ impl App {
         }
     }
 
-    /// Pushes window-space overlays (local selection preview underneath HUD
-    /// cards/toasts) to the GPU compositor or schedules a SWGL redraw.
+    /// Pushes window-space overlays (local selection & menu hover highlights
+    /// underneath HUD cards/toasts) to the GPU compositor or schedules a SWGL redraw.
     fn push_window_overlays(&self) {
-        let mut combined = Vec::with_capacity(self.hud_layers.len() + usize::from(self.selection_overlay.is_some()));
+        let mut combined = Vec::with_capacity(
+            self.hud_layers.len()
+                + usize::from(self.selection_overlay.is_some())
+                + usize::from(self.menu_hover_overlay.is_some()),
+        );
         if let Some(sel) = &self.selection_overlay {
             combined.push(sel.clone());
+        }
+        if let Some(mh) = &self.menu_hover_overlay {
+            combined.push(mh.clone());
         }
         combined.extend(self.hud_layers.iter().cloned());
         *SCREEN.hud.lock().unwrap_or_else(|e| e.into_inner()) = combined;
@@ -2000,6 +2034,42 @@ impl App {
             SCREEN.repaint();
         } else if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    /// Highlights the hovered `<select>` option or context-menu item locally
+    /// in <= 1 frame while preserving full WebRender CJK/font fidelity underneath.
+    fn update_menu_hover(&mut self, pos: PhysicalPosition<f64>) {
+        if self.menu_items.is_empty() {
+            if self.menu_hover_overlay.take().is_some() {
+                self.push_window_overlays();
+            }
+            return;
+        }
+        let p = self.input.placement;
+        let rx = (pos.x - p.ox) / p.scale.max(1e-6);
+        let ry = (pos.y - p.oy) / p.scale.max(1e-6);
+        let hit = self
+            .menu_items
+            .iter()
+            .rev()
+            .copied()
+            .find(|&(x, y, w, h)| rx >= x as f64 && rx < (x + w) as f64 && ry >= y as f64 && ry < (y + h) as f64);
+        let next = hit.and_then(|(x, y, w, h)| {
+            let wx = (p.ox + x as f64 * p.scale).round() as i32;
+            let wy = (p.oy + y as f64 * p.scale).round() as i32;
+            let ww = (w as f64 * p.scale).round().max(1.0) as u32;
+            let wh = (h as f64 * p.scale).round().max(1.0) as u32;
+            if ww < 2 || wh < 2 || (ww as usize) * (wh as usize) > 1_000_000 {
+                return None;
+            }
+            // Translucent premultiplied blue hover highlight: rgba(59, 130, 246, 52).
+            const HOVER_PX: u32 = 0x340c_1a32;
+            Some(facet::Overlay { x: wx, y: wy, w: ww, h: wh, pixels: vec![HOVER_PX; (ww * wh) as usize] })
+        });
+        if self.menu_hover_overlay != next {
+            self.menu_hover_overlay = next;
+            self.push_window_overlays();
         }
     }
 
@@ -2409,6 +2479,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            UserEvent::MenuItems(items) => {
+                self.menu_items = items;
+                self.update_menu_hover(self.input.pos);
+            }
             // Someone else's file picker: only who operates the browser answers.
             UserEvent::Pick(_) if self.input.view_only => {}
             UserEvent::Pick(req) => {
@@ -2494,6 +2568,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.push_clipboard();
                 } else {
                     self.clear_selection_preview();
+                    if self.menu_hover_overlay.take().is_some() {
+                        self.push_window_overlays();
+                    }
                     self.input.release_all();
                 }
             }
@@ -2502,6 +2579,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.select_drag.is_some() && (self.input.buttons & 1) != 0 {
                     self.update_selection_preview(position);
                 }
+                self.update_menu_hover(position);
                 let now = Instant::now();
                 if self.last_move_sent.is_none_or(|t| now.saturating_duration_since(t) >= MOUSE_COALESCE) {
                     self.pending_move = false;
@@ -2516,6 +2594,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Pressed {
                     self.typing.unknown(None);
                     self.show_typing();
+                    if !self.menu_items.is_empty() {
+                        self.menu_items.clear();
+                        if self.menu_hover_overlay.take().is_some() {
+                            self.push_window_overlays();
+                        }
+                    }
                 }
                 let (b, bit) = match button {
                     MouseButton::Left => (0, 1),
@@ -3075,6 +3159,9 @@ impl App {
         if let Some(sel) = &self.selection_overlay {
             predict::blend(&mut buf, w, h, sel, sel.x, sel.y);
         }
+        if let Some(mh) = &self.menu_hover_overlay {
+            predict::blend(&mut buf, w, h, mh, mh.x, mh.y);
+        }
         for o in &self.hud_layers {
             predict::blend(&mut buf, w, h, o, o.x, o.y);
         }
@@ -3300,6 +3387,8 @@ fn main() {
         selection_overlay: None,
         dropped_files: Vec::new(),
         drop_at: None,
+        menu_items: Vec::new(),
+        menu_hover_overlay: None,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.
