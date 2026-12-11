@@ -227,6 +227,8 @@ pub fn send_download(shared: Arc<Shared>, dir: &Path, path: &str) {
 struct Upload {
     dir: PathBuf,
     files: Vec<(PathBuf, File)>,
+    /// When set, this upload came from a desktop drag-and-drop at `(x, y)` CSS pixels.
+    drop: Option<(f64, f64)>,
 }
 
 /// Uploads in progress, by file-picker request id.
@@ -265,7 +267,10 @@ impl Uploads {
                         }
                     }
                 }
-                self.active.lock().unwrap().insert(key, Upload { dir, files });
+                let drop = v
+                    .get("drop")
+                    .and_then(|d| Some((d["x"].as_f64()?, d["y"].as_f64()?)));
+                self.active.lock().unwrap().insert(key, Upload { dir, files, drop });
             }
             "upload" => {
                 let mut active = self.active.lock().unwrap();
@@ -284,11 +289,18 @@ impl Uploads {
             }
             "upload-end" => {
                 let up = self.active.lock().unwrap().remove(&key);
+                let drop = up.as_ref().and_then(|u| u.drop);
                 let paths: Vec<String> = up
                     .map(|u| u.files.into_iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect())
                     .unwrap_or_default();
-                eprintln!("facet-server: upload {id}: {} file(s)", paths.len());
-                browser.send_input(&serde_json::json!({"t": "picked", "id": id, "paths": paths}));
+                eprintln!("facet-server: upload {id}: {} file(s){}", paths.len(), if drop.is_some() { " (drop)" } else { "" });
+                if let Some((x, y)) = drop {
+                    if !paths.is_empty() {
+                        browser.send_input(&serde_json::json!({"t": "drop-files", "x": x, "y": y, "paths": paths}));
+                    }
+                } else {
+                    browser.send_input(&serde_json::json!({"t": "picked", "id": id, "paths": paths}));
+                }
             }
             "upload-cancel" => {
                 if let Some(up) = self.active.lock().unwrap().remove(&key) {

@@ -189,6 +189,23 @@ pub fn pick_and_upload(outbox: Arc<Outbox>, req: serde_json::Value) {
         outbox.send(&json!({"t": "upload-cancel", "id": id}));
         return;
     }
+    upload_batch(&outbox, id, &picked, None);
+}
+
+/// Uploads files dragged & dropped from the local desktop onto the window,
+/// instructing the browser to synthesize a drop event at `(x, y)` CSS pixels.
+pub fn upload_dropped(outbox: Arc<Outbox>, paths: Vec<PathBuf>, x: f64, y: f64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_DROP_ID: AtomicU64 = AtomicU64::new(0x8000_0000);
+    let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let id = json!(NEXT_DROP_ID.fetch_add(1, Ordering::Relaxed));
+    upload_batch(&outbox, id, &paths, Some((x, y)));
+}
+
+fn upload_batch(outbox: &Outbox, id: serde_json::Value, picked: &[PathBuf], drop: Option<(f64, f64)>) {
     let files: Vec<_> = picked
         .iter()
         .map(|p| {
@@ -198,8 +215,12 @@ pub fn pick_and_upload(outbox: Arc<Outbox>, req: serde_json::Value) {
             })
         })
         .collect();
-    log(&format!("upload: {} file(s)", picked.len()));
-    if !outbox.send(&json!({"t": "upload-begin", "id": id, "files": files})) {
+    log(&format!("upload: {} file(s){}", picked.len(), if drop.is_some() { " (drag-drop)" } else { "" }));
+    let mut begin = json!({"t": "upload-begin", "id": id, "files": files});
+    if let Some((x, y)) = drop {
+        begin["drop"] = json!({"x": x, "y": y});
+    }
+    if !outbox.send(&begin) {
         return;
     }
     let b64 = base64::engine::general_purpose::STANDARD;

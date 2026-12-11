@@ -93,6 +93,9 @@ struct Screen {
     hud: Mutex<Vec<facet::Overlay>>,
     /// Local instant zoom transform (cleared once `built_echo >= target_q`).
     zoom: Mutex<Option<ZoomPreview>>,
+    /// While actively resizing the window, keep the old frame anchored at (0,0)
+    /// 1:1 until the server's new-size frame arrives (prevents center-scale jitter).
+    resizing_until: Mutex<Option<Instant>>,
 }
 
 static SCREEN: Screen = Screen {
@@ -102,6 +105,7 @@ static SCREEN: Screen = Screen {
     overlay: Mutex::new(None),
     hud: Mutex::new(Vec::new()),
     zoom: Mutex::new(None),
+    resizing_until: Mutex::new(None),
 };
 
 impl Screen {
@@ -148,6 +152,23 @@ impl Screen {
             if (built_echo > 0 && built_echo >= z.target_q) || z.since.elapsed() > Duration::from_millis(900) {
                 *slot = None;
             }
+        }
+    }
+    fn mark_resizing(&self, dur: Duration) {
+        *self.resizing_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + dur);
+    }
+    fn clear_resizing(&self) {
+        *self.resizing_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    fn is_resizing(&self) -> bool {
+        let mut slot = self.resizing_until.lock().unwrap_or_else(|e| e.into_inner());
+        match *slot {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *slot = None;
+                false
+            }
+            None => false,
         }
     }
 }
@@ -1219,6 +1240,7 @@ fn engine(
             let view = session.view(main).map(|r| r.size());
             if view != last_view {
                 last_view = view;
+                SCREEN.clear_resizing();
                 if let Some(v) = view {
                     log(&format!("browser view {}x{}", v.width, v.height));
                 }
@@ -1256,8 +1278,9 @@ fn engine(
         }
         if presents {
             let (w, h) = SCREEN.size();
+            let resizing = SCREEN.is_resizing();
             let place = match base {
-                Some(b) => Placement::fit((w as usize, h as usize), (b.width as usize, b.height as usize)),
+                Some(b) => Placement::fit_for((w as usize, h as usize), (b.width as usize, b.height as usize), resizing),
                 None => Placement { scale: 1.0, ox: 0.0, oy: 0.0 },
             };
             let draw_place = match SCREEN.active_zoom() {
@@ -1819,6 +1842,14 @@ struct App {
     /// with 0 ms delay on the first move after idle).
     last_move_sent: Option<Instant>,
     pending_move: bool,
+    /// Local text-selection drag anchor (window physical pixels) while left
+    /// button is held over an I-beam cursor.
+    select_drag: Option<(f64, f64)>,
+    selection_overlay: Option<facet::Overlay>,
+    /// Batch of desktop files dropped onto the window (flushed after 50 ms so
+    /// multi-file drops merge into a single upload & drop event).
+    dropped_files: Vec<PathBuf>,
+    drop_at: Option<Instant>,
 }
 
 /// Minimum interval between consecutive `mm` events during rapid pointer
@@ -1887,6 +1918,7 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        SCREEN.mark_resizing(Duration::from_millis(650));
         self.pending_resize = Some((size, Instant::now()));
     }
 
@@ -1950,13 +1982,75 @@ impl App {
         let layers = self.hud.render(size.width, size.height, window.scale_factor(), &info);
         self.last_hud_refresh = Some(Instant::now());
         if layers != self.hud_layers {
-            self.hud_layers = layers.clone();
-            *SCREEN.hud.lock().unwrap_or_else(|e| e.into_inner()) = layers;
-            if SCREEN.presents.load(Ordering::SeqCst) {
-                SCREEN.repaint();
-            } else {
-                window.request_redraw();
+            self.hud_layers = layers;
+            self.push_window_overlays();
+        }
+    }
+
+    /// Pushes window-space overlays (local selection preview underneath HUD
+    /// cards/toasts) to the GPU compositor or schedules a SWGL redraw.
+    fn push_window_overlays(&self) {
+        let mut combined = Vec::with_capacity(self.hud_layers.len() + usize::from(self.selection_overlay.is_some()));
+        if let Some(sel) = &self.selection_overlay {
+            combined.push(sel.clone());
+        }
+        combined.extend(self.hud_layers.iter().cloned());
+        *SCREEN.hud.lock().unwrap_or_else(|e| e.into_inner()) = combined;
+        if SCREEN.presents.load(Ordering::SeqCst) {
+            SCREEN.repaint();
+        } else if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Updates the instant local text-selection highlight while dragging over
+    /// an I-beam cursor; cleared immediately on mouse release or focus loss.
+    fn update_selection_preview(&mut self, pos: PhysicalPosition<f64>) {
+        let Some((ax, ay)) = self.select_drag else { return };
+        let dx = pos.x - ax;
+        let dy = pos.y - ay;
+        if dx * dx + dy * dy < 16.0 {
+            if self.selection_overlay.take().is_some() {
+                self.push_window_overlays();
             }
+            return;
+        }
+        let line_h = (22.0 * self.input.dpr).round().max(16.0);
+        let (x0, x1) = (ax.min(pos.x).floor() as i32, ax.max(pos.x).ceil() as i32);
+        let (y0, y1) = if dy.abs() <= line_h * 0.8 {
+            ((ay - line_h * 0.5).floor() as i32, (ay + line_h * 0.5).ceil() as i32)
+        } else {
+            (ay.min(pos.y).floor() as i32, ay.max(pos.y).ceil() as i32)
+        };
+        let (win_w, win_h) = self
+            .window
+            .as_ref()
+            .map_or((1920i32, 1080i32), |w| {
+                let s = w.inner_size();
+                (s.width as i32, s.height as i32)
+            });
+        let cx0 = x0.clamp(0, win_w);
+        let cy0 = y0.clamp(0, win_h);
+        let cx1 = x1.clamp(0, win_w);
+        let cy1 = y1.clamp(0, win_h);
+        let w = (cx1 - cx0).max(0) as u32;
+        let h = (cy1 - cy0).max(0) as u32;
+        if w < 2 || h < 2 || (w as usize) * (h as usize) > 4_000_000 {
+            return;
+        }
+        // Translucent premultiplied blue highlight: rgba(59, 130, 246, 68).
+        const SEL_PX: u32 = 0x4410_2342;
+        let ov = facet::Overlay { x: cx0, y: cy0, w, h, pixels: vec![SEL_PX; (w * h) as usize] };
+        if self.selection_overlay.as_ref() != Some(&ov) {
+            self.selection_overlay = Some(ov);
+            self.push_window_overlays();
+        }
+    }
+
+    fn clear_selection_preview(&mut self) {
+        self.select_drag = None;
+        if self.selection_overlay.take().is_some() {
+            self.push_window_overlays();
         }
     }
 
@@ -2079,6 +2173,27 @@ impl ApplicationHandler<UserEvent> for App {
             let due = self.last_move_sent.map_or(now, |t| t + MOUSE_COALESCE);
             if now >= due {
                 self.flush_mouse_move();
+            } else {
+                push_deadline(due);
+            }
+        }
+        if let Some(at) = self.drop_at {
+            let due = at + Duration::from_millis(50);
+            if now >= due {
+                self.drop_at = None;
+                let files = std::mem::take(&mut self.dropped_files);
+                if !files.is_empty() && !self.input.view_only && self.input.outbox.connected() {
+                    let count = files.len();
+                    let (x, y) = self.input.remote_pos();
+                    let outbox = self.input.outbox.clone();
+                    self.hud.show_toast(
+                        format!("Uploading {count} dropped file{}", if count == 1 { "" } else { "s" }),
+                        hud::Tone::Info,
+                        Duration::from_secs(3),
+                    );
+                    self.sync_hud();
+                    thread::spawn(move || files::upload_dropped(outbox, files, x, y));
+                }
             } else {
                 push_deadline(due);
             }
@@ -2378,11 +2493,15 @@ impl ApplicationHandler<UserEvent> for App {
                 if focused {
                     self.push_clipboard();
                 } else {
+                    self.clear_selection_preview();
                     self.input.release_all();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.pos = position;
+                if self.select_drag.is_some() && (self.input.buttons & 1) != 0 {
+                    self.update_selection_preview(position);
+                }
                 let now = Instant::now();
                 if self.last_move_sent.is_none_or(|t| now.saturating_duration_since(t) >= MOUSE_COALESCE) {
                     self.pending_move = false;
@@ -2410,6 +2529,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let pos = self.input.pos;
                 if state == ElementState::Pressed {
                     self.input.buttons |= bit;
+                    if b == 0 && !self.input.view_only && matches!(self.last_cursor, Some(2 | 28)) {
+                        self.select_drag = Some((pos.x, pos.y));
+                    } else {
+                        self.clear_selection_preview();
+                    }
                     let clicks = match self.input.last_click {
                         Some((t, p, lb, n))
                             if lb == b && now - t < Duration::from_millis(500) && (p.x - pos.x).abs() < 4.0 && (p.y - pos.y).abs() < 4.0 =>
@@ -2422,6 +2546,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.input.mouse("md", b, clicks);
                 } else {
                     self.input.buttons &= !bit;
+                    if b == 0 {
+                        self.clear_selection_preview();
+                    }
                     let clicks = self.input.last_click.map_or(1, |c| c.3);
                     self.input.mouse("mu", b, clicks);
                 }
@@ -2664,6 +2791,21 @@ impl ApplicationHandler<UserEvent> for App {
                 self.typing.preedit(text);
                 self.show_typing();
             }
+            WindowEvent::HoveredFile(_) => {
+                if !self.input.view_only {
+                    self.hud.show_toast("Drop file(s) to upload to page", hud::Tone::Info, Duration::from_secs(2));
+                    self.sync_hud();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.sync_hud();
+            }
+            WindowEvent::DroppedFile(path) => {
+                if !self.input.view_only {
+                    self.dropped_files.push(path);
+                    self.drop_at = Some(Instant::now());
+                }
+            }
             WindowEvent::Ime(Ime::Enabled) => self.input.key_note(|| "ime enabled".into()),
             WindowEvent::Ime(Ime::Disabled) => self.input.key_note(|| "ime disabled".into()),
             _ => {}
@@ -2685,6 +2827,16 @@ impl Placement {
         let ox = ((win.0 as f64 - frame.0 as f64 * scale) / 2.0).max(0.0).floor();
         let oy = ((win.1 as f64 - frame.1 as f64 * scale) / 2.0).max(0.0).floor();
         Placement { scale, ox, oy }
+    }
+
+    /// Keeps the old frame top-left anchored at 1:1 while the user is actively
+    /// dragging the window border so the page does not jump/center-scale.
+    fn fit_for(win: (usize, usize), frame: (usize, usize), resizing: bool) -> Self {
+        if resizing && (win.0 != frame.0 || win.1 != frame.1) {
+            Placement { scale: 1.0, ox: 0.0, oy: 0.0 }
+        } else {
+            Self::fit(win, frame)
+        }
     }
 
     /// Applies an instant local zoom transform anchored at `z.anchor` (window pixels).
@@ -2906,7 +3058,7 @@ impl App {
         let latest = self.latest.lock().unwrap();
         match latest.as_ref() {
             Some(f) => {
-                let p = Placement::fit((w, h), (f.width as usize, f.height as usize));
+                let p = Placement::fit_for((w, h), (f.width as usize, f.height as usize), SCREEN.is_resizing());
                 self.input.placement = p;
                 let draw_p = match SCREEN.active_zoom() {
                     Some(z) => p.with_zoom(z),
@@ -2920,6 +3072,9 @@ impl App {
             None => buf.fill(BACKGROUND),
         }
         drop(latest);
+        if let Some(sel) = &self.selection_overlay {
+            predict::blend(&mut buf, w, h, sel, sel.x, sel.y);
+        }
         for o in &self.hud_layers {
             predict::blend(&mut buf, w, h, o, o.x, o.y);
         }
@@ -3141,6 +3296,10 @@ fn main() {
         last_hud_refresh: None,
         last_move_sent: None,
         pending_move: false,
+        select_drag: None,
+        selection_overlay: None,
+        dropped_files: Vec::new(),
+        drop_at: None,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.

@@ -294,7 +294,35 @@ function report(e) {
 }
 for (const type of ["focusin", "input", "selectionchange", "keyup", "mouseup"]) {
   addEventListener(type, report, true);
-}`;
+}
+addMessageListener("FacetDrop", msg => {
+  try {
+    const { x, y, files } = msg.data || {};
+    if (!files || !files.length || !content || !content.document) {
+      return;
+    }
+    const doc = content.document;
+    const win = content;
+    const dt = new win.DataTransfer();
+    for (const f of files) {
+      dt.items.add(f);
+    }
+    const target = doc.elementFromPoint(x, y) || doc.body || doc.documentElement;
+    if (!target) {
+      return;
+    }
+    if (target.tagName === "INPUT" && String(target.type).toLowerCase() === "file") {
+      target.files = dt.files;
+      target.dispatchEvent(new win.Event("input", { bubbles: true }));
+      target.dispatchEvent(new win.Event("change", { bubbles: true }));
+      return;
+    }
+    const opts = { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dt };
+    target.dispatchEvent(new win.DragEvent("dragenter", opts));
+    target.dispatchEvent(new win.DragEvent("dragover", opts));
+    target.dispatchEvent(new win.DragEvent("drop", opts));
+  } catch (e) {}
+});`;
   let fontScript = false;
   function loadFontScript() {
     if (fontScript) {
@@ -478,6 +506,23 @@ for (const type of ["focusin", "input", "selectionchange", "keyup", "mouseup"]) 
           pendingPicks.delete(m.id);
           done(m.paths || []);
         }
+        break;
+      }
+      case "drop-files": {
+        const paths = m.paths || [];
+        const browser = win.gBrowser && win.gBrowser.selectedBrowser;
+        if (!browser || !paths.length) {
+          break;
+        }
+        const rect = browser.getBoundingClientRect();
+        const cx = Math.max(0, (m.x || 0) - rect.left);
+        const cy = Math.max(0, (m.y || 0) - rect.top);
+        Promise.all(paths.map(p => File.createFromFileName(p).catch(() => null))).then(list => {
+          const files = list.filter(Boolean);
+          if (files.length && browser.messageManager) {
+            browser.messageManager.sendAsyncMessage("FacetDrop", { x: cx, y: cy, files });
+          }
+        });
         break;
       }
       case "nav":
