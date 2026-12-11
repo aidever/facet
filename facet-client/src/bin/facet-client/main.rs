@@ -65,6 +65,10 @@ const APP: &str = "Facet";
 static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The current connection's engine (wheel turns go there for local scrolling).
 static ENGINE: Mutex<Option<mpsc::Sender<EngineMsg>>> = Mutex::new(None);
+/// Live cross-border optimization counters displayed in the performance HUD.
+static IMG_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static IMG_CACHE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DUP_WINS: AtomicU64 = AtomicU64::new(0);
 
 /// When the GPU draws the window itself, from the engine thread (see
 /// `Session::compose`): the window's size, where the picture sits in it.
@@ -372,8 +376,18 @@ fn session(
         }
     };
     log(&format!("connecting to {}", link.server));
+    IMG_CACHE_HITS.store(0, Ordering::Relaxed);
+    IMG_CACHE_TOTAL.store(0, Ordering::Relaxed);
+    DUP_WINS.store(0, Ordering::Relaxed);
     let mut fonts = fontcache::FontCache::open();
     let session_id = format!("{:016x}", rand_u64());
+    // Dial the input TCP+TLS connection in parallel with the view connection +
+    // magic handshake so cross-border connects/reconnects save ~2 RTT (~400 ms).
+    let input_handle = {
+        let link = link.clone();
+        let sid = session_id.clone();
+        thread::spawn(move || net::connect(&link, "input", None, &[], &sid))
+    };
     let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed(), &session_id) {
         Ok(v) => v,
         Err(e) => return classify(e),
@@ -393,9 +407,10 @@ fn session(
             _ => classify(e),
         };
     }
-    let input = match net::connect(link, "input", None, &[], &session_id) {
-        Ok(i) => i,
-        Err(e) => return classify(e),
+    let input = match input_handle.join() {
+        Ok(Ok(i)) => i,
+        Ok(Err(e)) => return classify(e),
+        Err(_) => return End::Retry("input connect thread panicked".into()),
     };
     outbox.set(Some(input));
     // Nothing is held down yet, whatever an earlier connection left.
@@ -598,8 +613,11 @@ fn session(
                             Ok(Incoming::End(r)) => return r,
                             Err(_) => return Ok(()),
                         };
-                        if merge.from_copies > copies_noted && copies_noted == 0 {
-                            log("view: a datagram copy arrived before TCP (lost or late packets)");
+                        if merge.from_copies > copies_noted {
+                            if copies_noted == 0 {
+                                log("view: a datagram copy arrived before TCP (lost or late packets)");
+                            }
+                            DUP_WINS.store(merge.from_copies, Ordering::Relaxed);
                         }
                         copies_noted = merge.from_copies;
                         for (kind, payload) in frames {
@@ -640,11 +658,13 @@ fn session(
                                     }
                                 }
                                 KIND_IMAGE if payload.len() > 8 => {
+                                    IMG_CACHE_TOTAL.fetch_add(1, Ordering::Relaxed);
                                     let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
                                     let digest = Sha256::digest(&payload[8..]);
                                     let mut hash = [0u8; 16];
                                     hash.copy_from_slice(&digest[..16]);
                                     if let Some(px) = img_cache.get(&hash).cloned() {
+                                        IMG_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                                         EngineMsg::Image(key, px)
                                     } else {
                                         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -655,6 +675,7 @@ fn session(
                                     }
                                 }
                                 KIND_IMAGE_REF if payload.len() == 24 => {
+                                    IMG_CACHE_TOTAL.fetch_add(1, Ordering::Relaxed);
                                     let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
                                     let hash: [u8; 16] = payload[8..24].try_into().unwrap();
                                     if !img_cache.contains_key(&hash) {
@@ -672,6 +693,7 @@ fn session(
                                     }
                                     match img_cache.get(&hash) {
                                         Some(px) => {
+                                            IMG_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                                             if let Some(pos) = img_order.iter().position(|h| h == &hash) {
                                                 img_order.remove(pos);
                                                 img_order.push_back(hash);
@@ -970,6 +992,10 @@ fn engine(
                 EngineMsg::Repaint => {
                     changed |= presents;
                     urgent = true;
+                }
+                EngineMsg::Screenshot(reply) => {
+                    let snap = session.main_doc().and_then(|d| session.snapshot(d));
+                    let _ = reply.send(snap);
                 }
                 EngineMsg::Image(key, px) => session.image(key, px),
                 EngineMsg::Font(id, data) => session.font(id, data),
@@ -1726,6 +1752,10 @@ impl App {
     fn sync_hud(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
+        let img_total = IMG_CACHE_TOTAL.load(Ordering::Relaxed);
+        let img_hit_pct = (img_total > 0).then(|| {
+            ((IMG_CACHE_HITS.load(Ordering::Relaxed) * 100) / img_total).min(100) as u8
+        });
         let info = hud::Telemetry {
             rtt_ms: self.latency.map(|d| d.as_millis() as u32),
             input_ms: self.input_latency.current().map(|d| d.as_millis() as u32),
@@ -1738,6 +1768,8 @@ impl App {
             has_frame: self.has_frame,
             status: self.status.clone(),
             server: self.server_addr.clone(),
+            img_hit_pct,
+            dup_wins: DUP_WINS.load(Ordering::Relaxed),
         };
         let layers = self.hud.render(size.width, size.height, window.scale_factor(), &info);
         self.last_hud_refresh = Some(Instant::now());
@@ -1759,9 +1791,17 @@ impl App {
             self.sync_hud();
             return;
         };
-        let frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut frame = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if frame.is_none() && SCREEN.presents.load(Ordering::Relaxed) {
+            if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if tx.send(EngineMsg::Screenshot(reply_tx)).is_ok() {
+                    frame = reply_rx.recv_timeout(Duration::from_millis(500)).ok().flatten();
+                }
+            }
+        }
         let Some(f) = frame else {
-            self.hud.show_toast("Screenshot unavailable in direct GPU mode", hud::Tone::Info, Duration::from_secs(3));
+            self.hud.show_toast("No frame available to capture", hud::Tone::Info, Duration::from_secs(2));
             self.sync_hud();
             return;
         };

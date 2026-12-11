@@ -118,7 +118,11 @@ fn capture(server: &str, shared: &Shared) -> std::io::Result<()> {
     let mut out = parec.stdout.take().unwrap();
     let mut enc = opus::Encoder::new(AUDIO_RATE, opus::Channels::Stereo, opus::Application::Audio)
         .map_err(|e| std::io::Error::other(format!("opus: {e}")))?;
-    let _ = enc.set_bitrate(opus::Bitrate::Bits(128_000));
+    // 96 kbps stereo + in-band FEC: transparent quality with 25% less cross-border
+    // bandwidth and built-in packet-loss resilience.
+    let _ = enc.set_bitrate(opus::Bitrate::Bits(96_000));
+    let _ = enc.set_inband_fec(true);
+    let _ = enc.set_packet_loss_perc(5);
     let mut bytes = vec![0u8; AUDIO_FRAME * AUDIO_CHANNELS * 2];
     let mut pcm = vec![0i16; AUDIO_FRAME * AUDIO_CHANNELS];
     let mut packet = vec![0u8; 4000];

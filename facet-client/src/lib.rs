@@ -587,6 +587,9 @@ pub enum EngineMsg {
     /// Draw the window again (it was resized or uncovered); see
     /// `Session::compose`.
     Repaint,
+    /// On-demand readback of the main document's FBO (used for Ctrl+Alt+S
+    /// screenshots in direct GPU present mode).
+    Screenshot(Sender<Option<Frame>>),
     Closed(Option<String>),
 }
 
@@ -1247,6 +1250,25 @@ impl Session {
     /// pictures back.
     pub fn presents(&self) -> bool {
         self.gpu.as_ref().is_some_and(|g| g.presents())
+    }
+
+    /// Reads back the latest rendered main document FBO on demand (for
+    /// screenshots in direct GPU mode where frames are not copied to CPU).
+    pub fn snapshot(&self, main: DocumentId) -> Option<Frame> {
+        let gpu = self.gpu.as_ref()?;
+        let (fbo, size) = self.docs.get(&main)?.picture()?;
+        if size.width <= 0 || size.height <= 0 {
+            return None;
+        }
+        let g = &gpu.gl;
+        g.bind_framebuffer(gleam::gl::READ_FRAMEBUFFER, fbo);
+        let px = g.read_pixels(0, 0, size.width, size.height, gleam::gl::BGRA, gleam::gl::UNSIGNED_BYTE);
+        g.bind_framebuffer(gleam::gl::READ_FRAMEBUFFER, 0);
+        let mut pixels = Vec::with_capacity((size.width as usize) * (size.height as usize));
+        for s in px.chunks_exact(4) {
+            pixels.push(u32::from_le_bytes([s[0], s[1], s[2], 0]));
+        }
+        Some(Frame { width: size.width as u32, height: size.height as u32, pixels: Arc::new(pixels) })
     }
 
     /// Draws the window (`w`x`h`, filled with `background`, 0xRRGGBB): the

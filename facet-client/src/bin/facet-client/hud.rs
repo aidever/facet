@@ -52,6 +52,10 @@ pub struct Telemetry {
     pub has_frame: bool,
     pub status: Option<String>,
     pub server: String,
+    /// Image dedup cache hit rate (0..=100%), when images have been received.
+    pub img_hit_pct: Option<u8>,
+    /// Number of view-stream segments won by QUIC datagrams ahead of TCP.
+    pub dup_wins: u64,
 }
 
 /// Manages HUD state (toast lifetime, FPS counter, latency sparkline) and
@@ -261,6 +265,12 @@ fn render_stats_panel(win_w: u32, s: u32, info: &Telemetry, samples: &VecDeque<u
     }
     if info.view_only {
         badges.push_str("  RO");
+    }
+    if let Some(pct) = info.img_hit_pct {
+        badges.push_str(&format!("  IMG {pct}%"));
+    }
+    if info.dup_wins > 0 {
+        badges.push_str(&format!("  DUP {}", info.dup_wins));
     }
     if let Some(age) = info.picture_age_ms {
         if age > info.rtt_ms.unwrap_or(0) + 100 {
