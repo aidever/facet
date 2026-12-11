@@ -113,13 +113,15 @@ pub struct Downlink {
 
 impl Downlink {
     /// Sends a compressed segment; false without a connection or room.
-    /// When `repeat` is true and the segment fits in at most 2 datagrams
-    /// (small interactive echo responses), each fragment is transmitted twice
-    /// to survive single-packet cross-border UDP loss without waiting for TCP.
+    /// - For small interactive echo segments (`repeat && parts <= 2`), each
+    ///   fragment is transmitted twice to survive single-packet UDP loss.
+    /// - For multi-fragment segments (`parts >= 3`), appends one XOR FEC parity
+    ///   packet per group of 4 fragments so any single lost packet per group
+    ///   recovers locally without waiting for TCP retransmit.
     pub fn send(&self, epoch: u32, segment: u32, data: &[u8], repeat: bool) -> bool {
         let Some(conn) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
         let Some(max) = conn.max_datagram_size() else { return false };
-        let parts = facet_proto::dup::fragments(epoch, segment, data, max);
+        let parts = facet_proto::dup::fragments_with_fec(epoch, segment, data, max);
         if parts.is_empty() {
             return false;
         }
@@ -133,6 +135,27 @@ impl Downlink {
             }
         }
         self.segments.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Sends one Opus audio packet as a QUIC datagram with a 4-byte magic and
+    /// monotonic sequence number (`[AUDIO_DGRAM_MAGIC, seq: u32 LE, opus...]`).
+    /// Returns false if QUIC is not connected or the packet does not fit.
+    pub fn send_audio(&self, seq: u32, opus: &[u8]) -> bool {
+        let Some(conn) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
+        let Some(max) = conn.max_datagram_size() else { return false };
+        let len = 8 + opus.len();
+        if len > max {
+            return false;
+        }
+        let mut buf = Vec::with_capacity(len);
+        buf.extend_from_slice(&facet_proto::AUDIO_DGRAM_MAGIC);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(opus);
+        if conn.send_datagram(buf.into()).is_err() {
+            return false;
+        }
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
         true
     }
 }

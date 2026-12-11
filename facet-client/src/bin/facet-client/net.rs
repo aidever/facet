@@ -24,7 +24,7 @@ pub use facet_sdk::conn::{Tls, CERT_MISMATCH};
 pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String], session: &str) -> io::Result<Tls> {
     let mut extra = serde_json::json!({ "session": session });
     if role == "view" {
-        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "dup", "imgcache"]);
+        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "vdiff", "dup", "imgcache", "qaudio"]);
     }
     if !fonts.is_empty() {
         extra["fonts"] = serde_json::json!(fonts);

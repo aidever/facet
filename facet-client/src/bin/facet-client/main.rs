@@ -50,7 +50,7 @@ use net::Outbox;
 use facet::webrender::api::DocumentId;
 use facet::gpu::{Gpu, GpuTarget};
 use facet::{EngineMsg, Frame, Session};
-use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_IMAGE_REF, KIND_RECORD, KIND_RECORD_XOR, KIND_VIDEO};
+use facet_proto::{Link, AUDIO_DGRAM_MAGIC, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_IMAGE_REF, KIND_RECORD, KIND_RECORD_VDIFF, KIND_RECORD_XOR, KIND_VIDEO};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use winit::application::ApplicationHandler;
@@ -424,12 +424,20 @@ fn session(
     if std::env::var_os("FACET_NO_QUIC").is_none() {
         let (link, outbox, session_id, generation) = (link.clone(), outbox.clone(), session_id.clone(), outbox.generation());
         let ftx = ftx.clone();
+        let audio_q = audio.clone();
         thread::spawn(move || match net::datagrams(&link, &session_id) {
             Ok(c) => {
                 if outbox.set_datagrams(generation, c.clone()) {
                     log("input datagrams: on (QUIC)");
                     let mut parts = facet_proto::dup::Reassembly::default();
                     net::receive(c, move |d| {
+                        if d.len() > 8 && d[..4] == AUDIO_DGRAM_MAGIC {
+                            if let Some(a) = &audio_q {
+                                let seq = u32::from_le_bytes(d[4..8].try_into().unwrap());
+                                a.push_seq(seq, d[8..].to_vec());
+                            }
+                            return;
+                        }
                         if let Some((e, n, data)) = parts.add(d) {
                             let _ = ftx.try_send(Incoming::Copy(e, n, data));
                         }
@@ -654,6 +662,25 @@ fn session(
                                         Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
                                         None => {
                                             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record XOR without its base"))
+                                        }
+                                    }
+                                }
+                                KIND_RECORD_VDIFF => {
+                                    while let Some((key, hash, rx)) = pending_imgs.pop_front() {
+                                        match rx.recv().ok().flatten() {
+                                            Some(px) => {
+                                                cache_put(&mut img_cache, &mut img_order, hash, px.clone());
+                                                if rtx.send(EngineMsg::Image(key, px)).is_err() {
+                                                    return Ok(());
+                                                }
+                                            }
+                                            None => log(&format!("image {key:x}: undecodable WebP")),
+                                        }
+                                    }
+                                    match records.decode_vdiff(&payload) {
+                                        Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
+                                        None => {
+                                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record vdiff without its base"))
                                         }
                                     }
                                 }

@@ -43,6 +43,11 @@
 //!   - `"imgcache"`: the server may replace repeated `KIND_IMAGE` frames
 //!     with 24-byte `KIND_IMAGE_REF` references (`key: u64 LE` + 16-byte
 //!     truncated SHA-256 of the WebP bytes).
+//!   - `"vdiff"`: the server may send variable-length record diffs as
+//!     `KIND_RECORD_VDIFF` (suffix-aligned + prefix XOR against recent records).
+//!   - `"qaudio"`: the server may send `KIND_AUDIO` Opus packets over QUIC
+//!     datagrams with sequence numbers (enabling Opus in-band FEC/PLC without
+//!     TCP head-of-line blocking).
 //! - **input datagrams** (QUIC on the same port, UDP): see [`input`].
 //!   - `"echo"`: the client numbers its input events (`"q"`, increasing);
 //!     the view stream says which ones the pictures reflect with
@@ -87,6 +92,13 @@ pub const KIND_RECORD_XOR: u8 = 8;
 /// `key: u64 LE`, then the first 16 bytes of SHA-256 of the WebP bytes.
 /// Only for viewers whose hello has the cap `"imgcache"`.
 pub const KIND_IMAGE_REF: u8 = 9;
+/// A variable-length record diff against a recent record in [`xor::History`]:
+/// `[back: u8, suffix_len: u32 LE, xor_prefix_len: u32 LE, xor_prefix..., extra_mid...]`.
+/// Only for viewers whose hello has the cap `"vdiff"`.
+pub const KIND_RECORD_VDIFF: u8 = 10;
+
+/// 4-byte magic prefix for QUIC audio datagrams: `[AUDIO_DGRAM_MAGIC, seq: u32 LE, opus...]`.
+pub const AUDIO_DGRAM_MAGIC: [u8; 4] = *b"FAUD";
 
 pub mod dup;
 pub mod input;

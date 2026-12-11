@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, KIND_IMAGE, KIND_IMAGE_REF, KIND_RECORD, KIND_RECORD_XOR, PROTOCOL};
+use facet_proto::{frame, Link, KIND_AUDIO, KIND_EVENT, KIND_FONT, KIND_IMAGE, KIND_IMAGE_REF, KIND_RECORD, KIND_RECORD_VDIFF, KIND_RECORD_XOR, PROTOCOL};
 use sha2::{Digest, Sha256};
 
 use access::{Access, Grant, Level};
@@ -481,11 +481,24 @@ impl Server {
                 if let Some(s) = &session {
                     drawn = cap("drawn").then(|| Arc::new(Drawn::default()));
                     echo = cap("echo").then(|| browser.watch_echo());
-                    down = cap("dup").then(Default::default);
+                    down = (cap("dup") || cap("qaudio")).then(Default::default);
                     let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone(), down: down.clone().unwrap_or_default() });
                     self.sessions.lock().unwrap().insert(s.clone(), entry);
                 }
-                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo, cap("xor"), cap("imgcache"), down.clone());
+                let r = self.serve_view(
+                    &browser,
+                    &grant,
+                    tls,
+                    have,
+                    drawn.map(Credit::new),
+                    echo,
+                    cap("xor"),
+                    cap("vdiff"),
+                    cap("imgcache"),
+                    cap("dup"),
+                    cap("qaudio"),
+                    down.clone(),
+                );
                 if let Some(d) = &down {
                     let n = d.segments.load(Ordering::Relaxed);
                     if n > 0 {
@@ -531,6 +544,7 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve_view(
         &self,
         browser: &Browser,
@@ -540,7 +554,10 @@ impl Server {
         mut credit: Option<Credit>,
         echo: Option<Arc<browser::Echo>>,
         xor: bool,
+        vdiff: bool,
         imgcache: bool,
+        dup: bool,
+        qaudio: bool,
         down: Option<Arc<datagrams::Downlink>>,
     ) -> std::io::Result<()> {
         let shared = &browser.shared;
@@ -581,11 +598,17 @@ impl Server {
         let mut stats = ViewStats::new(id);
 
         let result = (|| -> std::io::Result<()> {
-            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?.with_xor(xor).with_imgcache(imgcache);
+            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?
+                .with_xor(xor, vdiff)
+                .with_imgcache(imgcache);
             w.raw(MAGIC)?;
-            if let Some(d) = down {
-                w.segments(d);
+            if dup {
+                if let Some(d) = down.clone() {
+                    w.segments(d);
+                }
             }
+            let audio_down = if qaudio { down } else { None };
+            let mut audio_seq = 0u32;
             let access = serde_json::json!({"t": "access", "access": grant.level.name(), "profile": browser.config().profile_id});
             w.raw(&frame(KIND_EVENT, access.to_string().as_bytes()))?;
             // The client renders nothing between "replay" and "live": the
@@ -792,6 +815,14 @@ impl Server {
                     }
                 }
                 for f in &media {
+                    if f.len() > 5 && f[0] == KIND_AUDIO {
+                        if let Some(d) = &audio_down {
+                            if d.send_audio(audio_seq, &f[5..]) {
+                                audio_seq = audio_seq.wrapping_add(1);
+                                continue;
+                            }
+                        }
+                    }
                     w.raw(f)?;
                 }
                 if !live_sent {
@@ -1134,6 +1165,8 @@ struct ViewWriter<W: Write> {
     out: Option<W>,
     /// The viewer takes `KIND_RECORD_XOR`: the records it has.
     xor: Option<facet_proto::xor::History>,
+    /// Also allow variable-length `KIND_RECORD_VDIFF` frames.
+    vdiff: bool,
     /// The viewer takes `KIND_IMAGE_REF`: the image hashes it has.
     imgcache: Option<ImgCache>,
     /// Copies of small segments as datagrams (see `facet_proto::dup`).
@@ -1188,7 +1221,7 @@ impl Segmenter {
 
 impl<W: Write> ViewWriter<W> {
     fn new(w: W) -> std::io::Result<Self> {
-        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None, imgcache: None, seg: None })
+        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None, vdiff: false, imgcache: None, seg: None })
     }
 
     /// Counts segments from here on (after `MAGIC`), copying them to `down`
@@ -1211,9 +1244,10 @@ impl<W: Write> ViewWriter<W> {
         }
     }
 
-    /// Sends records as the XOR with a recent one where that pays.
-    fn with_xor(mut self, on: bool) -> Self {
-        self.xor = on.then(Default::default);
+    /// Sends records as the XOR (or variable-length diff) with a recent one where that pays.
+    fn with_xor(mut self, on: bool, vdiff: bool) -> Self {
+        self.xor = (on || vdiff).then(Default::default);
+        self.vdiff = vdiff;
         self
     }
 
@@ -1223,8 +1257,8 @@ impl<W: Write> ViewWriter<W> {
         self
     }
 
-    /// Writes one log frame: a record possibly as `KIND_RECORD_XOR`, or a
-    /// repeated image as `KIND_IMAGE_REF`.
+    /// Writes one log frame: a record possibly as `KIND_RECORD_XOR` or
+    /// `KIND_RECORD_VDIFF`, or a repeated image as `KIND_IMAGE_REF`.
     fn frame(&mut self, f: &[u8]) -> std::io::Result<()> {
         if let Some(cache) = &mut self.imgcache {
             if f.len() > 13 && f[0] == KIND_IMAGE {
@@ -1241,13 +1275,19 @@ impl<W: Write> ViewWriter<W> {
         }
         if let Some(h) = &mut self.xor {
             if f.len() >= 5 && f[0] == KIND_RECORD {
-                if let Some((back, x)) = h.encode(&f[5..]) {
-                    let mut out = Vec::with_capacity(x.len() + 6);
-                    out.push(KIND_RECORD_XOR);
-                    out.extend_from_slice(&(x.len() as u32 + 1).to_le_bytes());
-                    out.push(back);
-                    out.extend_from_slice(&x);
-                    return self.raw(&out);
+                match h.encode_best(&f[5..], self.vdiff) {
+                    Some(facet_proto::xor::Encoded::Xor(back, x)) => {
+                        let mut out = Vec::with_capacity(x.len() + 6);
+                        out.push(KIND_RECORD_XOR);
+                        out.extend_from_slice(&(x.len() as u32 + 1).to_le_bytes());
+                        out.push(back);
+                        out.extend_from_slice(&x);
+                        return self.raw(&out);
+                    }
+                    Some(facet_proto::xor::Encoded::Vdiff(v)) => {
+                        return self.raw(&frame(KIND_RECORD_VDIFF, &v));
+                    }
+                    None => {}
                 }
             }
         }

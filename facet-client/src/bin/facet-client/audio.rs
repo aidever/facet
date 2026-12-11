@@ -57,7 +57,7 @@ impl Default for Buffer {
 }
 
 pub struct Audio {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<(Option<u32>, Vec<u8>)>,
     muted: Arc<AtomicBool>,
 }
 
@@ -79,7 +79,13 @@ impl Audio {
 
     /// Queues one Opus packet (dropped if the player is far behind).
     pub fn push(&self, packet: Vec<u8>) {
-        let _ = self.tx.try_send(packet);
+        let _ = self.tx.try_send((None, packet));
+    }
+
+    /// Queues one sequenced Opus packet from QUIC datagrams (enables Opus
+    /// in-band FEC and packet-loss concealment on sequence gaps).
+    pub fn push_seq(&self, seq: u32, packet: Vec<u8>) {
+        let _ = self.tx.try_send((Some(seq), packet));
     }
 
     /// Toggles local client-side mute and returns the new muted state.
@@ -94,7 +100,7 @@ impl Audio {
     }
 }
 
-fn run(rx: Receiver<Vec<u8>>, muted: Arc<AtomicBool>) -> Result<(), String> {
+fn run(rx: Receiver<(Option<u32>, Vec<u8>)>, muted: Arc<AtomicBool>) -> Result<(), String> {
     let mut decoder = opus::Decoder::new(AUDIO_RATE, opus::Channels::Stereo).map_err(|e| format!("opus: {e}"))?;
     let mut pcm = vec![0i16; AUDIO_FRAME * AUDIO_CHANNELS * 6];
     let buffer = Arc::new(Mutex::new(Buffer::default()));
@@ -105,7 +111,8 @@ fn run(rx: Receiver<Vec<u8>>, muted: Arc<AtomicBool>) -> Result<(), String> {
     let mut reported = false;
     // Logged every 10 s while sound arrives: packets and peak level.
     let (mut packets, mut peak, mut since) = (0u32, 0u16, Instant::now());
-    while let Ok(p) = rx.recv() {
+    let mut last_seq: Option<u32> = None;
+    while let Ok((seq, p)) = rx.recv() {
         if packets == 0 {
             since = Instant::now();
         }
@@ -135,6 +142,31 @@ fn run(rx: Receiver<Vec<u8>>, muted: Arc<AtomicBool>) -> Result<(), String> {
                 }
             }
         }
+        // Sequenced QUIC audio: drop late/duplicate packets and recover lost
+        // frames via Opus PLC + in-band FEC before decoding the current packet.
+        let mut recovered: Vec<f32> = Vec::new();
+        if let Some(s) = seq {
+            if let Some(prev) = last_seq {
+                let diff = s.wrapping_sub(prev) as i32;
+                if diff <= 0 {
+                    continue;
+                }
+                let gap = (diff - 1) as u32;
+                if gap >= 1 && gap <= 4 {
+                    for _ in 0..(gap - 1) {
+                        if let Ok(n) = decoder.decode(&[], &mut pcm[..AUDIO_FRAME * AUDIO_CHANNELS], false) {
+                            recovered.extend(pcm[..n * AUDIO_CHANNELS].iter().map(|&v| v as f32 / 32768.0));
+                        }
+                    }
+                    if let Ok(n) = decoder.decode(&p, &mut pcm[..AUDIO_FRAME * AUDIO_CHANNELS], true) {
+                        recovered.extend(pcm[..n * AUDIO_CHANNELS].iter().map(|&v| v as f32 / 32768.0));
+                    }
+                }
+            }
+            last_seq = Some(s);
+        } else {
+            last_seq = None;
+        }
         let n = match decoder.decode(&p, &mut pcm, false) {
             Ok(n) => n,
             Err(e) => {
@@ -144,6 +176,9 @@ fn run(rx: Receiver<Vec<u8>>, muted: Arc<AtomicBool>) -> Result<(), String> {
         };
         peak = pcm[..n * AUDIO_CHANNELS].iter().fold(peak, |m, s| m.max(s.unsigned_abs()));
         let mut b = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if !recovered.is_empty() {
+            b.samples.extend(recovered);
+        }
         b.samples.extend(pcm[..n * AUDIO_CHANNELS].iter().map(|&s| s as f32 / 32768.0));
         let frames = b.samples.len() / AUDIO_CHANNELS;
         if frames > MAX_FRAMES {
