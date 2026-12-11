@@ -10,6 +10,7 @@
 //! zero-dependency overlays even in fullscreen or before the first frame.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use facet::Overlay;
@@ -38,6 +39,30 @@ struct Toast {
     until: Instant,
 }
 
+/// Action triggered by clicking a button on an interactive HUD widget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HudAction {
+    OpenDownload(PathBuf),
+    RevealDownload(PathBuf),
+    DismissDownload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadBtn {
+    Open,
+    Folder,
+    Close,
+}
+
+struct DownloadCard {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    until: Instant,
+    /// Clickable button hit rects in window physical pixels: `(btn, x, y, w, h)`.
+    buttons: Vec<(DownloadBtn, i32, i32, u32, u32)>,
+}
+
 /// Snapshot of live client telemetry for the diagnostics HUD.
 #[derive(Clone, Debug, Default)]
 pub struct Telemetry {
@@ -58,11 +83,14 @@ pub struct Telemetry {
     pub dup_wins: u64,
 }
 
-/// Manages HUD state (toast lifetime, FPS counter, latency sparkline) and
-/// builds window-space `facet::Overlay` layers on demand.
+/// Manages HUD state (toast lifetime, FPS counter, latency sparkline,
+/// interactive download card) and builds window-space `facet::Overlay` layers.
 pub struct Hud {
     pub visible: bool,
     toast: Option<Toast>,
+    download: Option<DownloadCard>,
+    last_download: Option<PathBuf>,
+    hovered: Option<DownloadBtn>,
     frame_times: VecDeque<Instant>,
     samples_ms: VecDeque<u32>,
     last_render: Option<Instant>,
@@ -76,6 +104,9 @@ impl Default for Hud {
         Hud {
             visible: false,
             toast: None,
+            download: None,
+            last_download: None,
+            hovered: None,
             frame_times: VecDeque::with_capacity(128),
             samples_ms: VecDeque::with_capacity(MAX_SAMPLES),
             last_render: None,
@@ -86,6 +117,60 @@ impl Default for Hud {
 impl Hud {
     pub fn show_toast(&mut self, text: impl Into<String>, tone: Tone, dur: Duration) {
         self.toast = Some(Toast { text: text.into(), tone, until: Instant::now() + dur });
+    }
+
+    /// Shows an interactive download-complete card at the bottom-right with
+    /// clickable `[Open]` and `[Folder]` buttons.
+    pub fn show_download(&mut self, path: PathBuf, size: u64) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.last_download = Some(path.clone());
+        self.download = Some(DownloadCard {
+            path,
+            name,
+            size,
+            until: Instant::now() + Duration::from_secs(12),
+            buttons: Vec::new(),
+        });
+        self.hovered = None;
+    }
+
+    pub fn dismiss_download(&mut self) {
+        self.download = None;
+        self.hovered = None;
+    }
+
+    pub fn last_download(&self) -> Option<&Path> {
+        self.last_download.as_deref()
+    }
+
+    /// Updates button hover state from window physical cursor coordinates.
+    /// Returns `(is_over_button, state_changed)`.
+    pub fn hover(&mut self, x: f64, y: f64) -> (bool, bool) {
+        let next = self.button_at(x, y);
+        let changed = next != self.hovered;
+        self.hovered = next;
+        (next.is_some(), changed)
+    }
+
+    /// Returns an action if `(x, y)` (window physical pixels) clicked an
+    /// interactive HUD button.
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<HudAction> {
+        let btn = self.button_at(x, y)?;
+        let dl = self.download.as_ref()?;
+        Some(match btn {
+            DownloadBtn::Open => HudAction::OpenDownload(dl.path.clone()),
+            DownloadBtn::Folder => HudAction::RevealDownload(dl.path.clone()),
+            DownloadBtn::Close => HudAction::DismissDownload,
+        })
+    }
+
+    fn button_at(&self, x: f64, y: f64) -> Option<DownloadBtn> {
+        let dl = self.download.as_ref()?;
+        let (xi, yi) = (x.round() as i32, y.round() as i32);
+        dl.buttons
+            .iter()
+            .find(|&&(_, bx, by, bw, bh)| xi >= bx && xi < bx + bw as i32 && yi >= by && yi < by + bh as i32)
+            .map(|&(b, ..)| b)
     }
 
     pub fn toggle_stats(&mut self) -> bool {
@@ -115,28 +200,52 @@ impl Hud {
         self.samples_ms.push_back(ms);
     }
 
-    /// Next deadline when the HUD needs a redraw (for toast expiration/fade).
+    /// Next deadline when the HUD needs a redraw (for toast / download card expiration).
     pub fn next_deadline(&self) -> Option<Instant> {
-        let t = self.toast.as_ref()?;
         let now = Instant::now();
-        if now >= t.until {
-            return Some(now);
+        let mut best: Option<Instant> = None;
+        let mut push = |d: Instant| {
+            best = Some(match best {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+        if let Some(t) = &self.toast {
+            if now >= t.until {
+                push(now);
+            } else {
+                let fade_start = t.until.checked_sub(TOAST_FADE).unwrap_or(t.until);
+                push(if now >= fade_start { now + Duration::from_millis(25) } else { fade_start });
+            }
         }
-        let fade_start = t.until.checked_sub(TOAST_FADE).unwrap_or(t.until);
-        if now >= fade_start {
-            Some(now + Duration::from_millis(25))
-        } else {
-            Some(fade_start)
+        if let Some(dl) = &self.download {
+            if now >= dl.until {
+                push(now);
+            } else {
+                let fade_start = dl.until.checked_sub(TOAST_FADE).unwrap_or(dl.until);
+                push(if now >= fade_start { now + Duration::from_millis(25) } else { fade_start });
+            }
         }
+        best
     }
 
-    /// Expires finished toasts; returns true if state changed.
+    /// Expires finished toasts and download cards; returns true if state changed.
     pub fn expire(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         if self.toast.as_ref().is_some_and(|t| now >= t.until) {
             self.toast = None;
-            return true;
+            changed = true;
+        } else if self.toast.as_ref().is_some_and(|t| t.until.saturating_duration_since(now) <= TOAST_FADE) {
+            changed = true;
         }
-        self.toast.as_ref().is_some_and(|t| t.until.saturating_duration_since(now) <= TOAST_FADE)
+        if self.download.as_ref().is_some_and(|d| now >= d.until) {
+            self.download = None;
+            self.hovered = None;
+            changed = true;
+        } else if self.download.as_ref().is_some_and(|d| d.until.saturating_duration_since(now) <= TOAST_FADE) {
+            changed = true;
+        }
+        changed
     }
 
     /// Builds window-space overlays for the current state and window size.
@@ -148,7 +257,7 @@ impl Hud {
             return Vec::new();
         }
         let s = (dpr.round() as u32).clamp(1, 3);
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
 
         // 1. Connecting / Loading / Reconnecting card or top banner.
         if !info.has_frame {
@@ -177,6 +286,24 @@ impl Hud {
         // 3. Performance & latency diagnostics HUD (top-right).
         if self.visible {
             out.push(render_stats_panel(win_w, s, info, &self.samples_ms));
+        }
+
+        // 4. Interactive download complete card (bottom-right) with clickable Open / Folder / X.
+        let hovered = self.hovered;
+        if let Some(dl) = &mut self.download {
+            let rem = dl.until.saturating_duration_since(now);
+            let alpha = if rem < TOAST_FADE {
+                (rem.as_secs_f32() / TOAST_FADE.as_secs_f32()).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if alpha > 0.02 {
+                let (ov, buttons) = render_download_card(win_w, win_h, s, &dl.name, dl.size, hovered, alpha);
+                dl.buttons = buttons;
+                out.push(ov);
+            } else {
+                dl.buttons.clear();
+            }
         }
 
         out
@@ -325,6 +452,93 @@ fn render_stats_panel(win_w: u32, s: u32, info: &Telemetry, samples: &VecDeque<u
 
     let x = win_w.saturating_sub(w + 16 * scale) as i32;
     c.into_overlay(x, (16 * scale) as i32)
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else if bytes >= 1 << 10 {
+        format!("{:.0} KB", bytes as f64 / (1u64 << 10) as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_download_card(
+    win_w: u32,
+    win_h: u32,
+    s: u32,
+    name: &str,
+    size: u64,
+    hovered: Option<DownloadBtn>,
+    alpha: f32,
+) -> (Overlay, Vec<(DownloadBtn, i32, i32, u32, u32)>) {
+    let scale = s.max(1);
+    let w = (296 * scale).min(win_w.saturating_sub(24));
+    let h = (82 * scale).min(win_h.saturating_sub(24));
+    let mut c = Canvas::new(w, h);
+    let bg_a = (234.0 * alpha).round() as u8;
+    let bd_a = (44.0 * alpha).round() as u8;
+    let fg_a = (255.0 * alpha).round() as u8;
+    let sub_a = (195.0 * alpha).round() as u8;
+
+    c.rounded_rect(0, 0, w, h, 10 * scale, (18, 21, 28, bg_a), Some((255, 255, 255, bd_a)));
+    let pad = 12 * scale;
+    let dot_r = 4 * scale;
+    let (dr, dg, db) = Tone::Good.rgb();
+    c.circle(pad + dot_r, pad + 7 * scale, dot_r, (dr, dg, db, fg_a));
+
+    let clean_name = sanitize_ascii(name, 26);
+    let title = if clean_name.trim().is_empty() { "File saved".to_string() } else { clean_name };
+    c.text(pad + 14 * scale, pad + 2 * scale, &title, scale * 2, (241, 245, 249, fg_a));
+
+    let sub = format!("Saved  {}  (Alt+O / Alt+F)", fmt_bytes(size));
+    c.text(pad, pad + 22 * scale, &sub, scale, (148, 163, 184, sub_a));
+
+    // Close button [X] at top-right of card
+    let close_sz = 18 * scale;
+    let close_x = w.saturating_sub(pad + close_sz);
+    let close_y = pad;
+    let close_bg = if hovered == Some(DownloadBtn::Close) { (255, 255, 255, (48.0 * alpha).round() as u8) } else { (255, 255, 255, (14.0 * alpha).round() as u8) };
+    c.rounded_rect(close_x, close_y, close_sz, close_sz, 4 * scale, close_bg, None);
+    c.text(close_x + 6 * scale, close_y + 5 * scale, "X", scale, (203, 213, 225, fg_a));
+
+    // Action buttons: [Open] and [Folder]
+    let btn_y = pad + 40 * scale;
+    let btn_h = 24 * scale;
+    let open_w = 78 * scale;
+    let folder_w = 92 * scale;
+    let gap = 8 * scale;
+
+    let open_bg = if hovered == Some(DownloadBtn::Open) {
+        (59, 130, 246, fg_a)
+    } else {
+        (37, 99, 235, (235.0 * alpha).round() as u8)
+    };
+    c.rounded_rect(pad, btn_y, open_w, btn_h, 6 * scale, open_bg, None);
+    let open_tw = text_width("Open", scale * 2);
+    c.text(pad + open_w.saturating_sub(open_tw) / 2, btn_y + 5 * scale, "Open", scale * 2, (255, 255, 255, fg_a));
+
+    let fx = pad + open_w + gap;
+    let folder_bg = if hovered == Some(DownloadBtn::Folder) {
+        (255, 255, 255, (52.0 * alpha).round() as u8)
+    } else {
+        (255, 255, 255, (24.0 * alpha).round() as u8)
+    };
+    c.rounded_rect(fx, btn_y, folder_w, btn_h, 6 * scale, folder_bg, Some((255, 255, 255, bd_a)));
+    let folder_tw = text_width("Folder", scale * 2);
+    c.text(fx + folder_w.saturating_sub(folder_tw) / 2, btn_y + 5 * scale, "Folder", scale * 2, (226, 232, 240, fg_a));
+
+    let ox = win_w.saturating_sub(w + 16 * scale) as i32;
+    let oy = win_h.saturating_sub(h + 16 * scale) as i32;
+    let buttons = vec![
+        (DownloadBtn::Open, ox + pad as i32, oy + btn_y as i32, open_w, btn_h),
+        (DownloadBtn::Folder, ox + fx as i32, oy + btn_y as i32, folder_w, btn_h),
+        (DownloadBtn::Close, ox + close_x as i32, oy + close_y as i32, close_sz, close_sz),
+    ];
+    (c.into_overlay(ox, oy), buttons)
 }
 
 fn latency_color(ms: Option<u32>) -> (u8, u8, u8, u8) {
@@ -640,5 +854,23 @@ mod tests {
         let layers = hud.render(1280, 720, 1.0, &info);
         assert_eq!(layers.len(), 1);
         assert!(layers[0].x > 0 && layers[0].y > 0);
+    }
+
+    #[test]
+    fn download_card_hit_test_triggers_actions() {
+        let mut hud = Hud::default();
+        let path = PathBuf::from("/tmp/report.pdf");
+        hud.show_download(path.clone(), 2_500_000);
+        let info = Telemetry { has_frame: true, ..Default::default() };
+        let layers = hud.render(1280, 720, 1.0, &info);
+        assert_eq!(layers.len(), 1);
+        let btns = hud.download.as_ref().unwrap().buttons.clone();
+        assert_eq!(btns.len(), 3);
+        let (_, ox, oy, ow, oh) = btns[0];
+        assert_eq!(hud.hit_test((ox + ow as i32 / 2) as f64, (oy + oh as i32 / 2) as f64), Some(HudAction::OpenDownload(path.clone())));
+        let (_, fx, fy, fw, fh) = btns[1];
+        assert_eq!(hud.hit_test((fx + fw as i32 / 2) as f64, (fy + fh as i32 / 2) as f64), Some(HudAction::RevealDownload(path)));
+        let (_, cx, cy, cw, ch) = btns[2];
+        assert_eq!(hud.hit_test((cx + cw as i32 / 2) as f64, (cy + ch as i32 / 2) as f64), Some(HudAction::DismissDownload));
     }
 }

@@ -31,6 +31,7 @@ mod fontcache;
 mod headless;
 mod hud;
 mod imgcache;
+mod local_os;
 mod net;
 mod predict;
 mod video;
@@ -251,8 +252,11 @@ enum UserEvent {
     Caret(Option<(f64, f64, f64, f64)>, Option<predict::Style>, Option<predict::Line>),
     Pick(serde_json::Value),
     Fullscreen(bool),
-    DownloadProgress { name: String, received: u64, total: u64 },
-    Downloaded(PathBuf),
+    DownloadProgress { name: String, received: u64, total: u64, bps: u64 },
+    Downloaded { path: PathBuf, size: u64 },
+    UploadProgress { files: usize, sent: u64, total: u64 },
+    Notify { title: String, body: String },
+    ExternalUrl(String),
     /// Measured round trip (input -> server -> view stream), or None when
     /// unknown (disconnected).
     Latency(Option<Duration>),
@@ -916,6 +920,18 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                             let _ = proxy.send_event(UserEvent::Pick(v));
                                             continue;
                                         }
+                                        "notify" => {
+                                            let title = v["title"].as_str().unwrap_or("").to_owned();
+                                            let body = v["body"].as_str().unwrap_or("").to_owned();
+                                            let _ = proxy.send_event(UserEvent::Notify { title, body });
+                                            continue;
+                                        }
+                                        "external-url" => {
+                                            if let Some(url) = v["url"].as_str() {
+                                                let _ = proxy.send_event(UserEvent::ExternalUrl(url.to_owned()));
+                                            }
+                                            continue;
+                                        }
                                         "fullscreen" => {
                                             let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
                                             continue;
@@ -961,11 +977,11 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                 }
                                 KIND_FILE => {
                                     match downloads.handle(&payload) {
-                                        Some(files::DownloadEvent::Progress { name, received, total }) => {
-                                            let _ = proxy.send_event(UserEvent::DownloadProgress { name, received, total });
+                                        Some(files::DownloadEvent::Progress { name, received, total, bps }) => {
+                                            let _ = proxy.send_event(UserEvent::DownloadProgress { name, received, total, bps });
                                         }
-                                        Some(files::DownloadEvent::Done(path)) => {
-                                            let _ = proxy.send_event(UserEvent::Downloaded(path));
+                                        Some(files::DownloadEvent::Done { path, size }) => {
+                                            let _ = proxy.send_event(UserEvent::Downloaded { path, size });
                                         }
                                         None => {}
                                     }
@@ -1889,6 +1905,9 @@ struct App {
     minimized: bool,
     occluded: bool,
     last_vis: bool,
+    focused: bool,
+    /// True when the cursor is hovering an interactive HUD button.
+    hud_pointer: bool,
 }
 
 /// Minimum interval between consecutive `mm` events during rapid pointer
@@ -2285,7 +2304,12 @@ impl ApplicationHandler<UserEvent> for App {
                         Duration::from_secs(3),
                     );
                     self.sync_hud();
-                    thread::spawn(move || files::upload_dropped(outbox, files, x, y));
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        files::upload_dropped(outbox, files, x, y, move |count, sent, total| {
+                            let _ = proxy.send_event(UserEvent::UploadProgress { files: count, sent, total });
+                        });
+                    });
                 }
             } else {
                 push_deadline(due);
@@ -2510,7 +2534,13 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Pick(_) if self.input.view_only => {}
             UserEvent::Pick(req) => {
                 let outbox = self.input.outbox.clone();
-                thread::spawn(move || files::pick_and_upload(outbox, req));
+                let win = self.window.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    files::pick_and_upload(outbox, req, win, move |count, sent, total| {
+                        let _ = proxy.send_event(UserEvent::UploadProgress { files: count, sent, total });
+                    });
+                });
             }
             UserEvent::Fullscreen(on) => {
                 if on && window.fullscreen().is_none() {
@@ -2521,23 +2551,68 @@ impl ApplicationHandler<UserEvent> for App {
                     window.set_fullscreen(None);
                 }
             }
-            UserEvent::DownloadProgress { name, received, total } => {
+            UserEvent::UploadProgress { files, sent, total } => {
+                let done = total > 0 && sent >= total;
+                let msg = if done {
+                    format!("Uploaded {files} file{}", if files == 1 { "" } else { "s" })
+                } else if total > 0 {
+                    let pct = ((sent * 100) / total).min(100);
+                    format!("Uploading {files} file{} ({pct}%)", if files == 1 { "" } else { "s" })
+                } else {
+                    format!("Uploading {files} file{}", if files == 1 { "" } else { "s" })
+                };
+                self.hud.show_toast(
+                    msg.clone(),
+                    if done { hud::Tone::Good } else { hud::Tone::Info },
+                    Duration::from_secs(2),
+                );
+                self.status = if done { None } else { Some(msg) };
+                self.update_title();
+                self.sync_hud();
+            }
+            UserEvent::Notify { title, body } => {
+                local_os::notify(&title, &body);
+                if !self.focused {
+                    window.request_user_attention(Some(UserAttentionType::Informational));
+                }
+                let summary = if title.is_empty() { body } else if body.is_empty() { title } else { format!("{title}: {body}") };
+                self.hud.show_toast(summary, hud::Tone::Info, Duration::from_secs(4));
+                self.sync_hud();
+            }
+            UserEvent::ExternalUrl(url) => {
+                if !self.input.view_only && local_os::open_external_url(&url) {
+                    let scheme = url.split(':').next().unwrap_or("app");
+                    self.hud.show_toast(format!("Opening {scheme}: link locally"), hud::Tone::Info, Duration::from_secs(3));
+                    self.sync_hud();
+                }
+            }
+            UserEvent::DownloadProgress { name, received, total, bps } => {
+                let speed = if bps >= (1 << 20) {
+                    format!(" {:.1} MB/s", bps as f64 / (1u64 << 20) as f64)
+                } else if bps >= (1 << 10) {
+                    format!(" {:.0} KB/s", bps as f64 / (1u64 << 10) as f64)
+                } else {
+                    String::new()
+                };
                 let msg = if total > 0 {
                     let pct = ((received * 100) / total).min(100);
-                    format!("Downloading {name} ({pct}%)")
+                    format!("Downloading {name} ({pct}%{speed})")
                 } else {
-                    format!("Downloading {name} ({:.1} MB)", received as f64 / (1024.0 * 1024.0))
+                    format!("Downloading {name} ({:.1} MB{speed})", received as f64 / (1024.0 * 1024.0))
                 };
                 self.hud.show_toast(msg.clone(), hud::Tone::Info, Duration::from_secs(2));
                 self.status = Some(msg);
                 self.update_title();
                 self.sync_hud();
             }
-            UserEvent::Downloaded(path) => {
+            UserEvent::Downloaded { path, size } => {
                 log(&format!("downloaded {}", path.display()));
                 window.request_user_attention(Some(UserAttentionType::Informational));
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.hud.show_toast(format!("Downloaded {name}"), hud::Tone::Good, Duration::from_secs(4));
+                if !self.focused {
+                    local_os::notify("Facet Download Complete", &name);
+                }
+                self.hud.show_download(path, size);
                 self.status = Some(format!("downloaded {name}"));
                 self.update_title();
                 self.sync_hud();
@@ -2592,6 +2667,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => self.present(),
             WindowEvent::ModifiersChanged(m) => self.input.modifiers = m.state(),
             WindowEvent::Focused(focused) => {
+                self.focused = focused;
                 self.input.key_note(|| format!("window {}", if focused { "focused" } else { "lost focus" }));
                 if focused {
                     self.push_clipboard();
@@ -2605,6 +2681,31 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.pos = position;
+                let (over_hud, hud_changed) = self.hud.hover(position.x, position.y);
+                if over_hud != self.hud_pointer {
+                    self.hud_pointer = over_hud;
+                    if let Some(w) = &self.window {
+                        if over_hud {
+                            w.set_cursor_visible(true);
+                            w.set_cursor(CursorIcon::Pointer);
+                        } else {
+                            match self.last_cursor.and_then(cursor_icon) {
+                                Some(icon) => {
+                                    w.set_cursor_visible(true);
+                                    w.set_cursor(icon);
+                                }
+                                None if self.last_cursor == Some(34) => w.set_cursor_visible(false),
+                                None => {
+                                    w.set_cursor_visible(true);
+                                    w.set_cursor(CursorIcon::Default);
+                                }
+                            }
+                        }
+                    }
+                }
+                if hud_changed {
+                    self.sync_hud();
+                }
                 if self.select_drag.is_some() && (self.input.buttons & 1) != 0 {
                     self.update_selection_preview(position);
                 }
@@ -2619,6 +2720,27 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let pos = self.input.pos;
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    if let Some(action) = self.hud.hit_test(pos.x, pos.y) {
+                        match action {
+                            hud::HudAction::OpenDownload(path) => {
+                                local_os::open_file(&path);
+                                self.hud.dismiss_download();
+                            }
+                            hud::HudAction::RevealDownload(path) => {
+                                local_os::reveal_in_folder(&path);
+                                self.hud.dismiss_download();
+                            }
+                            hud::HudAction::DismissDownload => {
+                                self.hud.dismiss_download();
+                            }
+                        }
+                        self.hud_pointer = false;
+                        self.sync_hud();
+                        return;
+                    }
+                }
                 self.flush_mouse_move();
                 if state == ElementState::Pressed {
                     self.typing.unknown(None);
@@ -2725,7 +2847,7 @@ impl ApplicationHandler<UserEvent> for App {
                             && if MAC { self.input.modifiers.super_key() } else { self.input.modifiers.control_key() }
                             && matches!(
                                 dom_code(event.physical_key).as_str(),
-                                "KeyH" | "KeyM" | "KeyS" | "KeyR"
+                                "KeyH" | "KeyM" | "KeyS" | "KeyR" | "KeyO" | "KeyF"
                             ))) =>
             {
                 if event.state != ElementState::Pressed || event.repeat {
@@ -2773,6 +2895,26 @@ impl ApplicationHandler<UserEvent> for App {
                         self.hud.show_toast("Reconnecting...", hud::Tone::Info, Duration::from_secs(2));
                         self.sync_hud();
                         self.input.outbox.set(None);
+                    }
+                    "KeyO" => {
+                        if let Some(path) = self.hud.last_download().map(PathBuf::from) {
+                            local_os::open_file(&path);
+                            self.hud.dismiss_download();
+                            self.sync_hud();
+                        } else {
+                            self.hud.show_toast("No downloaded file yet", hud::Tone::Info, Duration::from_secs(2));
+                            self.sync_hud();
+                        }
+                    }
+                    "KeyF" => {
+                        if let Some(path) = self.hud.last_download().map(PathBuf::from) {
+                            local_os::reveal_in_folder(&path);
+                            self.hud.dismiss_download();
+                            self.sync_hud();
+                        } else {
+                            self.hud.show_toast("No downloaded file yet", hud::Tone::Info, Duration::from_secs(2));
+                            self.sync_hud();
+                        }
                     }
                     _ => el.exit(), // Cmd+Q quits the client, not the remote browser
                 }
@@ -3427,6 +3569,8 @@ fn main() {
         minimized: false,
         occluded: false,
         last_vis: true,
+        focused: true,
+        hud_pointer: false,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.

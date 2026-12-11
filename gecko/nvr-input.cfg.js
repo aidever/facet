@@ -322,7 +322,20 @@ addMessageListener("FacetDrop", msg => {
     target.dispatchEvent(new win.DragEvent("dragover", opts));
     target.dispatchEvent(new win.DragEvent("drop", opts));
   } catch (e) {}
-});`;
+});
+const EXT_SCHEMES = /^(mailto|tel|zoommtg|zoomus|tg|slack|vscode|vscode-insiders|cursor|feishu|lark|dingtalk|weixin|wechat|msteams|discord|obsidian|notion|spotify|figma):/i;
+addEventListener("click", e => {
+  try {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    let el = e.target;
+    while (el && el.tagName !== "A") el = el.parentElement;
+    if (!el || !el.href) return;
+    if (EXT_SCHEMES.test(el.href)) {
+      e.preventDefault();
+      sendAsyncMessage("FacetExternalUrl", { url: el.href });
+    }
+  } catch (err) {}
+}, true);`;
   let fontScript = false;
   function loadFontScript() {
     if (fontScript) {
@@ -340,6 +353,23 @@ addMessageListener("FacetDrop", msg => {
         caretChanged(caretWin, caretFocus);
       }
     });
+    Services.mm.addMessageListener("FacetExternalUrl", m => {
+      if (m.data && typeof m.data.url === "string") {
+        send({ t: "external-url", url: m.data.url });
+      }
+    });
+    // Forward web desktop notifications (Notification API) to the local client OS.
+    try {
+      Services.obs.addObserver({
+        observe(subject, topic) {
+          if (topic !== "alertshow" || !subject) return;
+          try {
+            const a = subject.QueryInterface(I.nsIAlertNotification);
+            send({ t: "notify", title: String(a.title || ""), body: String(a.text || "") });
+          } catch (e) {}
+        },
+      }, "alertshow");
+    } catch (e) {}
     Services.mm.loadFrameScript("data:application/javascript;charset=utf-8," + encodeURIComponent(FONT_SCRIPT), true);
   }
   function caretChanged(win, focused) {
@@ -743,8 +773,8 @@ addMessageListener("FacetDrop", msg => {
       this.mode = mode;
       this.window = (bc && bc.window) || null;
     },
-    isModeSupported(mode) {
-      return Promise.resolve(mode !== I.nsIFilePicker.modeGetFolder);
+    isModeSupported(_mode) {
+      return Promise.resolve(true);
     },
     appendFilters(mask) {
       for (const [bit, name, patterns] of FILTERS) {
@@ -827,7 +857,7 @@ addMessageListener("FacetDrop", msg => {
         Services.tm.dispatchToMainThread(() => finish(FP.returnOK));
         return;
       }
-      if (this.mode === FP.modeGetFolder || clients.size === 0) {
+      if (clients.size === 0) {
         Services.tm.dispatchToMainThread(() => finish(FP.returnCancel));
         return;
       }
@@ -853,6 +883,7 @@ addMessageListener("FacetDrop", msg => {
         id,
         title: this.title,
         multiple: this.mode === FP.modeOpenMultiple,
+        folder: this.mode === FP.modeGetFolder,
         filters: this.filters,
       });
     },
@@ -1076,9 +1107,10 @@ addMessageListener("FacetDrop", msg => {
       } else {
         openPopups.add(p);
       }
-      // Layout of a just-opened popup settles a tick later.
+      // Layout of a just-opened popup settles across the first few frames.
       reportPopups(false);
-      win.setTimeout(() => reportPopups(false), 50);
+      win.setTimeout(() => reportPopups(false), 16);
+      win.setTimeout(() => reportPopups(false), 80);
     };
     for (const type of ["popupshown", "popuphidden", "popuppositioned"]) {
       win.addEventListener(type, track, true);

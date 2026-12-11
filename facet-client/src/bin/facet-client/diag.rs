@@ -70,7 +70,17 @@ pub fn message_box(msg: &str) {
             .status();
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = msg;
+    {
+        let mut text = msg.to_owned();
+        if let Some(p) = log_path() {
+            text += &format!("\n\nLog: {}", p.display());
+        }
+        let _ = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Facet")
+            .set_description(&text)
+            .show();
+    }
 }
 
 #[cfg(windows)]
