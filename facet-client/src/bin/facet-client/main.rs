@@ -1104,6 +1104,7 @@ fn engine(
         let drain_budget = if catching_up { Duration::from_millis(50) } else { Duration::from_millis(4) };
         let deadline = Instant::now() + drain_budget;
         let mut urgent = false;
+        let mut pending_video: HashMap<u64, Arc<Vec<u8>>> = HashMap::new();
         while let Some(m) = msg.take() {
             match m {
                 EngineMsg::Record(rec) => {
@@ -1177,7 +1178,11 @@ fn engine(
                 EngineMsg::Font(id, data) => session.font(id, data),
                 EngineMsg::Video(planes) => {
                     video_in += 1;
-                    session.video(planes)
+                    // Coalesce bursty video frames in the same batch: only upload the latest
+                    // decoded plane per image key to avoid redundant GPU texture uploads.
+                    for (k, px) in planes {
+                        pending_video.insert(k, px);
+                    }
                 }
                 EngineMsg::Event(line) => {
                     let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
@@ -1257,6 +1262,9 @@ fn engine(
             if (!urgent || catching_up) && Instant::now() < deadline {
                 msg = rx.try_recv().ok();
             }
+        }
+        if !pending_video.is_empty() {
+            session.video(pending_video.drain().collect());
         }
         let main = session.main_doc();
         if let Some(main) = main {
@@ -1877,6 +1885,10 @@ struct App {
     /// dropdowns and context menus, enabling 0 ms local hover highlight.
     menu_items: Vec<(i32, i32, i32, i32)>,
     menu_hover_overlay: Option<facet::Overlay>,
+    /// Window visibility tracking (minimized / occluded -> pause server frame push).
+    minimized: bool,
+    occluded: bool,
+    last_vis: bool,
 }
 
 /// Minimum interval between consecutive `mm` events during rapid pointer
@@ -2121,6 +2133,17 @@ impl App {
         self.select_drag = None;
         if self.selection_overlay.take().is_some() {
             self.push_window_overlays();
+        }
+    }
+
+    /// Notifies the server when the window becomes hidden (minimized/occluded)
+    /// or visible again so background windows consume zero bandwidth/CPU.
+    fn sync_visibility(&mut self) {
+        let vis = !self.minimized && !self.occluded;
+        if vis != self.last_vis {
+            self.last_vis = vis;
+            self.input.outbox.send(&json!({"t": "vis", "on": vis}));
+            log(&format!("window visibility -> {}", if vis { "visible" } else { "hidden (paused)" }));
         }
     }
 
@@ -2538,6 +2561,8 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(size) => {
+                self.minimized = size.width == 0 || size.height == 0;
+                self.sync_visibility();
                 if let (Some(until), Some(w)) = (self.keep_maximized, &self.window) {
                     if Instant::now() < until && !w.is_maximized() {
                         self.keep_maximized = None;
@@ -2551,6 +2576,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                self.sync_visibility();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if self.hidpi {
@@ -2696,7 +2725,7 @@ impl ApplicationHandler<UserEvent> for App {
                             && if MAC { self.input.modifiers.super_key() } else { self.input.modifiers.control_key() }
                             && matches!(
                                 dom_code(event.physical_key).as_str(),
-                                "KeyH" | "KeyM" | "KeyS"
+                                "KeyH" | "KeyM" | "KeyS" | "KeyR"
                             ))) =>
             {
                 if event.state != ElementState::Pressed || event.repeat {
@@ -2739,6 +2768,12 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     "KeyS" => self.copy_screenshot(),
+                    "KeyR" => {
+                        log("manual reconnect requested (Ctrl/Cmd+Alt+R)");
+                        self.hud.show_toast("Reconnecting...", hud::Tone::Info, Duration::from_secs(2));
+                        self.sync_hud();
+                        self.input.outbox.set(None);
+                    }
                     _ => el.exit(), // Cmd+Q quits the client, not the remote browser
                 }
             }
@@ -3389,6 +3424,9 @@ fn main() {
         drop_at: None,
         menu_items: Vec::new(),
         menu_hover_overlay: None,
+        minimized: false,
+        occluded: false,
+        last_vis: true,
     };
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.

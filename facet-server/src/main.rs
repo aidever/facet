@@ -359,6 +359,9 @@ struct Session {
     echo: Option<Arc<browser::Echo>>,
     /// Its QUIC connection, for copies of the view stream.
     down: Arc<datagrams::Downlink>,
+    /// Whether the client window is currently visible (minimized/occluded
+    /// windows pause picture/video streaming and coalesce on wake).
+    visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A client session id from a hello (random, chosen by the client).
@@ -501,11 +504,17 @@ impl Server {
                 let mut drawn = None;
                 let mut echo = None;
                 let mut down: Option<Arc<datagrams::Downlink>> = None;
+                let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 if let Some(s) = &session {
                     drawn = cap("drawn").then(|| Arc::new(Drawn::default()));
                     echo = cap("echo").then(|| browser.watch_echo());
                     down = (cap("dup") || cap("qaudio")).then(Default::default);
-                    let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone(), down: down.clone().unwrap_or_default() });
+                    let entry = Arc::new(Session {
+                        drawn: drawn.clone(),
+                        echo: echo.clone(),
+                        down: down.clone().unwrap_or_default(),
+                        visible: visible.clone(),
+                    });
                     self.sessions.lock().unwrap().insert(s.clone(), entry);
                 }
                 let r = self.serve_view(
@@ -516,6 +525,7 @@ impl Server {
                     have_images,
                     drawn.map(Credit::new),
                     echo,
+                    visible,
                     cap("xor"),
                     cap("vdiff"),
                     cap("imgcache"),
@@ -580,6 +590,7 @@ impl Server {
         have_images: Vec<[u8; 16]>,
         mut credit: Option<Credit>,
         echo: Option<Arc<browser::Echo>>,
+        visible: Arc<std::sync::atomic::AtomicBool>,
         xor: bool,
         vdiff: bool,
         imgcache: bool,
@@ -692,15 +703,18 @@ impl Server {
                             return Ok(()); // the browser restarted; the client reconnects
                         }
                         let from = next;
-                        // Live, with enough on the way: pictures wait here,
+                        let is_visible = visible.load(Ordering::Relaxed);
+                        // Live, with enough on the way (or minimized/occluded):
+                        // pictures wait here and are coalesced into one delta on wake.
                         // EXCEPT when a new user-input echo is ready — allow a
                         // small +2 burst so clicks/keystrokes never stall behind
                         // an animation's credit window on high-RTT links.
-                        let has_echo = echo.as_ref().is_some_and(|e| e.reflected.load(Ordering::SeqCst) > echo_sent);
+                        let has_echo = is_visible && echo.as_ref().is_some_and(|e| e.reflected.load(Ordering::SeqCst) > echo_sent);
                         let limit = credit.as_mut().map(|c| c.limit(rtt));
                         let eff_limit = limit.map(|l| if has_echo { l + 2 } else { l });
                         let held = live_sent
-                            && credit.as_ref().zip(eff_limit).is_some_and(|(c, limit)| sent_records.saturating_sub(c.drawn()) >= limit);
+                            && (!is_visible
+                                || credit.as_ref().zip(eff_limit).is_some_and(|(c, limit)| sent_records.saturating_sub(c.drawn()) >= limit));
                         stats.credit = limit;
                         if !held {
                             match hub.read_from(next, &mut log) {
@@ -725,7 +739,12 @@ impl Server {
                                 }
                             }
                             media.extend(v.live.drain(..));
-                            media.extend(v.video.drain(..));
+                            if is_visible {
+                                media.extend(v.video.drain(..));
+                            } else {
+                                v.video.clear();
+                                v.video_synced.clear();
+                            }
                         }
                         if !log.is_empty() || !first.is_empty() || !media.is_empty() || (!carry.is_empty() && !held) {
                             lag = if carry.is_empty() { hub.lag(from) } else { Some(COALESCE_AFTER) };
@@ -925,9 +944,19 @@ impl Server {
             };
             match v["t"].as_str() {
                 None => {}
-                // Watch-only tokens: latency probes, keyframes, drawn reports only.
-                Some(t) if level == Level::View && !matches!(t, "ping" | "keyframe" | "drawn") => {}
+                // Watch-only tokens: latency probes, keyframes, drawn, visibility only.
+                Some(t) if level == Level::View && !matches!(t, "ping" | "keyframe" | "drawn" | "vis") => {}
                 Some("drawn") => self.note_drawn(session.as_deref(), &v, browser),
+                Some("vis") => {
+                    let on = v["on"].as_bool().unwrap_or(true);
+                    if let Some(vis) = session.as_deref().and_then(|s| self.sessions.lock().unwrap().get(s)?.visible.clone().into()) {
+                        let was = vis.swap(on, Ordering::Relaxed);
+                        if on && !was {
+                            browser.shared.want_keyframe.store(true, Ordering::Relaxed);
+                            browser.shared.notify();
+                        }
+                    }
+                }
                 Some("ping") => {
                     // Latency probe: answered on the view stream ahead of
                     // the pictures still to be sent.

@@ -26,8 +26,13 @@ use std::time::{Duration, Instant};
 const LOWAT: i32 = 128 << 10;
 /// Receive buffer towards the server (what the relay may hold from it).
 const UPSTREAM_RCVBUF: i32 = 256 << 10;
+/// Kernel UDP socket buffer (4 MiB) so QUIC bursts + XOR FEC fragments never
+/// drop in the relay's socket queue.
+const UDP_BUF: i32 = 4 << 20;
 /// A UDP mapping without traffic for this long goes away.
 const UDP_IDLE: Duration = Duration::from_secs(60);
+/// Upstream DNS cache TTL so new TCP/UDP mappings don't stall on resolution.
+const DNS_TTL: Duration = Duration::from_secs(60);
 
 fn usage() -> ! {
     eprintln!("usage: facet-relay --listen ADDR:PORT --to SERVER:PORT");
@@ -53,6 +58,8 @@ fn main() {
         eprintln!("facet-relay: listen on {listen} (UDP): {e}");
         std::process::exit(1)
     });
+    sock::set_int(&udp, libc::SOL_SOCKET, libc::SO_RCVBUF, UDP_BUF);
+    sock::set_int(&udp, libc::SOL_SOCKET, libc::SO_SNDBUF, UDP_BUF);
     eprintln!("facet-relay: {listen} (TCP and UDP) -> {to}");
     let to2 = to.clone();
     thread::spawn(move || udp_relay(udp, &to2));
@@ -68,7 +75,16 @@ fn main() {
 }
 
 fn resolve(to: &str) -> std::io::Result<SocketAddr> {
-    to.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other(format!("{to} has no address")))
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, (SocketAddr, Instant)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&(addr, at)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(to) {
+        if at.elapsed() < DNS_TTL {
+            return Ok(addr);
+        }
+    }
+    let addr = to.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other(format!("{to} has no address")))?;
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(to.to_owned(), (addr, Instant::now()));
+    Ok(addr)
 }
 
 fn tcp_relay(client: TcpStream, to: &str) -> std::io::Result<()> {
@@ -95,7 +111,7 @@ fn connect_small(addr: SocketAddr) -> std::io::Result<TcpStream> {
 
 /// Copies until `from` ends; writes only when `to` has room.
 fn pipe(mut from: TcpStream, mut to: TcpStream) {
-    let mut buf = vec![0u8; 16 << 10];
+    let mut buf = vec![0u8; 64 << 10];
     loop {
         let n = match from.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -148,6 +164,8 @@ fn udp_relay(udp: UdpSocket, to: &str) {
 fn new_mapping(to: &str) -> std::io::Result<UdpSocket> {
     let addr = resolve(to)?;
     let s = UdpSocket::bind(if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
+    sock::set_int(&s, libc::SOL_SOCKET, libc::SO_RCVBUF, UDP_BUF);
+    sock::set_int(&s, libc::SOL_SOCKET, libc::SO_SNDBUF, UDP_BUF);
     s.connect(addr)?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     Ok(s)

@@ -34,11 +34,11 @@ pub fn is_fast(t: &str) -> bool {
 }
 
 /// Messages a datagram event must not overtake: everything the server acts
-/// on except fast events and reports (pings, drawn, keyframe requests).
+/// on except fast events and reports (pings, drawn, keyframe, visibility).
 pub fn is_barrier(t: Option<&str>, numbered: bool) -> bool {
     match t {
         None => false,
-        Some("drawn" | "ping" | "keyframe") => false,
+        Some("drawn" | "ping" | "keyframe" | "vis") => false,
         Some(t) => !(numbered && is_fast(t)),
     }
 }
