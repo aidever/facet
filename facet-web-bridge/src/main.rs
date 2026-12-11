@@ -18,8 +18,16 @@ mod session;
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
 
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -117,12 +125,32 @@ fn main() {
         eprintln!("facet-web-bridge: failed to bind {listen}: {e}");
         std::process::exit(1);
     }));
+    // Graceful shutdown on SIGTERM / SIGINT: unblock the HTTP accept loop so
+    // `mgr.shutdown_all()` cleans up all Xvfb/PulseAudio/facet-client/Selkies
+    // process groups before exiting.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+    {
+        let srv = Arc::clone(&server);
+        let _ = thread::Builder::new().name("bridge-signal".into()).spawn(move || {
+            while !SHUTDOWN.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("[facet-web-bridge] shutdown signal received; stopping sessions");
+            srv.unblock();
+        });
+    }
     eprintln!(
         "[facet-web-bridge] listening on http://{listen} (max_sessions={max_sessions}, idle_timeout={idle_timeout}s)"
     );
 
     let token = Arc::new(token);
     for req in server.incoming_requests() {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
         let mgr = Arc::clone(&mgr);
         let token = Arc::clone(&token);
         thread::spawn(move || handle_request(req, &mgr, token.as_deref()));

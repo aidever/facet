@@ -42,6 +42,10 @@ pub fn find_binary() -> Option<PathBuf> {
 /// if given.
 pub fn spawn(binary: &std::path::Path, link: &Link, opts: &ViewerOptions, title: &str, log: Option<&std::path::Path>) -> std::io::Result<Child> {
     let yn = |b: bool| if b { "yes" } else { "no" };
+    let gpu = match opts.gpu.as_str() {
+        "on" | "off" => opts.gpu.as_str(),
+        _ => "auto",
+    };
     let mut c = Command::new(binary);
     c.env("FACET_LINK", link.to_url())
         .arg("--title")
@@ -52,6 +56,7 @@ pub fn spawn(binary: &std::path::Path, link: &Link, opts: &ViewerOptions, title:
         .args(["--set", &format!("clipboard={}", yn(opts.clipboard))])
         .args(["--set", &format!("fullscreen={}", yn(opts.fullscreen))])
         .args(["--set", &format!("latency={}", yn(opts.latency))])
+        .args(["--set", &format!("gpu={gpu}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

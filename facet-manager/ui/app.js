@@ -398,6 +398,7 @@ function applyTheme(t) {
   const b = $("#theme-toggle");
   b.replaceChildren(icon(THEME_ICON[t]));
   b.title = "外观：" + THEME_NAME[t];
+  if (typeof Charts !== "undefined" && Charts.invalidateTheme) Charts.invalidateTheme();
   if (state.page === "servers") setTimeout(drawCharts, 50);
 }
 async function setTheme(t) {
@@ -676,10 +677,15 @@ function selectServer(id) {
 
 let pollTimer = null;
 let polling = false;
+let pollTick = null;
 function stopPoll() {
   clearInterval(pollTimer);
   pollTimer = null;
+  pollTick = null;
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && pollTick) pollTick();
+});
 
 async function renderServerDetail() {
   stopPoll();
@@ -721,7 +727,7 @@ async function renderServerDetail() {
   pane.replaceChildren(detailHead(s, info), tiles, bpanel, charts, host);
   state.stats = null;
   const tick = async () => {
-    if (polling || state.current !== id || state.page !== "servers") return;
+    if (document.hidden || polling || state.current !== id || state.page !== "servers") return;
     polling = true;
     try {
       const st = await api("GET", `/servers/${id}/stats`);
@@ -748,6 +754,7 @@ async function renderServerDetail() {
       polling = false;
     }
   };
+  pollTick = tick;
   tick();
   pollTimer = setInterval(tick, 1000);
 }
@@ -780,7 +787,14 @@ function drawCharts() {
     { color: "--c1", fill: true, value: x => x.rtt_ms },
   ] });
 }
-window.addEventListener("resize", () => state.page === "servers" && drawCharts());
+let resizeRaf = 0;
+window.addEventListener("resize", () => {
+  if (state.page !== "servers" || resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    if (state.page === "servers") drawCharts();
+  });
+});
 
 function tile(ic, k, v, s, frac) {
   return h("div", { class: "tile" }, h("div", { class: "k" }, icon(ic), k), h("div", { class: "v", title: v }, v), s != null ? h("div", { class: "s", title: s }, s) : null, frac != null ? meter(frac) : null);
@@ -791,6 +805,22 @@ const STATE_NAMES = { running: "运行中", starting: "启动中", stopped: "已
 function renderBrowsers(box, s, info) {
   const list = browsersOf(info);
   const max = info?.max_browsers;
+  const sig = JSON.stringify([
+    s.id,
+    max || 0,
+    list.map(b => [
+      b.profile?.id || "",
+      profName(b.profile),
+      b.state || "",
+      b.uptime != null ? Math.floor(b.uptime / 10) : -1,
+      b.cpu != null ? Math.round(b.cpu) : -1,
+      b.rss ? Math.round(b.rss / 1048576) : 0,
+      b.viewers ?? -1,
+      b.screen ? b.screen.join("x") : "",
+    ]),
+  ]);
+  if (box._sig === sig) return;
+  box._sig = sig;
   const act = (what, b, msg) => e => serverAction(e.currentTarget, s.id, what, msg, { profile: b.profile?.id });
   const rows = list.map(b => h("tr", null,
     h("td", null, h("div", { class: "name" }, profName(b.profile)), h("div", { class: "sub mono" }, b.profile?.id || "")),
@@ -1156,7 +1186,18 @@ function renderProfiles() {
   const bulk = sel.length ? h("div", { class: "bulkbar" },
     h("b", null, `已选 ${sel.length} 个`),
     btn("导出", { icon: "download", cls: "sm", onclick: () => exportProfiles(sel, sel.length === 1 ? state.profiles.find(p => p.id === sel[0]).name : "facet-profiles") }),
-    btn("同步数据", { icon: "cloudDown", cls: "sm", onclick: async e => { for (const id of sel) { const p = state.profiles.find(x => x.id === id); if (p?.last_launched) await pullData(p, null); } } }),
+    btn("同步数据", { icon: "cloudDown", cls: "sm", onclick: async () => {
+      const targets = sel.map(id => state.profiles.find(x => x.id === id)).filter(p => p?.last_launched);
+      if (!targets.length) return;
+      const queue = [...targets];
+      const workers = Math.min(3, queue.length);
+      await Promise.all(Array.from({ length: workers }, async () => {
+        while (queue.length) {
+          const p = queue.shift();
+          await pullData(p, null);
+        }
+      }));
+    } }),
     btn("删除", { icon: "trash", cls: "sm", onclick: () => deleteProfiles(sel) }),
     btn("取消选择", { cls: "sm", onclick: () => { state.selected.clear(); renderProfiles(); } })) : null;
 
@@ -1687,7 +1728,15 @@ function saveSettings(now = false) {
   clearTimeout(saveTimer);
   const run = async () => {
     const s = state.settings || {};
-    $$("[data-s]").forEach(el => setPath(s, el.dataset.s, el.type === "checkbox" ? el.checked : el.tagName === "SELECT" ? Number(el.value) : el.value.trim()));
+    $$("[data-s]").forEach(el => setPath(
+      s,
+      el.dataset.s,
+      el.type === "checkbox"
+        ? el.checked
+        : el.tagName === "SELECT"
+          ? (el.dataset.type === "string" ? el.value : Number(el.value))
+          : el.value.trim()
+    ));
     if (s.controller?.enabled && (s.controller.secret || "").length < 8) {
       s.controller.secret = await invoke("new_secret");
       const el = $("[data-s='controller.secret']");
@@ -1719,6 +1768,9 @@ function renderSettings() {
 
   const interval = h("select", { "data-s": "sync.interval_min", onchange: () => saveSettings() },
     ...[5, 10, 15, 30, 60, 120, 360, 720].map(m => h("option", { value: m, selected: m === (s.sync?.interval_min ?? 30) }, m < 60 ? `${m} 分钟` : `${m / 60} 小时`)));
+  const gpuSel = h("select", { "data-s": "viewer.gpu", "data-type": "string", onchange: () => saveSettings() },
+    ...[["auto", "自动（推荐）"], ["on", "强制 GPU 硬件加速"], ["off", "纯软件渲染（SWGL）"]]
+      .map(([v, label]) => h("option", { value: v, selected: v === (s.viewer?.gpu || "auto") }, label)));
   const secret = bound("controller.secret", "text");
   secret.classList.add("mono");
   secret.autocomplete = "off";
@@ -1742,6 +1794,7 @@ function renderSettings() {
         dataDir ? btn("打开", { icon: "folder", cls: "sm", onclick: () => T.opener.revealItemInDir(dataDir).catch(() => copy(dataDir, "路径已复制")) }) : null),
     ]),
     section("viewer", "window", "浏览器窗口", null, [
+      h("div", { class: "switch" }, h("span", { class: "txt" }, h("b", null, "渲染后端"), h("span", null, "自动检测硬件 GPU，或在软件驱动下回退 SWGL")), gpuSel),
       sw(bound("viewer.hidpi"), "高分屏清晰显示", "HiDPI / Retina 屏幕按实际像素渲染"),
       sw(bound("viewer.cleartype"), "ClearType 字体渲染", "仅 Windows"),
       sw(bound("viewer.audio"), "播放声音"),

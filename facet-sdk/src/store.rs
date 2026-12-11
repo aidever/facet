@@ -96,11 +96,21 @@ pub struct ViewerOptions {
     pub fullscreen: bool,
     /// Show the latency (input -> server -> picture) in the window title.
     pub latency: bool,
+    /// GPU rendering mode: `auto`, `on`, or `off` (SWGL).
+    pub gpu: String,
 }
 
 impl Default for ViewerOptions {
     fn default() -> Self {
-        ViewerOptions { hidpi: true, cleartype: cfg!(windows), audio: true, clipboard: true, fullscreen: false, latency: true }
+        ViewerOptions {
+            hidpi: true,
+            cleartype: cfg!(windows),
+            audio: true,
+            clipboard: true,
+            fullscreen: false,
+            latency: true,
+            gpu: "auto".into(),
+        }
     }
 }
 

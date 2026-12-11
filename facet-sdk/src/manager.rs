@@ -47,6 +47,9 @@ pub struct SyncStatus {
 pub struct Manager {
     store: Store,
     conns: Mutex<HashMap<String, Arc<Control>>>,
+    /// Per-server single-flight lock so concurrent requests (e.g. `/info` + `/history`)
+    /// share a single TCP+TLS handshake instead of opening duplicate connections.
+    connecting: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     viewers: Mutex<Vec<(Child, ViewerInfo)>>,
     viewer_binary: Mutex<Option<PathBuf>>,
     sync: Mutex<HashMap<String, SyncStatus>>,
@@ -57,6 +60,7 @@ impl Manager {
         Manager {
             store,
             conns: Mutex::new(HashMap::new()),
+            connecting: Mutex::new(HashMap::new()),
             viewers: Mutex::new(Vec::new()),
             viewer_binary: Mutex::new(None),
             sync: Mutex::new(HashMap::new()),
@@ -77,13 +81,21 @@ impl Manager {
         *self.viewer_binary.lock().unwrap() = p;
     }
 
-    /// The control connection to a server, connecting if needed.
+    /// The control connection to a server, connecting if needed (single-flight per server).
     pub fn control(&self, server_id: &str) -> Result<Arc<Control>> {
         if let Some(c) = self.conns.lock().unwrap().get(server_id).filter(|c| c.is_alive()) {
             return Ok(c.clone());
         }
+        let gate = {
+            let mut m = self.connecting.lock().unwrap();
+            m.entry(server_id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        let _guard = gate.lock().unwrap();
+        if let Some(c) = self.conns.lock().unwrap().get(server_id).filter(|c| c.is_alive()) {
+            return Ok(c.clone());
+        }
         let server = self.store.server(server_id)?;
-        // Connecting takes a moment; not under the lock.
+        // Connecting takes a moment; held only under the per-server gate, not the global map.
         let c = Arc::new(Control::connect(&server.parsed_link()?)?);
         self.conns.lock().unwrap().insert(server_id.to_string(), c.clone());
         Ok(c)
@@ -91,6 +103,7 @@ impl Manager {
 
     pub fn disconnect(&self, server_id: &str) {
         self.conns.lock().unwrap().remove(server_id);
+        self.connecting.lock().unwrap().remove(server_id);
     }
 
     pub fn remove_server(&self, server_id: &str) -> Result<()> {

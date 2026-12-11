@@ -3,8 +3,20 @@
 "use strict";
 
 const Charts = (() => {
+  let cssCache = null;
+  function invalidateTheme() {
+    cssCache = null;
+  }
   function css(name) {
-    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    if (!cssCache) {
+      const style = getComputedStyle(document.documentElement);
+      cssCache = Object.create(null);
+      for (const k of ["--grid", "--muted", "--c1", "--c2"]) {
+        cssCache[k] = style.getPropertyValue(k).trim();
+      }
+    }
+    if (name in cssCache) return cssCache[name];
+    return (cssCache[name] = getComputedStyle(document.documentElement).getPropertyValue(name).trim());
   }
 
   // opts: { series: [{key, color, fill}], max: number | null, window: ms, fmt: v => string }
@@ -105,5 +117,5 @@ const Charts = (() => {
     return 1024 * e;
   }
 
-  return { draw };
+  return { draw, invalidateTheme };
 })();

@@ -13,7 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -206,18 +206,54 @@ impl Drop for RunningSession {
     }
 }
 
+#[derive(Default)]
+struct State {
+    sessions: HashMap<String, RunningSession>,
+    starting: HashSet<String>,
+    reserved_displays: HashSet<u32>,
+}
+
 pub struct SessionManager {
     cfg: BridgeConfig,
-    sessions: Mutex<HashMap<String, RunningSession>>,
+    deps: DepsStatus,
+    state: Mutex<State>,
+    cv: Condvar,
+}
+
+struct StartGuard<'a> {
+    mgr: &'a SessionManager,
+    key: String,
+    display: u32,
+    armed: bool,
+}
+
+impl<'a> StartGuard<'a> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self.mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.starting.remove(&self.key);
+            st.reserved_displays.remove(&self.display);
+            self.mgr.cv.notify_all();
+        }
+    }
 }
 
 impl SessionManager {
     pub fn new(cfg: BridgeConfig) -> Arc<Self> {
         let _ = fs::create_dir_all(&cfg.runtime_dir);
         let _ = fs::create_dir_all(&cfg.cache_dir);
+        let deps = probe_deps(&cfg);
         Arc::new(Self {
             cfg,
-            sessions: Mutex::new(HashMap::new()),
+            deps,
+            state: Mutex::new(State::default()),
+            cv: Condvar::new(),
         })
     }
 
@@ -235,16 +271,16 @@ impl SessionManager {
     pub fn reap_once(&self) {
         let mut to_drop = Vec::new();
         {
-            let mut guard = self.sessions.lock().unwrap();
-            let keys: Vec<String> = guard.keys().cloned().collect();
+            let mut guard = self.state.lock().unwrap();
+            let keys: Vec<String> = guard.sessions.keys().cloned().collect();
             for k in keys {
-                let stale = if let Some(s) = guard.get_mut(&k) {
+                let stale = if let Some(s) = guard.sessions.get_mut(&k) {
                     !s.is_alive() || s.last_active_instant.elapsed() >= Duration::from_secs(s.idle_timeout_sec)
                 } else {
                     false
                 };
                 if stale {
-                    if let Some(s) = guard.remove(&k) {
+                    if let Some(s) = guard.sessions.remove(&k) {
                         eprintln!("[facet-web-bridge] reaping session {} (key={})", s.session_id, s.key);
                         to_drop.push(s);
                     }
@@ -255,17 +291,7 @@ impl SessionManager {
     }
 
     pub fn deps_status(&self) -> DepsStatus {
-        let xvfb = bin_exists(&self.cfg.xvfb_bin);
-        let pulseaudio = bin_exists(&self.cfg.pulseaudio_bin);
-        let facet_client = bin_exists(&self.cfg.facet_client_bin);
-        let selkies = bin_exists(&self.cfg.selkies_bin);
-        DepsStatus {
-            xvfb,
-            pulseaudio,
-            facet_client,
-            selkies,
-            ready: xvfb && facet_client && selkies,
-        }
+        self.deps.clone()
     }
 
     pub fn max_sessions(&self) -> usize {
@@ -273,9 +299,9 @@ impl SessionManager {
     }
 
     pub fn list(&self) -> Vec<SessionView> {
-        let mut guard = self.sessions.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
         let mut out = Vec::new();
-        for s in guard.values_mut() {
+        for s in guard.sessions.values_mut() {
             if s.is_alive() {
                 out.push(s.view());
             }
@@ -284,33 +310,33 @@ impl SessionManager {
     }
 
     pub fn get_and_touch(&self, key: &str) -> Option<SessionView> {
-        let mut guard = self.sessions.lock().unwrap();
-        if let Some(s) = guard.get_mut(key) {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(s) = guard.sessions.get_mut(key) {
             if s.is_alive() {
                 s.touch();
                 return Some(s.view());
             }
         }
-        guard.remove(key);
+        guard.sessions.remove(key);
         None
     }
 
     pub fn touch(&self, key: &str) -> bool {
-        let mut guard = self.sessions.lock().unwrap();
-        if let Some(s) = guard.get_mut(key) {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(s) = guard.sessions.get_mut(key) {
             if s.is_alive() {
                 s.touch();
                 return true;
             }
-            guard.remove(key);
+            guard.sessions.remove(key);
         }
         false
     }
 
     pub fn delete(&self, key: &str) -> bool {
         let removed = {
-            let mut guard = self.sessions.lock().unwrap();
-            guard.remove(key)
+            let mut guard = self.state.lock().unwrap();
+            guard.sessions.remove(key)
         };
         if let Some(mut s) = removed {
             eprintln!("[facet-web-bridge] stopping session {} (key={})", s.session_id, s.key);
@@ -323,8 +349,8 @@ impl SessionManager {
 
     pub fn shutdown_all(&self) {
         let drained: Vec<RunningSession> = {
-            let mut guard = self.sessions.lock().unwrap();
-            guard.drain().map(|(_, v)| v).collect()
+            let mut guard = self.state.lock().unwrap();
+            guard.sessions.drain().map(|(_, v)| v).collect()
         };
         for mut s in drained {
             s.shutdown();
@@ -357,35 +383,56 @@ impl SessionManager {
             ));
         }
 
-        // Fast path: reuse healthy session with matching link & readonly mode.
-        let mut old_to_drop: Option<RunningSession> = None;
-        let used_displays: HashSet<u32>;
+        // Fast path & atomic reservation:
+        // - If another request is already starting `key`, wait for it and reuse.
+        // - Reuse existing session only when link, readonly, and resolution match.
+        // - Reserve `key` + `display` under the lock so concurrent creates cannot
+        //   collide on displays or exceed `max_sessions`.
+        let old_to_drop: Option<RunningSession>;
+        let display: u32;
         {
-            let mut guard = self.sessions.lock().unwrap();
-            if let Some(existing) = guard.get_mut(&key) {
+            let mut st = self.state.lock().unwrap();
+            while st.starting.contains(&key) {
+                st = self.cv.wait(st).unwrap();
+            }
+            if let Some(existing) = st.sessions.get_mut(&key) {
                 if existing.is_alive()
                     && existing.facet_link == canonical_link
                     && existing.readonly == req.readonly
+                    && existing.width == width
+                    && existing.height == height
                 {
                     existing.idle_timeout_sec = idle_timeout_sec;
                     existing.touch();
                     return Ok(existing.view());
                 }
-                old_to_drop = guard.remove(&key);
+                old_to_drop = st.sessions.remove(&key);
+            } else {
+                old_to_drop = None;
             }
-            if guard.len() >= self.cfg.max_sessions {
+            if st.sessions.len() + st.starting.len() >= self.cfg.max_sessions {
+                drop(st);
+                drop(old_to_drop);
                 return Err((
                     429,
                     "MAX_SESSIONS_REACHED",
                     format!("max_sessions ({}) reached", self.cfg.max_sessions),
                 ));
             }
-            used_displays = guard.values().map(|s| s.display).collect();
+            let mut used_displays: HashSet<u32> = st.sessions.values().map(|s| s.display).collect();
+            used_displays.extend(st.reserved_displays.iter().copied());
+            let Some(d) = alloc_display(&used_displays) else {
+                drop(st);
+                drop(old_to_drop);
+                return Err((503, "NO_FREE_DISPLAY", "no free X11 display in :100..:199".into()));
+            };
+            display = d;
+            st.starting.insert(key.clone());
+            st.reserved_displays.insert(display);
         }
+        let mut start_guard = StartGuard { mgr: self, key: key.clone(), display, armed: true };
         drop(old_to_drop);
 
-        let display = alloc_display(&used_displays)
-            .ok_or_else(|| (503, "NO_FREE_DISPLAY", "no free X11 display in :100..:199".into()))?;
         let port = alloc_loopback_port()
             .ok_or_else(|| (503, "NO_FREE_PORT", "failed to allocate loopback port".into()))?;
 
@@ -398,7 +445,7 @@ impl SessionManager {
 
         let mut pgids = Vec::new();
 
-        // 1. Start Xvfb
+        // 1 & 2. Start Xvfb and isolated PulseAudio in parallel to cut cold-start latency.
         let mut xvfb_cmd = Command::new(&self.cfg.xvfb_bin);
         xvfb_cmd
             .args([
@@ -421,19 +468,9 @@ impl SessionManager {
             .map_err(|e| (500, "SPAWN_XVFB_FAILED", format!("spawn Xvfb: {e}")))?;
         pgids.push(xvfb.id() as i32);
 
-        let x_sock = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
-        if !wait_for_path(&x_sock, Duration::from_secs(5), &mut xvfb) {
-            kill_pgids(&pgids);
-            let _ = xvfb.wait();
-            let _ = fs::remove_dir_all(&runtime_dir);
-            return Err((500, "XVFB_TIMEOUT", format!("Xvfb :{display} did not become ready")));
-        }
-
-        // 2. Start isolated PulseAudio null sink (best effort if installed)
         let pulse_sock = pulse_dir.join("native");
         let pulse_server = format!("unix:{}", pulse_sock.display());
-        let mut pulse: Option<Child> = None;
-        let mut audio_ok = false;
+        let mut pulse_child: Option<Child> = None;
         if deps.pulseaudio {
             let mut pa_cmd = Command::new(&self.cfg.pulseaudio_bin);
             pa_cmd
@@ -454,22 +491,40 @@ impl SessionManager {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             configure_isolated_child(&mut pa_cmd);
-            if let Ok(mut pa) = pa_cmd.spawn() {
+            if let Ok(pa) = pa_cmd.spawn() {
                 pgids.push(pa.id() as i32);
-                if wait_for_path(&pulse_sock, Duration::from_secs(3), &mut pa) {
-                    audio_ok = true;
-                    pulse = Some(pa);
-                } else {
-                    let _ = pa.kill();
-                    let _ = pa.wait();
-                }
+                pulse_child = Some(pa);
             }
         }
 
-        // 3. Start Linux facet-client inside Xvfb
+        let x_sock = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
+        if !wait_for_path(&x_sock, Duration::from_secs(5), &mut xvfb) {
+            kill_pgids(&pgids);
+            let _ = xvfb.wait();
+            if let Some(mut pa) = pulse_child {
+                let _ = pa.wait();
+            }
+            let _ = fs::remove_dir_all(&runtime_dir);
+            return Err((500, "XVFB_TIMEOUT", format!("Xvfb :{display} did not become ready")));
+        }
+
+        let mut pulse: Option<Child> = None;
+        let mut audio_ok = false;
+        if let Some(mut pa) = pulse_child {
+            if wait_for_path(&pulse_sock, Duration::from_secs(3), &mut pa) {
+                audio_ok = true;
+                pulse = Some(pa);
+            } else {
+                let _ = pa.kill();
+                let _ = pa.wait();
+            }
+        }
+
+        // 3. Start Linux facet-client inside Xvfb (pass link via FACET_LINK env
+        //    so tokens never appear in `ps`, and force SWGL under Xvfb to skip
+        //    wasted EGL/llvmpipe probing).
         let mut client_cmd = Command::new(&self.cfg.facet_client_bin);
         client_cmd
-            .arg(&canonical_link)
             .args([
                 "--width",
                 &width.to_string(),
@@ -482,10 +537,13 @@ impl SessionManager {
                 "--set",
                 "latency=no",
                 "--set",
+                "gpu=off",
+                "--set",
                 "clipboard=yes",
                 "--set",
                 if audio_ok { "audio=yes" } else { "audio=no" },
             ])
+            .env("FACET_LINK", &canonical_link)
             .env("DISPLAY", format!(":{display}"))
             .env("XDG_CACHE_HOME", &self.cfg.cache_dir)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
@@ -617,8 +675,29 @@ impl SessionManager {
             "[facet-web-bridge] started session {} (key={}, display=:{}, port={})",
             session_id, key, display, port
         );
-        self.sessions.lock().unwrap().insert(key, session);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.starting.remove(&key);
+            st.reserved_displays.remove(&display);
+            st.sessions.insert(key, session);
+            start_guard.disarm();
+            self.cv.notify_all();
+        }
         Ok(view)
+    }
+}
+
+fn probe_deps(cfg: &BridgeConfig) -> DepsStatus {
+    let xvfb = bin_exists(&cfg.xvfb_bin);
+    let pulseaudio = bin_exists(&cfg.pulseaudio_bin);
+    let facet_client = bin_exists(&cfg.facet_client_bin);
+    let selkies = bin_exists(&cfg.selkies_bin);
+    DepsStatus {
+        xvfb,
+        pulseaudio,
+        facet_client,
+        selkies,
+        ready: xvfb && facet_client && selkies,
     }
 }
 
@@ -654,7 +733,7 @@ fn wait_for_path(path: &Path, timeout: Duration, child: &mut Child) -> bool {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(15));
     }
     path.exists()
 }
@@ -663,13 +742,13 @@ fn wait_for_tcp_port(port: u16, timeout: Duration, selkies: &mut Child, client: 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
             return true;
         }
         if !matches!(selkies.try_wait(), Ok(None)) || !matches!(client.try_wait(), Ok(None)) {
             return false;
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
     false
 }
