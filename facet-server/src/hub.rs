@@ -44,8 +44,10 @@ const VIDEO_QUEUE: usize = 8;
 
 #[derive(Default)]
 pub struct Viewer {
-    /// Frames that must arrive (events, files).
+    /// Frames that must arrive promptly (events, pongs).
     pub queue: VecDeque<Frame>,
+    /// Low-priority download frames (`KIND_FILE`), sent when pictures are idle.
+    pub files: VecDeque<Frame>,
     /// Frames that may be dropped when the viewer is slow (audio).
     pub live: VecDeque<Frame>,
     /// Video frames (dropped up to a keyframe when the viewer is slow).
@@ -429,12 +431,22 @@ impl Shared {
         self.notify();
     }
 
-    /// Waits until every viewer's must-arrive queue is short (file transfers
-    /// must not buffer a whole file per slow viewer).
-    pub fn wait_for_queues(&self, max: usize) {
+    /// Sends a low-priority download frame (`KIND_FILE`) to every connected viewer.
+    pub fn broadcast_file(&self, frame: Frame) {
         let mut hub = self.lock();
-        while hub.viewers.values().any(|v| v.queue.len() > max) {
-            hub = self.wait(hub, Duration::from_millis(100));
+        for v in hub.viewers.values_mut() {
+            v.files.push_back(frame.clone());
+        }
+        drop(hub);
+        self.notify();
+    }
+
+    /// Waits until every viewer's low-priority file queue is short (file transfers
+    /// must not buffer a whole file per slow viewer).
+    pub fn wait_for_file_queues(&self, max: usize) {
+        let mut hub = self.lock();
+        while !self.closed() && hub.viewers.values().any(|v| v.files.len() > max) {
+            hub = self.wait(hub, Duration::from_millis(50));
         }
     }
 

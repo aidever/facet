@@ -21,7 +21,10 @@ use facet_proto::{frame, FILE_BEGIN, FILE_DATA, FILE_END, KIND_FILE};
 use crate::browser::Browser;
 use crate::hub::Shared;
 
-const CHUNK: usize = 256 << 10;
+/// Small file chunks keep download writes preemptible by interactive pictures.
+const CHUNK: usize = 64 << 10;
+/// Maximum buffered download chunks per viewer before the reader pauses.
+const FILE_QUEUE_MAX: usize = 4;
 
 static NEXT_DOWNLOAD: AtomicU32 = AtomicU32::new(1);
 
@@ -75,7 +78,7 @@ impl StreamDownloads {
         thread::spawn(move || {
             eprintln!("facet-server: streaming download {name} ({size} bytes)");
             let begin = serde_json::json!({"name": name, "size": size}).to_string();
-            shared.broadcast(file_frame(id, FILE_BEGIN, begin.as_bytes()), false);
+            shared.broadcast_file(file_frame(id, FILE_BEGIN, begin.as_bytes()));
             let mut buf = vec![0u8; CHUNK];
             let mut offset = 0u64;
             let mut file: Option<File> = None;
@@ -115,13 +118,13 @@ impl StreamDownloads {
                 let mut read_any = false;
                 if let Some(f) = file.as_mut() {
                     loop {
-                        shared.wait_for_queues(32);
+                        shared.wait_for_file_queues(FILE_QUEUE_MAX);
                         match f.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
                                 offset += n as u64;
                                 read_any = true;
-                                shared.broadcast(file_frame(id, FILE_DATA, &buf[..n]), false);
+                                shared.broadcast_file(file_frame(id, FILE_DATA, &buf[..n]));
                             }
                             Err(_) => {
                                 file = None;
@@ -131,7 +134,7 @@ impl StreamDownloads {
                     }
                 }
                 if st == StreamState::Done && !read_any && opened_final {
-                    shared.broadcast(file_frame(id, FILE_END, &[]), false);
+                    shared.broadcast_file(file_frame(id, FILE_END, &[]));
                     eprintln!("facet-server: streamed download {name} ({offset} bytes in {:.1}s)", started.elapsed().as_secs_f64());
                     return;
                 }
@@ -207,20 +210,20 @@ pub fn send_download(shared: Arc<Shared>, dir: &Path, path: &str) {
         let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
         eprintln!("facet-server: sending download {name} ({size} bytes)");
         let begin = serde_json::json!({"name": name, "size": size}).to_string();
-        shared.broadcast(file_frame(id, FILE_BEGIN, begin.as_bytes()), false);
+        shared.broadcast_file(file_frame(id, FILE_BEGIN, begin.as_bytes()));
         let mut buf = vec![0u8; CHUNK];
         loop {
-            shared.wait_for_queues(32);
+            shared.wait_for_file_queues(FILE_QUEUE_MAX);
             match f.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => shared.broadcast(file_frame(id, FILE_DATA, &buf[..n]), false),
+                Ok(n) => shared.broadcast_file(file_frame(id, FILE_DATA, &buf[..n])),
                 Err(e) => {
                     eprintln!("facet-server: reading download {name}: {e}");
                     break;
                 }
             }
         }
-        shared.broadcast(file_frame(id, FILE_END, &[]), false);
+        shared.broadcast_file(file_frame(id, FILE_END, &[]));
     });
 }
 

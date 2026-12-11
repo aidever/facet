@@ -15,7 +15,7 @@ use std::time::Duration;
 /// Unsent bytes the kernel may hold before the measured rate is known.
 pub const LOWAT_START: u32 = 64 << 10;
 const LOWAT_MIN: u32 = 32 << 10;
-const LOWAT_MAX: u32 = 512 << 10;
+const LOWAT_MAX: u32 = 192 << 10;
 /// Time's worth of data the kernel may hold.
 const LOWAT_TIME: f64 = 0.010;
 

@@ -17,6 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::thread;
 
 use libwebp_sys as webp;
@@ -91,7 +92,6 @@ pub struct DeferredRefine {
     pub px: Arc<Vec<u8>>,
     pub w: usize,
     pub h: usize,
-    pub time_ns: u64,
 }
 
 /// A recorder record as log frames.
@@ -138,7 +138,7 @@ impl Refiner {
                 let img_frame = frame(KIND_IMAGE, &img_p);
                 let rec = Record {
                     seq: 0,
-                    time_ns: job.time_ns,
+                    time_ns: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64),
                     document_id: job.document_id,
                     scene_ops: Vec::new(),
                     frame_ops: Vec::new(),
@@ -202,7 +202,6 @@ pub fn rewrite(buf: &[u8]) -> io::Result<Rewritten> {
     let mut touched_keys = Vec::new();
     let mut deleted_keys = Vec::new();
     let doc_id = rec.document_id;
-    let time_ns = rec.time_ns;
     for (id, bytes) in std::mem::take(&mut rec.font_blobs) {
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         let mut p = id.to_le_bytes().to_vec();
@@ -271,7 +270,6 @@ pub fn rewrite(buf: &[u8]) -> io::Result<Rewritten> {
                     px: px.clone(),
                     w,
                     h,
-                    time_ns,
                 });
             }
         }

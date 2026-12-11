@@ -66,6 +66,24 @@ const COALESCE_AFTER: Duration = Duration::from_millis(45);
 const FRAME_BUDGET: Duration = Duration::from_millis(33);
 /// About how much zstd shrinks log frames on the wire.
 const WIRE_RATIO: usize = 4;
+/// Initial, minimum, and maximum cap on estimated wire bytes of live records in
+/// flight (adapted continuously from end-to-end `drawn` queue delay & throughput).
+const IN_FLIGHT_BYTES_START: usize = 256 << 10;
+const IN_FLIGHT_BYTES_MIN: usize = 64 << 10;
+const IN_FLIGHT_BYTES_MAX: usize = 2 << 20;
+/// Window over which baseline end-to-end `min_rtt` is tracked.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(20);
+/// Excess end-to-end delay above `min_rtt` that signals buffer/render queueing.
+const QUEUE_DELAY_TARGET: Duration = Duration::from_millis(20);
+/// Maximum low-priority download chunks (`64 KiB` each) sent per idle loop turn
+/// so interactive clicks or pictures can preempt within a single small burst.
+const FILE_CHUNKS_PER_TURN: usize = 2;
+
+/// Defers low-priority download chunks while pictures or user input are active
+/// so file transfers cannot cause head-of-line blocking on the view stream.
+fn should_yield_files(has_pictures: bool, has_carry: bool, has_echo: bool, in_flight: u64, in_flight_bytes: usize, byte_cap: usize) -> bool {
+    has_pictures || has_carry || has_echo || in_flight > 0 || in_flight_bytes >= byte_cap / 2
+}
 /// A joining viewer's replay longer than this many log frames is compacted
 /// first, unless more than `REPLAY_MERGE_MAX` bytes are stored (then the
 /// work would outweigh the wait; the background compaction keeps logs below
@@ -88,7 +106,7 @@ fn compact_replay(log: &[Out]) -> std::io::Result<Vec<Vec<u8>>> {
 
 /// Whether to merge `log` (what a live viewer is about to get) into the
 /// newest state: it holds pictures that would be outdated on arrival.
-fn should_coalesce(log: &[Out], lag: Option<Duration>, info: Option<&netinfo::TcpStats>) -> bool {
+fn should_coalesce(log: &[Out], lag: Option<Duration>, info: Option<&netinfo::TcpStats>, congested: bool) -> bool {
     let (mut records, mut bytes) = (0, 0);
     for o in log {
         match o {
@@ -99,10 +117,15 @@ fn should_coalesce(log: &[Out], lag: Option<Duration>, info: Option<&netinfo::Tc
             Out::Sealed(_) => return false, // a joining viewer's replay
         }
     }
+    if records < 2 {
+        return false;
+    }
+    if congested {
+        return true;
+    }
     let Some(lag) = lag else { return false };
-    records >= 2
-        && (lag >= COALESCE_AFTER
-            || info.and_then(|i| netinfo::send_time(i, bytes / WIRE_RATIO)).is_some_and(|t| t > FRAME_BUDGET))
+    lag >= COALESCE_AFTER
+        || info.and_then(|i| netinfo::send_time(i, bytes / WIRE_RATIO)).is_some_and(|t| t > FRAME_BUDGET)
 }
 
 /// What a viewer's connection went through, logged once a minute when it
@@ -398,7 +421,7 @@ struct Credit {
 
 impl Credit {
     const MIN: u64 = 2;
-    const MAX: u64 = 20;
+    const MAX: u64 = 12;
 
     fn new(drawn: Arc<Drawn>) -> Self {
         Credit { drawn, rate: 0.0, at: Instant::now(), seen: 0, seen_busy: 0 }
@@ -423,11 +446,159 @@ impl Credit {
                 None // nothing drawn: nothing learned
             };
             if let Some(r) = r {
-                self.rate = if self.seen == 0 { r } else { 0.7 * self.rate + 0.3 * r };
+                self.rate = if self.seen == 0 {
+                    r
+                } else if r < self.rate {
+                    0.2 * self.rate + 0.8 * r
+                } else {
+                    0.7 * self.rate + 0.3 * r
+                };
             }
             (self.at, self.seen, self.seen_busy) = (now, d, busy);
         }
         ((self.rate * rtt.as_secs_f64() * 1.25).ceil() as u64 + 1).clamp(Self::MIN, Self::MAX)
+    }
+}
+
+/// Closed-loop end-to-end flow controller driven by `drawn` acknowledgements.
+/// Measures real end-to-end RTT (including proxy buffers and client rendering),
+/// derives baseline `min_rtt` and `queue_delay`, and continuously adapts the
+/// in-flight wire-byte cap without hardcoded LAN/WAN thresholds.
+struct InFlightBytes {
+    entries: VecDeque<(u64, usize, Instant)>,
+    total: usize,
+    pending: usize,
+    cap: usize,
+    min_rtt: Option<(Duration, Instant)>,
+    e2e_rtt: Option<Duration>,
+    queue_delay: Duration,
+    bw_bps: f64,
+    bw_start: Option<Instant>,
+    bw_bytes: usize,
+}
+
+impl Default for InFlightBytes {
+    fn default() -> Self {
+        InFlightBytes {
+            entries: VecDeque::new(),
+            total: 0,
+            pending: 0,
+            cap: IN_FLIGHT_BYTES_START,
+            min_rtt: None,
+            e2e_rtt: None,
+            queue_delay: Duration::ZERO,
+            bw_bps: 0.0,
+            bw_start: None,
+            bw_bytes: 0,
+        }
+    }
+}
+
+impl InFlightBytes {
+    fn ack(&mut self, drawn: u64) {
+        self.ack_at(drawn, Instant::now());
+    }
+
+    fn ack_at(&mut self, drawn: u64, now: Instant) {
+        let mut acked_bytes = 0usize;
+        let mut sample_rtt: Option<Duration> = None;
+        while let Some(&(seq, bytes, sent_at)) = self.entries.front() {
+            if seq <= drawn {
+                self.entries.pop_front();
+                self.total = self.total.saturating_sub(bytes);
+                acked_bytes = acked_bytes.saturating_add(bytes);
+                sample_rtt = Some(now.saturating_duration_since(sent_at));
+            } else {
+                break;
+            }
+        }
+        let Some(srtt) = sample_rtt else { return };
+
+        // Windowed minimum end-to-end RTT tracks the unloaded path + render floor.
+        let min_rtt = match self.min_rtt {
+            Some((cur, at)) if srtt > cur && now.saturating_duration_since(at) < MIN_RTT_WINDOW => cur,
+            _ => {
+                self.min_rtt = Some((srtt, now));
+                srtt
+            }
+        };
+
+        self.e2e_rtt = Some(match self.e2e_rtt {
+            Some(prev) => Duration::from_secs_f64(0.7 * prev.as_secs_f64() + 0.3 * srtt.as_secs_f64()),
+            None => srtt,
+        });
+        self.queue_delay = srtt.saturating_sub(min_rtt);
+
+        // Delivery rate over short intervals (only used to help scale up BDP when clear).
+        if acked_bytes > 0 {
+            let start = *self.bw_start.get_or_insert(now);
+            self.bw_bytes = self.bw_bytes.saturating_add(acked_bytes);
+            let dt = now.saturating_duration_since(start).as_secs_f64();
+            if dt >= 0.15 {
+                let sample_bw = self.bw_bytes as f64 / dt;
+                self.bw_bps = if self.bw_bps == 0.0 {
+                    sample_bw
+                } else if sample_bw < self.bw_bps {
+                    0.3 * self.bw_bps + 0.7 * sample_bw
+                } else {
+                    0.7 * self.bw_bps + 0.3 * sample_bw
+                };
+                self.bw_start = Some(now);
+                self.bw_bytes = 0;
+            }
+        }
+
+        // Adapt in-flight byte cap: contract rapidly when queue_delay exceeds target,
+        // otherwise grow gently so fast/uncongested links are never artificially capped.
+        if self.queue_delay > QUEUE_DELAY_TARGET {
+            let excess_ms = (self.queue_delay - QUEUE_DELAY_TARGET).as_secs_f64() * 1000.0;
+            let scale = (1.0 / (1.0 + excess_ms / 40.0)).clamp(0.4, 0.92);
+            self.cap = ((self.cap as f64 * scale) as usize).clamp(IN_FLIGHT_BYTES_MIN, IN_FLIGHT_BYTES_MAX);
+        } else {
+            let bdp_target = if self.bw_bps > 0.0 {
+                (self.bw_bps * min_rtt.as_secs_f64() * 2.0) as usize
+            } else {
+                0
+            };
+            let grow = ((self.cap as f64 * 1.12) as usize).max(bdp_target);
+            self.cap = grow.clamp(IN_FLIGHT_BYTES_MIN, IN_FLIGHT_BYTES_MAX);
+        }
+    }
+
+    fn note_aux(&mut self, wire_bytes: usize) {
+        self.pending = self.pending.saturating_add(wire_bytes);
+    }
+
+    fn note_record(&mut self, seq: u64, wire_bytes: usize) {
+        self.note_record_at(seq, wire_bytes, Instant::now());
+    }
+
+    fn note_record_at(&mut self, seq: u64, wire_bytes: usize, now: Instant) {
+        let bytes = self.pending.saturating_add(wire_bytes.max(1));
+        self.pending = 0;
+        self.entries.push_back((seq, bytes, now));
+        self.total = self.total.saturating_add(bytes);
+    }
+
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn e2e_rtt(&self) -> Option<Duration> {
+        self.e2e_rtt
+    }
+
+    fn is_congested(&self) -> bool {
+        self.queue_delay > QUEUE_DELAY_TARGET
+    }
+
+    /// Never blocks when nothing is in flight so a single huge frame cannot stall.
+    fn exceeded(&self, cap: usize) -> bool {
+        !self.entries.is_empty() && self.total >= cap
+    }
+
+    fn total(&self) -> usize {
+        self.total
     }
 }
 
@@ -688,12 +859,14 @@ impl Server {
             // Live records written to this viewer (its drawn reports count
             // the records after "live" the same way).
             let mut sent_records = 0u64;
+            let mut in_flight_bytes = InFlightBytes::default();
             let mut rtt = Duration::from_millis(50);
             let mut echo_sent = 0u64;
             loop {
                 let mut first: Vec<Frame> = Vec::new();
                 let mut log: Vec<Out> = Vec::new();
                 let mut media: Vec<Frame> = Vec::new();
+                let mut files: Vec<Frame> = Vec::new();
                 let lag;
                 {
                     let mut hub = shared.lock();
@@ -710,11 +883,20 @@ impl Server {
                         // small +2 burst so clicks/keystrokes never stall behind
                         // an animation's credit window on high-RTT links.
                         let has_echo = is_visible && echo.as_ref().is_some_and(|e| e.reflected.load(Ordering::SeqCst) > echo_sent);
-                        let limit = credit.as_mut().map(|c| c.limit(rtt));
+                        if let Some(c) = credit.as_ref() {
+                            in_flight_bytes.ack(c.drawn());
+                        }
+                        let in_flight = credit.as_ref().map_or(0, |c| sent_records.saturating_sub(c.drawn()));
+                        let eff_rtt = in_flight_bytes.e2e_rtt().unwrap_or(rtt);
+                        let limit = credit.as_mut().map(|c| c.limit(eff_rtt));
                         let eff_limit = limit.map(|l| if has_echo { l + 2 } else { l });
+                        let base_cap = in_flight_bytes.cap();
+                        let byte_cap = if has_echo { (base_cap * 2).min(IN_FLIGHT_BYTES_MAX) } else { base_cap };
+                        let bytes_held = credit.is_some() && in_flight_bytes.exceeded(byte_cap);
                         let held = live_sent
                             && (!is_visible
-                                || credit.as_ref().zip(eff_limit).is_some_and(|(c, limit)| sent_records.saturating_sub(c.drawn()) >= limit));
+                                || bytes_held
+                                || eff_limit.is_some_and(|limit| in_flight >= limit));
                         stats.credit = limit;
                         if !held {
                             match hub.read_from(next, &mut log) {
@@ -725,6 +907,9 @@ impl Server {
                                 }
                             }
                         }
+                        let mut files_deferred = false;
+                        let yield_files = !live_sent
+                            || should_yield_files(!log.is_empty(), !carry.is_empty(), has_echo, in_flight, in_flight_bytes.total(), base_cap);
                         if let Some(v) = hub.viewers.get_mut(&id) {
                             v.next = next;
                             first.extend(v.queue.drain(..));
@@ -745,8 +930,21 @@ impl Server {
                                 v.video.clear();
                                 v.video_synced.clear();
                             }
+                            if !v.files.is_empty() {
+                                if yield_files {
+                                    files_deferred = true;
+                                } else {
+                                    for _ in 0..FILE_CHUNKS_PER_TURN {
+                                        if let Some(f) = v.files.pop_front() {
+                                            files.push(f);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if !log.is_empty() || !first.is_empty() || !media.is_empty() || (!carry.is_empty() && !held) {
+                        if !log.is_empty() || !first.is_empty() || !media.is_empty() || !files.is_empty() || (!carry.is_empty() && !held) {
                             lag = if carry.is_empty() { hub.lag(from) } else { Some(COALESCE_AFTER) };
                             break;
                         }
@@ -755,11 +953,20 @@ impl Server {
                             lag = None;
                             break;
                         }
-                        // Held: drawn reports wake this up (and a lost one
-                        // must not stall the viewer for long).
-                        let wait = if held { Duration::from_millis(100) } else { deadline - Instant::now() };
+                        // Held or deferring file chunks: drawn reports wake this up
+                        // (and a short timeout ensures files resume promptly once idle).
+                        let wait = if held {
+                            Duration::from_millis(100)
+                        } else if files_deferred {
+                            Duration::from_millis(50)
+                        } else {
+                            deadline - Instant::now()
+                        };
                         hub = shared.wait(hub, wait.min(deadline - Instant::now()));
                     }
+                }
+                if !files.is_empty() {
+                    shared.notify();
                 }
                 if !carry.is_empty() {
                     let mut all: Vec<Out> = carry.drain(..).map(Out::Raw).collect();
@@ -791,7 +998,8 @@ impl Server {
                 }
                 // Behind: send the newest picture instead of every one in between.
                 let info = netinfo::tcp_info(fd);
-                if coalesce && live_sent && should_coalesce(&log, lag, info.as_ref()) {
+                let congested = in_flight_bytes.is_congested() || in_flight_bytes.total() >= in_flight_bytes.cap() / 2;
+                if coalesce && live_sent && should_coalesce(&log, lag, info.as_ref(), congested) {
                     let t = Instant::now();
                     let raw: Vec<&Frame> = log.iter().filter_map(|o| if let Out::Raw(f) = o { Some(f) } else { None }).collect();
                     let mut c = compact::Compactor::delta();
@@ -847,7 +1055,7 @@ impl Server {
                     for f in &first {
                         w.raw(f)?;
                     }
-                    if !log.is_empty() || !media.is_empty() {
+                    if !log.is_empty() || !media.is_empty() || !files.is_empty() {
                         w.flush()?;
                     }
                 }
@@ -855,12 +1063,22 @@ impl Server {
                 while let Some((i, o)) = log.next() {
                     if let Some((_, d)) = fonts.remove(&i) {
                         w.raw(&d)?;
+                        if live_sent {
+                            in_flight_bytes.note_aux(d.len() / WIRE_RATIO);
+                        }
                     }
                     let record = match &o {
                         Out::Raw(f) => {
-                            w.frame(f)?;
+                            let wire_bytes = w.frame(f)?;
                             // Live records only: the client counts from "live" on.
-                            sent_records += (live_sent && f[0] == KIND_RECORD) as u64;
+                            if live_sent {
+                                if f[0] == KIND_RECORD {
+                                    sent_records += 1;
+                                    in_flight_bytes.note_record(sent_records, wire_bytes);
+                                } else {
+                                    in_flight_bytes.note_aux(wire_bytes);
+                                }
+                            }
                             f[0] == KIND_RECORD
                         }
                         Out::Sealed(z) => {
@@ -906,6 +1124,9 @@ impl Server {
                     let ev = serde_json::json!({"t": "sync", "gen": generation, "pos": next}).to_string();
                     w.raw(&frame(KIND_EVENT, ev.as_bytes()))?;
                     synced_pos = next;
+                }
+                for f in &files {
+                    w.raw(f)?;
                 }
                 w.flush()?;
                 stats.maybe_log();
@@ -1212,7 +1433,7 @@ const VIEW_WINDOW_LOG: u32 = 26;
 /// Per-viewer LRU of WebP image hashes already sent on this connection so
 /// repeated images (tab switches, scroll-back, avatars) go out as 24-byte
 /// `KIND_IMAGE_REF` frames instead of full WebP blobs.
-const IMG_CACHE_CAP: usize = 512;
+const IMG_CACHE_CAP: usize = 2048;
 
 #[derive(Default)]
 struct ImgCache {
@@ -1347,7 +1568,8 @@ impl<W: Write> ViewWriter<W> {
 
     /// Writes one log frame: a record possibly as `KIND_RECORD_XOR` or
     /// `KIND_RECORD_VDIFF`, or a repeated image as `KIND_IMAGE_REF`.
-    fn frame(&mut self, f: &[u8]) -> std::io::Result<()> {
+    /// Returns estimated wire bytes written for in-flight byte budgeting.
+    fn frame(&mut self, f: &[u8]) -> std::io::Result<usize> {
         if let Some(cache) = &mut self.imgcache {
             if f.len() > 13 && f[0] == KIND_IMAGE {
                 let digest = Sha256::digest(&f[13..]);
@@ -1357,7 +1579,8 @@ impl<W: Write> ViewWriter<W> {
                     let mut p = [0u8; 24];
                     p[..8].copy_from_slice(&f[5..13]);
                     p[8..24].copy_from_slice(&hash);
-                    return self.raw(&frame(KIND_IMAGE_REF, &p));
+                    self.raw(&frame(KIND_IMAGE_REF, &p))?;
+                    return Ok(29);
                 }
             }
         }
@@ -1370,16 +1593,23 @@ impl<W: Write> ViewWriter<W> {
                         out.extend_from_slice(&(x.len() as u32 + 1).to_le_bytes());
                         out.push(back);
                         out.extend_from_slice(&x);
-                        return self.raw(&out);
+                        self.raw(&out)?;
+                        return Ok((out.len() / WIRE_RATIO).max(1));
                     }
                     Some(facet_proto::xor::Encoded::Vdiff(v)) => {
-                        return self.raw(&frame(KIND_RECORD_VDIFF, &v));
+                        self.raw(&frame(KIND_RECORD_VDIFF, &v))?;
+                        return Ok((v.len() / WIRE_RATIO).max(1));
                     }
                     None => {}
                 }
             }
         }
-        self.raw(f)
+        self.raw(f)?;
+        if f.first() == Some(&KIND_IMAGE) {
+            Ok(f.len())
+        } else {
+            Ok((f.len() / WIRE_RATIO).max(1))
+        }
     }
 
     /// Level 1 with a long window: a page's next display list is mostly the
@@ -1492,10 +1722,10 @@ mod view_tests {
         let mut c = Credit::new(drawn.clone());
         // Nothing measured yet: the minimum.
         assert_eq!(c.limit(Duration::from_millis(150)), Credit::MIN);
-        // 60 records/s drawn over a 150 ms round trip: ~9 + 1 on the way.
+        // 20 records/s drawn over a 150 ms round trip: ~4 + 1 on the way.
         c.at -= Duration::from_secs(1);
-        drawn.records.store(60, Ordering::Relaxed);
-        assert_eq!(c.limit(Duration::from_millis(150)), (60.0f64 * 0.150 * 1.25).ceil() as u64 + 1);
+        drawn.records.store(20, Ordering::Relaxed);
+        assert_eq!(c.limit(Duration::from_millis(150)), (20.0f64 * 0.150 * 1.25).ceil() as u64 + 1);
         // A slow client keeps few on the way; a huge round trip is capped.
         c.rate = 2.0;
         assert_eq!(c.limit(Duration::from_millis(100)), Credit::MIN);
@@ -1511,13 +1741,13 @@ mod view_tests {
         c.at -= Duration::from_secs(1);
         drawn.records.store(12, Ordering::Relaxed);
         drawn.busy_us.store(120_000, Ordering::Relaxed);
-        assert_eq!(c.limit(Duration::from_millis(150)), (100.0f64 * 0.150 * 1.25).ceil() as u64 + 1);
-        // Busy all the time: what it drew is what it can draw.
+        assert_eq!(c.limit(Duration::from_millis(30)), (100.0f64 * 0.030 * 1.25).ceil() as u64 + 1);
+        // Busy all the time: rate drops sharply (fast decrease).
         c.at -= Duration::from_secs(1);
         drawn.records.store(42, Ordering::Relaxed);
         drawn.busy_us.store(1_120_000, Ordering::Relaxed);
         c.limit(Duration::from_millis(150));
-        assert!((c.rate - (0.7 * 100.0 + 0.3 * 30.0)).abs() < 1.0, "{}", c.rate);
+        assert!((c.rate - (0.2 * 100.0 + 0.8 * 30.0)).abs() < 1.0, "{}", c.rate);
     }
 
     fn rec(n: usize) -> Out {
@@ -1529,21 +1759,73 @@ mod view_tests {
         let ms = Duration::from_millis;
         let two = [rec(10), rec(10)];
         // One record: nothing to merge; a replay: never; no lag: not behind.
-        assert!(!should_coalesce(&[rec(10)], Some(ms(500)), None));
-        assert!(!should_coalesce(&[Out::Sealed(Arc::new(vec![])), rec(1), rec(1)], Some(ms(500)), None));
-        assert!(!should_coalesce(&two, None, None));
+        assert!(!should_coalesce(&[rec(10)], Some(ms(500)), None, false));
+        assert!(!should_coalesce(&[Out::Sealed(Arc::new(vec![])), rec(1), rec(1)], Some(ms(500)), None, false));
+        assert!(!should_coalesce(&two, None, None, false));
+        // Congestion coalesces immediately even before lag threshold.
+        assert!(should_coalesce(&two, Some(ms(5)), None, true));
+        assert!(should_coalesce(&two, None, None, true));
         // Behind by time.
-        assert!(!should_coalesce(&two, Some(ms(5)), None));
-        assert!(should_coalesce(&two, Some(ms(100)), None));
+        assert!(!should_coalesce(&two, Some(ms(5)), None, false));
+        assert!(should_coalesce(&two, Some(ms(100)), None, false));
         // Behind by what the link can carry: 4 MB raw ~ 1 MB on the wire,
         // 1 s at 1 MB/s; fine at 1 GB/s; no verdict from an app-limited rate.
         let big = [rec(2 << 20), rec(2 << 20)];
         let slow = netinfo::TcpStats { delivery_rate: 1 << 20, ..Default::default() };
         let fast = netinfo::TcpStats { delivery_rate: 1 << 30, ..Default::default() };
         let idle = netinfo::TcpStats { app_limited: true, ..slow };
-        assert!(should_coalesce(&big, Some(ms(5)), Some(&slow)));
-        assert!(!should_coalesce(&big, Some(ms(5)), Some(&fast)));
-        assert!(!should_coalesce(&big, Some(ms(5)), Some(&idle)));
+        assert!(should_coalesce(&big, Some(ms(5)), Some(&slow), false));
+        assert!(!should_coalesce(&big, Some(ms(5)), Some(&fast), false));
+        assert!(!should_coalesce(&big, Some(ms(5)), Some(&idle), false));
+    }
+
+    #[test]
+    fn files_yield_when_pictures_or_input_are_active() {
+        let cap = 256 << 10;
+        assert!(!should_yield_files(false, false, false, 0, 0, cap));
+        assert!(should_yield_files(true, false, false, 0, 0, cap));
+        assert!(should_yield_files(false, true, false, 0, 0, cap));
+        assert!(should_yield_files(false, false, true, 0, 0, cap));
+        assert!(should_yield_files(false, false, false, 1, 0, cap));
+        assert!(should_yield_files(false, false, false, 0, cap / 2, cap));
+        assert!(!should_yield_files(false, false, false, 0, cap / 2 - 1, cap));
+    }
+
+    #[test]
+    fn in_flight_bytes_adapts_to_queue_delay() {
+        let mut b = InFlightBytes::default();
+        let t0 = Instant::now();
+        let start_cap = b.cap();
+        assert_eq!(start_cap, IN_FLIGHT_BYTES_START);
+        assert!(!b.exceeded(start_cap));
+
+        // Healthy low queue-delay acks grow the cap above the initial 256 KiB.
+        b.note_aux(200 << 10);
+        b.note_record_at(1, 100 << 10, t0);
+        assert_eq!(b.total(), 300 << 10);
+        assert!(b.exceeded(start_cap));
+        b.ack_at(1, t0 + Duration::from_millis(10));
+        assert_eq!(b.total(), 0);
+        assert!(!b.is_congested());
+        let grown = b.cap();
+        assert!(grown > start_cap, "expected cap to grow when uncongested: {grown} <= {start_cap}");
+        assert_eq!(b.e2e_rtt(), Some(Duration::from_millis(10)));
+
+        // Sudden queue delay spike (+90 ms above 10 ms baseline) contracts the cap rapidly.
+        let t1 = t0 + Duration::from_millis(20);
+        b.note_record_at(2, 64 << 10, t1);
+        b.ack_at(2, t1 + Duration::from_millis(100));
+        assert!(b.is_congested());
+        assert!(b.cap() < grown, "expected cap to contract on queue delay: {} >= {grown}", b.cap());
+        assert!(b.cap() >= IN_FLIGHT_BYTES_MIN);
+
+        // Once queue delay clears, congestion flag resets and cap recovers.
+        let t2 = t1 + Duration::from_millis(110);
+        let contracted = b.cap();
+        b.note_record_at(3, 64 << 10, t2);
+        b.ack_at(3, t2 + Duration::from_millis(12));
+        assert!(!b.is_congested());
+        assert!(b.cap() > contracted);
     }
 
     #[test]
