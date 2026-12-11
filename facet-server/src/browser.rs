@@ -335,6 +335,10 @@ fn facet_prefs(cfg: &Config) -> Vec<(&'static str, serde_json::Value)> {
         ("apz.y_stationary_size_multiplier", json!("3.5")),
         ("apz.x_skate_size_multiplier", json!("2.0")),
         ("apz.displayport_expiry_ms", json!(15000)),
+        // Stop the browser from repainting and streaming a WebRender frame
+        // every 500 ms solely to blink the text caret; the client blinks the
+        // caret locally with zero network traffic (browser-UI only, invisible to pages).
+        ("ui.caretBlinkTime", json!(0)),
     ]
 }
 

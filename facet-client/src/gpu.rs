@@ -183,9 +183,32 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use std::num::NonZeroU32;
+
+    use glutin::api::cgl::context::PossiblyCurrentContext;
     use glutin::api::cgl::display::Display;
+    use glutin::api::cgl::surface::Surface;
     use glutin::config::ConfigTemplateBuilder;
     use glutin::prelude::*;
+    use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+
+    struct Window {
+        surface: Surface<WindowSurface>,
+        context: PossiblyCurrentContext,
+        _display: Display,
+    }
+
+    impl super::WindowSurface for Window {
+        fn resize(&self, w: NonZeroU32, h: NonZeroU32) {
+            // glutin 0.32 dispatches `-[NSOpenGLContext update]` onto the main
+            // queue via `dispatch2::run_on_main`, so resizing from the engine
+            // thread is safe.
+            self.surface.resize(&self.context, w, h);
+        }
+        fn swap(&self) -> Result<(), String> {
+            self.surface.swap_buffers(&self.context).map_err(|e| e.to_string())
+        }
+    }
 
     pub fn context(target: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn std::any::Any>), String> {
         let display = unsafe { Display::new(target.display) }.map_err(|e| format!("CGL display: {e}"))?;
@@ -199,10 +222,30 @@ mod platform {
         Ok((gl, Box::new((context, display))))
     }
 
-    /// CGL surfaces are resized with `-[NSOpenGLContext update]`, which
-    /// must run on the main thread: pictures are read back instead.
-    pub fn window_context(_: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn super::WindowSurface>), String> {
-        Err(String::new())
+    /// Zero-copy CGL window presentation on macOS (eliminates per-frame
+    /// `glReadPixels` stalls). Set `FACET_MACOS_READBACK=1` to force readback.
+    pub fn window_context(target: GpuTarget) -> Result<(Rc<dyn gleam::gl::Gl>, Box<dyn super::WindowSurface>), String> {
+        if std::env::var_os("FACET_MACOS_READBACK").is_some() {
+            return Err("disabled via FACET_MACOS_READBACK".into());
+        }
+        let window = target.window;
+        let display = unsafe { Display::new(target.display) }.map_err(|e| format!("CGL display: {e}"))?;
+        let template = ConfigTemplateBuilder::new().compatible_with_native_window(window).build();
+        let config = unsafe { display.find_configs(template) }
+            .map_err(|e| format!("CGL configs: {e}"))?
+            .min_by_key(|c| (c.alpha_size(), c.num_samples()))
+            .ok_or("no CGL config for the window")?;
+        let context = unsafe { display.create_context(&config, &attributes(Some(window))) }
+            .map_err(|e| format!("CGL context: {e}"))?;
+        let one = NonZeroU32::new(1).unwrap();
+        let surface = unsafe {
+            display.create_window_surface(&config, &SurfaceAttributesBuilder::<WindowSurface>::new().build(window, one, one))
+        }
+        .map_err(|e| format!("CGL window surface: {e}"))?;
+        let context = context.make_current(&surface).map_err(|e| format!("CGL current: {e}"))?;
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+        let gl = load(|s| display.get_proc_address(s));
+        Ok((gl, Box::new(Window { surface, context, _display: display })))
     }
 }
 

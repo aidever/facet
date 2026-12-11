@@ -257,7 +257,13 @@ pub struct Typing {
     guessed: u32,
     waits: Vec<u32>,
     typed_at: VecDeque<(u64, Instant)>,
+    /// Start of the current local caret blink phase (resets to visible on any
+    /// keystroke or caret movement; eliminates 500 ms server blink repaints).
+    blink_since: Option<Instant>,
 }
+
+/// Half-period of the local client-driven caret blink (530 ms visible, 530 ms hidden).
+const BLINK_HALF: Duration = Duration::from_millis(530);
 
 impl Typing {
     /// Edits are matched against the browser's line (else only typing).
@@ -311,6 +317,9 @@ impl Typing {
     /// A caret event: where the caret is, the field's style, and (from the
     /// browser's text field reports) its line.
     pub fn caret(&mut self, rect: Option<(f64, f64, f64, f64)>, style: Option<Style>, line: Option<Line>) {
+        if rect != self.caret {
+            self.blink_since = rect.map(|_| Instant::now());
+        }
         self.caret = rect;
         self.style = style;
         let (Some((x, y, _, h)), Some(_)) = (rect, &self.style) else {
@@ -386,6 +395,7 @@ impl Typing {
 
     /// An edit made (input number `q`): drawn if it can be.
     pub fn op(&mut self, q: u64, op: Op) {
+        self.blink_since = Some(Instant::now());
         if self.style.is_none() || self.caret.is_none() || !self.echo {
             return self.unknown(Some(q));
         }
@@ -513,11 +523,49 @@ impl Typing {
         self.ops.len() != before || self.active() != was
     }
 
+    /// Next instant when the local caret blink toggles phase (used to wake the
+    /// window event loop without polling when an editable field has focus).
+    pub fn next_blink_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.active() {
+            return None;
+        }
+        let since = self.blink_since?;
+        let style = self.style.as_ref()?;
+        style.background?;
+        self.caret?;
+        let elapsed_ms = now.saturating_duration_since(since).as_millis() as u64;
+        let half_ms = BLINK_HALF.as_millis() as u64;
+        let next_step = (elapsed_ms / half_ms + 1) * half_ms;
+        Some(since + Duration::from_millis(next_step))
+    }
+
+    /// Solid-background patch covering the server's static caret during the
+    /// hidden half of the local 530 ms blink cycle.
+    fn blink_hide_overlay(&self) -> Option<Overlay> {
+        let since = self.blink_since?;
+        let elapsed_ms = since.elapsed().as_millis() as u64;
+        if (elapsed_ms / BLINK_HALF.as_millis() as u64) % 2 == 0 {
+            return None; // visible phase: show the browser's static caret
+        }
+        let (x, y, cw, ch) = self.caret?;
+        let bg = self.style.as_ref()?.background?;
+        let w = (cw.ceil().max(2.0) as u32) + 2;
+        let h = ch.ceil().max(1.0) as u32;
+        let px = 0xff00_0000 | (bg[0] as u32) << 16 | (bg[1] as u32) << 8 | (bg[2] as u32);
+        Some(Overlay {
+            x: (x.floor() as i32) - 1,
+            y: y.round() as i32,
+            w,
+            h,
+            pixels: vec![px; (w * h) as usize],
+        })
+    }
+
     /// The guesses drawn, or None (nothing to draw, or it cannot be drawn
     /// as the page would: then the page's own picture is left as is).
     pub fn overlay(&self) -> Option<Overlay> {
         if !self.active() {
-            return None;
+            return self.blink_hide_overlay();
         }
         let style = self.style.as_ref()?;
         let data = find(style)?;

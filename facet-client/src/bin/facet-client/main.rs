@@ -227,6 +227,7 @@ enum UserEvent {
     Caret(Option<(f64, f64, f64, f64)>, Option<predict::Style>, Option<predict::Line>),
     Pick(serde_json::Value),
     Fullscreen(bool),
+    DownloadProgress { name: String, received: u64, total: u64 },
     Downloaded(PathBuf),
     /// Measured round trip (input -> server -> view stream), or None when
     /// unknown (disconnected).
@@ -880,8 +881,14 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                     continue;
                                 }
                                 KIND_FILE => {
-                                    if let Some(path) = downloads.handle(&payload) {
-                                        let _ = proxy.send_event(UserEvent::Downloaded(path));
+                                    match downloads.handle(&payload) {
+                                        Some(files::DownloadEvent::Progress { name, received, total }) => {
+                                            let _ = proxy.send_event(UserEvent::DownloadProgress { name, received, total });
+                                        }
+                                        Some(files::DownloadEvent::Done(path)) => {
+                                            let _ = proxy.send_event(UserEvent::Downloaded(path));
+                                        }
+                                        None => {}
                                     }
                                     continue;
                                 }
@@ -2007,6 +2014,11 @@ impl ApplicationHandler<UserEvent> for App {
         if self.hud.visible {
             push_deadline(now + Duration::from_millis(250));
         }
+        // Client-driven local caret blink: zero server frames while idle in a text field.
+        if let Some(d) = self.typing.next_blink_deadline(now) {
+            self.show_typing();
+            push_deadline(d);
+        }
         match next {
             Some(d) => el.set_control_flow(ControlFlow::WaitUntil(d)),
             None => el.set_control_flow(ControlFlow::Wait),
@@ -2218,6 +2230,18 @@ impl ApplicationHandler<UserEvent> for App {
                     self.page_fullscreen = false;
                     window.set_fullscreen(None);
                 }
+            }
+            UserEvent::DownloadProgress { name, received, total } => {
+                let msg = if total > 0 {
+                    let pct = ((received * 100) / total).min(100);
+                    format!("Downloading {name} ({pct}%)")
+                } else {
+                    format!("Downloading {name} ({:.1} MB)", received as f64 / (1024.0 * 1024.0))
+                };
+                self.hud.show_toast(msg.clone(), hud::Tone::Info, Duration::from_secs(2));
+                self.status = Some(msg);
+                self.update_title();
+                self.sync_hud();
             }
             UserEvent::Downloaded(path) => {
                 log(&format!("downloaded {}", path.display()));

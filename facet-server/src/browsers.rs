@@ -152,8 +152,19 @@ impl Browsers {
         if self.audio {
             cfg.pulse_server = crate::audio::start(&self.state.join("audio").join(&cfg.profile_id), shared.clone()).map(|a| a.server);
         }
+        let streams = Arc::new(files::StreamDownloads::default());
         let on_event = Box::new(move |b: &Browser, v: Value| match v["t"].as_str() {
             Some("download") => files::send_download(b.shared.clone(), &b.config().downloads, v["path"].as_str().unwrap_or("")),
+            Some("download-start") => streams.start(
+                b.shared.clone(),
+                b.config().downloads,
+                v["id"].as_u64().unwrap_or(0),
+                v["path"].as_str().unwrap_or(""),
+                v["part"].as_str().unwrap_or(""),
+                v["size"].as_u64().unwrap_or(0),
+            ),
+            Some("download-done") => streams.finish(v["id"].as_u64().unwrap_or(0), v["path"].as_str().unwrap_or("")),
+            Some("download-cancel") => streams.cancel(v["id"].as_u64().unwrap_or(0)),
             Some("pick") if b.shared.lock().viewers.is_empty() => {
                 b.send_input(&json!({"t": "picked", "id": v["id"], "paths": []}));
             }

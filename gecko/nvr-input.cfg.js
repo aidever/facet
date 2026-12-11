@@ -831,12 +831,14 @@ for (const type of ["focusin", "input", "selectionchange", "keyup", "mouseup"]) 
   }
 
   // ---- Downloads --------------------------------------------------------
-  // Every download that finishes is offered to the clients (the server
-  // streams the file; the client saves it to its own Downloads folder).
+  // Stream downloads to connected clients as they are written to disk so
+  // large files arrive at the client concurrently with the browser download.
   function watchDownloads() {
     const { Downloads } = ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs");
     Downloads.getList(Downloads.ALL).then(list => {
       const done = new WeakSet();
+      const started = new WeakMap();
+      let nextId = 1;
       list.addView({
         onDownloadAdded(d) {
           if (d.succeeded) {
@@ -844,9 +846,36 @@ for (const type of ["focusin", "input", "selectionchange", "keyup", "mouseup"]) 
           }
         },
         onDownloadChanged(d) {
-          if (d.succeeded && !done.has(d)) {
+          if (done.has(d)) {
+            return;
+          }
+          if (!started.has(d) && !d.succeeded && !d.canceled && !d.error && d.target && d.target.path) {
+            if (d.currentBytes > 0 || d.totalBytes > 0) {
+              const id = nextId++;
+              started.set(d, id);
+              send({
+                t: "download-start",
+                id,
+                path: d.target.path,
+                part: d.target.partFilePath || "",
+                size: d.totalBytes > 0 ? d.totalBytes : 0,
+              });
+            }
+          }
+          if (d.succeeded) {
             done.add(d);
-            send({ t: "download", path: d.target.path });
+            const id = started.get(d);
+            if (id) {
+              send({ t: "download-done", id, path: d.target.path });
+            } else {
+              send({ t: "download", path: d.target.path });
+            }
+          } else if (d.canceled || d.error) {
+            done.add(d);
+            const id = started.get(d);
+            if (id) {
+              send({ t: "download-cancel", id });
+            }
           }
         },
       });

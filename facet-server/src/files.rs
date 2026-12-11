@@ -8,11 +8,12 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use facet_proto::{frame, FILE_BEGIN, FILE_DATA, FILE_END, KIND_FILE};
@@ -23,6 +24,149 @@ use crate::hub::Shared;
 const CHUNK: usize = 256 << 10;
 
 static NEXT_DOWNLOAD: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Active,
+    Done,
+    Canceled,
+}
+
+struct StreamControl {
+    state: Mutex<(StreamState, PathBuf)>,
+    wake: Condvar,
+}
+
+/// Coordinates active streaming downloads per browser instance so large files
+/// are forwarded to clients as the browser writes them instead of waiting for
+/// the download to finish first.
+#[derive(Default)]
+pub struct StreamDownloads {
+    active: Mutex<HashMap<u64, Arc<StreamControl>>>,
+}
+
+impl StreamDownloads {
+    pub fn start(&self, shared: Arc<Shared>, dir: PathBuf, browser_id: u64, path: &str, part: &str, size: u64) {
+        let Ok(dir_canon) = dir.canonicalize() else { return };
+        let target = PathBuf::from(path);
+        // Validate that the target file sits inside the browser's download directory.
+        let Some(parent) = target.parent().and_then(|p| p.canonicalize().ok()) else { return };
+        if !parent.starts_with(&dir_canon) {
+            eprintln!("facet-server: refusing to stream {} (outside download directory)", target.display());
+            return;
+        }
+        let part_path = if !part.is_empty() {
+            let p = PathBuf::from(part);
+            if p.parent().and_then(|d| d.canonicalize().ok()).is_some_and(|d| d.starts_with(&dir_canon)) {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ctrl = Arc::new(StreamControl {
+            state: Mutex::new((StreamState::Active, target.clone())),
+            wake: Condvar::new(),
+        });
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(browser_id, ctrl.clone());
+        let name = safe_name(&target.file_name().unwrap_or_default().to_string_lossy());
+        let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+        thread::spawn(move || {
+            eprintln!("facet-server: streaming download {name} ({size} bytes)");
+            let begin = serde_json::json!({"name": name, "size": size}).to_string();
+            shared.broadcast(file_frame(id, FILE_BEGIN, begin.as_bytes()), false);
+            let mut buf = vec![0u8; CHUNK];
+            let mut offset = 0u64;
+            let mut file: Option<File> = None;
+            let mut opened_final = false;
+            let started = Instant::now();
+            loop {
+                let (st, final_path) = {
+                    let g = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.0, g.1.clone())
+                };
+                if st == StreamState::Canceled || shared.closed() {
+                    break;
+                }
+                // Switch to the final path once the browser finishes and renames the .part file.
+                if st == StreamState::Done && !opened_final {
+                    if let Ok(mut f) = File::open(&final_path) {
+                        if f.seek(SeekFrom::Start(offset)).is_ok() {
+                            file = Some(f);
+                            opened_final = true;
+                        }
+                    }
+                } else if file.is_none() {
+                    if let Some(p) = &part_path {
+                        if let Ok(mut f) = File::open(p) {
+                            let _ = f.seek(SeekFrom::Start(offset));
+                            file = Some(f);
+                        }
+                    }
+                    if file.is_none() {
+                        if let Ok(mut f) = File::open(&final_path) {
+                            let _ = f.seek(SeekFrom::Start(offset));
+                            file = Some(f);
+                            opened_final = true;
+                        }
+                    }
+                }
+                let mut read_any = false;
+                if let Some(f) = file.as_mut() {
+                    loop {
+                        shared.wait_for_queues(32);
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                offset += n as u64;
+                                read_any = true;
+                                shared.broadcast(file_frame(id, FILE_DATA, &buf[..n]), false);
+                            }
+                            Err(_) => {
+                                file = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if st == StreamState::Done && !read_any && opened_final {
+                    shared.broadcast(file_frame(id, FILE_END, &[]), false);
+                    eprintln!("facet-server: streamed download {name} ({offset} bytes in {:.1}s)", started.elapsed().as_secs_f64());
+                    return;
+                }
+                if st == StreamState::Done && !opened_final && started.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                if !read_any {
+                    let g = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.0 == StreamState::Active {
+                        let _ = ctrl.wake.wait_timeout(g, Duration::from_millis(40));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn finish(&self, browser_id: u64, path: &str) {
+        if let Some(ctrl) = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&browser_id) {
+            let mut g = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = StreamState::Done;
+            if !path.is_empty() {
+                g.1 = PathBuf::from(path);
+            }
+            ctrl.wake.notify_all();
+        }
+    }
+
+    pub fn cancel(&self, browser_id: u64) {
+        if let Some(ctrl) = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&browser_id) {
+            let mut g = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = StreamState::Canceled;
+            ctrl.wake.notify_all();
+        }
+    }
+}
 
 fn file_frame(id: u32, op: u8, data: &[u8]) -> Arc<Vec<u8>> {
     let mut p = Vec::with_capacity(5 + data.len());

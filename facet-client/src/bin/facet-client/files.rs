@@ -48,6 +48,15 @@ struct Incoming {
     part: PathBuf,
     file: File,
     name: String,
+    total: u64,
+    received: u64,
+    last_report: std::time::Instant,
+}
+
+/// Progress or completion event from streaming downloads.
+pub enum DownloadEvent {
+    Progress { name: String, received: u64, total: u64 },
+    Done(PathBuf),
 }
 
 /// Downloads being received on one connection. Unfinished ones are removed
@@ -62,8 +71,8 @@ impl Downloads {
         dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir)
     }
 
-    /// Handles one frame; returns the saved file when one is complete.
-    pub fn handle(&mut self, payload: &[u8]) -> Option<PathBuf> {
+    /// Handles one frame; returns progress updates or the saved path when complete.
+    pub fn handle(&mut self, payload: &[u8]) -> Option<DownloadEvent> {
         if payload.len() < 5 {
             return None;
         }
@@ -73,12 +82,24 @@ impl Downloads {
             FILE_BEGIN => {
                 let v: serde_json::Value = serde_json::from_slice(data).unwrap_or_default();
                 let name = safe_name(v["name"].as_str().unwrap_or("download"));
+                let total = v["size"].as_u64().unwrap_or(0);
                 let dir = Self::dir();
                 let part = unique(&dir, &format!("{name}.part"));
                 match std::fs::create_dir_all(&dir).and_then(|_| File::create(&part)) {
                     Ok(file) => {
-                        log(&format!("download: receiving {name} ({} bytes)", v["size"]));
-                        self.active.insert(id, Incoming { part, file, name });
+                        log(&format!("download: receiving {name} ({total} bytes)"));
+                        self.active.insert(
+                            id,
+                            Incoming {
+                                part,
+                                file,
+                                name: name.clone(),
+                                total,
+                                received: 0,
+                                last_report: std::time::Instant::now(),
+                            },
+                        );
+                        return Some(DownloadEvent::Progress { name, received: 0, total });
                     }
                     Err(e) => log(&format!("download: cannot write {}: {e}", part.display())),
                 }
@@ -89,6 +110,16 @@ impl Downloads {
                         log(&format!("download {}: {e}", d.name));
                         let d = self.active.remove(&id).unwrap();
                         let _ = std::fs::remove_file(d.part);
+                    } else {
+                        d.received += data.len() as u64;
+                        if d.last_report.elapsed() >= std::time::Duration::from_millis(400) {
+                            d.last_report = std::time::Instant::now();
+                            return Some(DownloadEvent::Progress {
+                                name: d.name.clone(),
+                                received: d.received,
+                                total: d.total,
+                            });
+                        }
                     }
                 }
             }
@@ -99,7 +130,7 @@ impl Downloads {
                 return match std::fs::rename(&d.part, &dest) {
                     Ok(()) => {
                         log(&format!("download saved: {}", dest.display()));
-                        Some(dest)
+                        Some(DownloadEvent::Done(dest))
                     }
                     Err(e) => {
                         log(&format!("download {}: {e}", d.name));
