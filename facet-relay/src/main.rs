@@ -77,6 +77,8 @@ fn tcp_relay(client: TcpStream, to: &str) -> std::io::Result<()> {
     let server = connect_small(addr)?;
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
+    sock::enable_bbr(&client);
+    sock::enable_bbr(&server);
     sock::set_int(&client, libc::IPPROTO_TCP, sock::NOTSENT_LOWAT, LOWAT);
     let (c2, s2) = (client.try_clone()?, server.try_clone()?);
     let up = thread::spawn(move || pipe(c2, s2));
@@ -186,6 +188,24 @@ mod sock {
         // SAFETY: a c_int by pointer with its size.
         unsafe { libc::setsockopt(s.as_raw_fd(), level, opt, &v as *const _ as *const libc::c_void, 4) == 0 }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn enable_bbr(s: &impl AsRawFd) {
+        let name = b"bbr";
+        unsafe {
+            let _ = libc::setsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_CONGESTION,
+                name.as_ptr() as *const libc::c_void,
+                name.len() as libc::socklen_t,
+            );
+        }
+        set_int(s, libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn enable_bbr(_s: &impl AsRawFd) {}
 
     /// Waits until the socket takes more (with NOTSENT_LOWAT: little unsent).
     pub fn wait_writable(s: &TcpStream) {

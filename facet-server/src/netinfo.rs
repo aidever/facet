@@ -88,6 +88,38 @@ pub fn set_notsent_lowat(fd: RawFd, bytes: u32) -> bool {
     }
 }
 
+/// Switches a TCP socket to BBR congestion control when the kernel supports it.
+/// Safe no-op if `tcp_bbr` is unavailable.
+pub fn enable_bbr(fd: RawFd) -> bool {
+    let name = b"bbr";
+    // SAFETY: passes a valid byte slice and its length to TCP_CONGESTION.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            name.as_ptr() as *const libc::c_void,
+            name.len() as libc::socklen_t,
+        ) == 0
+    }
+}
+
+/// Disables delayed ACK on interactive TCP sockets so small input/control
+/// packets are acknowledged immediately rather than waiting 40 ms.
+pub fn set_quickack(fd: RawFd) -> bool {
+    let v: libc::c_int = 1;
+    // SAFETY: passes a c_int by pointer with its size.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &v as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
 /// The unsent-data limit for a connection measured at `s`, if the
 /// measurement is good enough to go by.
 pub fn lowat_for(s: &TcpStats) -> Option<u32> {

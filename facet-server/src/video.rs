@@ -110,7 +110,7 @@ impl Video {
                 let d = shared.video_drops.load(Ordering::Relaxed);
                 let q = if d != drops {
                     (quality * 0.7).max(MIN_QUALITY)
-                } else if quality < 1.0 && changed.elapsed() >= Duration::from_secs(10) {
+                } else if quality < 1.0 && changed.elapsed() >= Duration::from_secs(5) {
                     (quality * 1.25).min(1.0)
                 } else {
                     quality
@@ -206,7 +206,7 @@ impl Stream {
     fn encode(&mut self, key: u64, raw: &RawFrame, quality: f64) -> Option<(Vec<u8>, bool)> {
         let layout: Vec<PlaneInfo> = raw.planes.iter().map(|(p, _)| *p).collect();
         let size = encoded_size(layout[0].width, layout[0].height);
-        let bps = (size.0 as f64 * size.1 as f64 * 30.0 * BITS_PER_PIXEL * quality).clamp(200_000.0, 8_000_000.0) as u32;
+        let bps = (size.0 as f64 * size.1 as f64 * 30.0 * BITS_PER_PIXEL * quality).clamp(200_000.0, 6_000_000.0) as u32;
         // A new bitrate takes a new encoder (and a keyframe).
         if self.enc.as_ref().is_some_and(|e| e.layout != layout || e.bps.abs_diff(bps) > e.bps / 8) {
             self.enc = None;
@@ -214,7 +214,7 @@ impl Stream {
         if self.enc.is_none() {
             let config = EncoderConfig::new()
                 .bitrate(BitRate::from_bps(bps))
-                .max_frame_rate(FrameRate::from_hz(30.0))
+                .max_frame_rate(FrameRate::from_hz(60.0))
                 .rate_control_mode(RateControlMode::Bitrate)
                 .skip_frames(false);
             let encoder = match Encoder::with_api_config(OpenH264API::from_source(), config) {

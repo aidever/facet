@@ -562,6 +562,35 @@ fn session(
                     const IMG_CACHE_CAP: usize = 576;
                     let mut img_cache: HashMap<[u8; 16], Arc<Vec<u8>>> = HashMap::new();
                     let mut img_order: VecDeque<[u8; 16]> = VecDeque::new();
+                    // Parallel WebP decode pool: multi-image page loads decode across
+                    // CPU cores without blocking `pong`, `echo`, cursor, audio, or video.
+                    type ImgJob = (Vec<u8>, mpsc::SyncSender<Option<Arc<Vec<u8>>>>);
+                    let (img_job_tx, img_job_rx) = mpsc::channel::<ImgJob>();
+                    let img_job_rx = Arc::new(Mutex::new(img_job_rx));
+                    let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4);
+                    for i in 0..workers {
+                        let rx = img_job_rx.clone();
+                        let _ = thread::Builder::new().name(format!("webp-dec-{i}")).spawn(move || {
+                            loop {
+                                let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                                let Ok((webp, reply)) = job else { break };
+                                let px = facet::decode_webp_bgra(&webp).map(Arc::new);
+                                let _ = reply.send(px);
+                            }
+                        });
+                    }
+                    let mut pending_imgs: VecDeque<(u64, [u8; 16], mpsc::Receiver<Option<Arc<Vec<u8>>>>)> = VecDeque::new();
+                    let cache_put = |cache: &mut HashMap<[u8; 16], Arc<Vec<u8>>>, order: &mut VecDeque<[u8; 16]>, hash: [u8; 16], px: Arc<Vec<u8>>| {
+                        if !cache.contains_key(&hash) {
+                            order.push_back(hash);
+                        }
+                        cache.insert(hash, px);
+                        while order.len() > IMG_CACHE_CAP {
+                            if let Some(old) = order.pop_front() {
+                                cache.remove(&old);
+                            }
+                        }
+                    };
                     loop {
                         let frames = match frx.recv() {
                             Ok(Incoming::Frame(k, p)) => merge.tcp(k, p),
@@ -576,44 +605,71 @@ fn session(
                         for (kind, payload) in frames {
                             let msg = match kind {
                                 KIND_RECORD => {
+                                    while let Some((key, hash, rx)) = pending_imgs.pop_front() {
+                                        match rx.recv().ok().flatten() {
+                                            Some(px) => {
+                                                cache_put(&mut img_cache, &mut img_order, hash, px.clone());
+                                                if rtx.send(EngineMsg::Image(key, px)).is_err() {
+                                                    return Ok(());
+                                                }
+                                            }
+                                            None => log(&format!("image {key:x}: undecodable WebP")),
+                                        }
+                                    }
                                     let rec = facet::decode_record(&payload)?;
                                     records.push(payload);
                                     EngineMsg::Record(rec)
                                 }
-                                KIND_RECORD_XOR => match records.decode(&payload) {
-                                    Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
-                                    None => {
-                                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record XOR without its base"))
-                                    }
-                                },
-                                KIND_IMAGE if payload.len() > 8 => {
-                                    let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                                    match facet::decode_webp_bgra(&payload[8..]) {
-                                        Some(px) => {
-                                            let px = Arc::new(px);
-                                            let digest = Sha256::digest(&payload[8..]);
-                                            let mut hash = [0u8; 16];
-                                            hash.copy_from_slice(&digest[..16]);
-                                            if !img_cache.contains_key(&hash) {
-                                                img_order.push_back(hash);
-                                            }
-                                            img_cache.insert(hash, px.clone());
-                                            while img_order.len() > IMG_CACHE_CAP {
-                                                if let Some(old) = img_order.pop_front() {
-                                                    img_cache.remove(&old);
+                                KIND_RECORD_XOR => {
+                                    while let Some((key, hash, rx)) = pending_imgs.pop_front() {
+                                        match rx.recv().ok().flatten() {
+                                            Some(px) => {
+                                                cache_put(&mut img_cache, &mut img_order, hash, px.clone());
+                                                if rtx.send(EngineMsg::Image(key, px)).is_err() {
+                                                    return Ok(());
                                                 }
                                             }
-                                            EngineMsg::Image(key, px)
+                                            None => log(&format!("image {key:x}: undecodable WebP")),
                                         }
+                                    }
+                                    match records.decode(&payload) {
+                                        Some(p) => EngineMsg::Record(facet::decode_record(&p)?),
                                         None => {
-                                            log(&format!("image {key:x}: undecodable WebP"));
-                                            continue;
+                                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "record XOR without its base"))
                                         }
+                                    }
+                                }
+                                KIND_IMAGE if payload.len() > 8 => {
+                                    let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                    let digest = Sha256::digest(&payload[8..]);
+                                    let mut hash = [0u8; 16];
+                                    hash.copy_from_slice(&digest[..16]);
+                                    if let Some(px) = img_cache.get(&hash).cloned() {
+                                        EngineMsg::Image(key, px)
+                                    } else {
+                                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                        if img_job_tx.send((payload[8..].to_vec(), reply_tx)).is_ok() {
+                                            pending_imgs.push_back((key, hash, reply_rx));
+                                        }
+                                        continue;
                                     }
                                 }
                                 KIND_IMAGE_REF if payload.len() == 24 => {
                                     let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
                                     let hash: [u8; 16] = payload[8..24].try_into().unwrap();
+                                    if !img_cache.contains_key(&hash) {
+                                        while let Some((pk, ph, rx)) = pending_imgs.pop_front() {
+                                            match rx.recv().ok().flatten() {
+                                                Some(px) => {
+                                                    cache_put(&mut img_cache, &mut img_order, ph, px.clone());
+                                                    if rtx.send(EngineMsg::Image(pk, px)).is_err() {
+                                                        return Ok(());
+                                                    }
+                                                }
+                                                None => log(&format!("image {pk:x}: undecodable WebP")),
+                                            }
+                                        }
+                                    }
                                     match img_cache.get(&hash) {
                                         Some(px) => {
                                             if let Some(pos) = img_order.iter().position(|h| h == &hash) {
@@ -1621,7 +1677,7 @@ impl LatencyLog {
 
 /// How long the window size must settle before the browser follows it.
 /// Each browser resize relayouts and resends the whole scene.
-const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+const RESIZE_SETTLE: Duration = Duration::from_millis(80);
 
 impl App {
     fn window_resized(&mut self, size: PhysicalSize<u32>) {
@@ -2150,6 +2206,19 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let _ = tx.send(EngineMsg::Wheel(dx as f32, dy as f32, mode));
                     }
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                if !self.input.view_only && delta != 0.0 {
+                    self.flush_mouse_move();
+                    let (x, y) = self.input.remote_pos();
+                    let m = self.input.mods() | 2; // Ctrl modifier for browser zoom
+                    let dy = -delta * 120.0;
+                    let q = INPUT_TIMES.sent(false);
+                    let fast = facet_proto::input::is_fast("wh");
+                    let barrier = !fast && facet_proto::input::is_barrier(Some("wh"), true);
+                    let raw = format!("{{\"t\":\"wh\",\"x\":{x},\"y\":{y},\"dx\":0,\"dy\":{dy},\"mode\":0,\"m\":{m},\"q\":{q}");
+                    self.input.outbox.send_fast_raw(raw, fast, barrier);
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
