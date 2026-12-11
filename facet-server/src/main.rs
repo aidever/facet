@@ -494,6 +494,9 @@ impl Server {
                 // A client that reports what it has drawn gets flow control;
                 // one that numbers its input events, their echoes.
                 let cap = |name: &str| hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == name));
+                let resume = hello["resume"]
+                    .as_object()
+                    .and_then(|r| Some((r.get("gen")?.as_u64()?, r.get("pos")?.as_u64()? as usize)));
                 let session = session_id(&hello).filter(|_| cap("drawn") || cap("echo"));
                 let mut drawn = None;
                 let mut echo = None;
@@ -518,6 +521,8 @@ impl Server {
                     cap("imgcache"),
                     cap("dup"),
                     cap("qaudio"),
+                    cap("resume"),
+                    resume,
                     down.clone(),
                 );
                 if let Some(d) = &down {
@@ -580,6 +585,8 @@ impl Server {
         imgcache: bool,
         dup: bool,
         qaudio: bool,
+        resume_cap: bool,
+        resume: Option<(u64, usize)>,
         down: Option<Arc<datagrams::Downlink>>,
     ) -> std::io::Result<()> {
         let shared = &browser.shared;
@@ -598,7 +605,22 @@ impl Server {
             }
         }
         let id = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
-        let mut next = hub.base;
+        let can_resume = resume.and_then(|(g, p)| {
+            (g == hub.generation
+                && p >= hub.base
+                && p <= hub.end()
+                && (p >= hub.tail_base || hub.segments.iter().any(|s| s.start == p)))
+            .then_some(p)
+        });
+        let resumed = can_resume.is_some();
+        let mut next = can_resume.unwrap_or(hub.base);
+        if resumed {
+            eprintln!(
+                "facet-server: viewer {id}: incremental resume at pos {next} (head {}, {} frames behind)",
+                hub.end(),
+                hub.end().saturating_sub(next)
+            );
+        }
         hub.viewers.insert(id, Viewer { next, ..Default::default() });
         // The font files of the log so far; later ones go out with the
         // KIND_FONT frame that announces them.
@@ -633,15 +655,22 @@ impl Server {
             let mut audio_seq = 0u32;
             let access = serde_json::json!({"t": "access", "access": grant.level.name(), "profile": browser.config().profile_id});
             w.raw(&frame(KIND_EVENT, access.to_string().as_bytes()))?;
-            // The client renders nothing between "replay" and "live": the
-            // first batch below is the whole stored log, i.e. the past.
-            w.raw(&frame(KIND_EVENT, br#"{"t":"replay"}"#))?;
+            if resumed {
+                let ev = serde_json::json!({"t": "resumed", "gen": generation, "pos": next}).to_string();
+                w.raw(&frame(KIND_EVENT, ev.as_bytes()))?;
+                w.copy_segments(true);
+            } else {
+                // The client renders nothing between "replay" and "live": the
+                // first batch below is the whole stored log, i.e. the past.
+                w.raw(&frame(KIND_EVENT, br#"{"t":"replay"}"#))?;
+            }
             for f in font_data.drain(..) {
                 w.raw(&f)?;
             }
             w.flush()?;
             let ping = Arc::new(frame(KIND_EVENT, br#"{"t":"ping"}"#));
-            let mut live_sent = false;
+            let mut live_sent = resumed;
+            let mut synced_pos = next;
             // Log frames of the last round that were not written because
             // newer ones came in: merged with those (see below).
             let mut carry: Vec<Frame> = Vec::new();
@@ -849,9 +878,15 @@ impl Server {
                 }
                 if !live_sent {
                     live_sent = true;
-                    w.raw(&frame(KIND_EVENT, br#"{"t":"live"}"#))?;
+                    let ev = serde_json::json!({"t": "live", "gen": generation, "pos": next}).to_string();
+                    w.raw(&frame(KIND_EVENT, ev.as_bytes()))?;
+                    synced_pos = next;
                     // The past is not worth copying; the present is.
                     w.copy_segments(true);
+                } else if resume_cap && carry.is_empty() && next != synced_pos {
+                    let ev = serde_json::json!({"t": "sync", "gen": generation, "pos": next}).to_string();
+                    w.raw(&frame(KIND_EVENT, ev.as_bytes()))?;
+                    synced_pos = next;
                 }
                 w.flush()?;
                 stats.maybe_log();

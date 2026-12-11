@@ -567,6 +567,7 @@ fn record_reader(browser: Arc<Browser>, generation: u64, fifo: PathBuf) {
         f
     });
     let mut n = 0u64;
+    let mut refiner = crate::images::Refiner::spawn(browser.shared.clone(), generation);
     loop {
         let mut len = [0u8; 4];
         if r.read_exact(&mut len).is_err() {
@@ -597,15 +598,19 @@ fn record_reader(browser: Arc<Browser>, generation: u64, fifo: PathBuf) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("facet-server: undecodable record ({e}); passed on as is");
-                crate::images::Rewritten { frames: vec![frame(KIND_RECORD, &buf)], fonts: Vec::new() }
+                crate::images::Rewritten {
+                    frames: vec![frame(KIND_RECORD, &buf)],
+                    fonts: Vec::new(),
+                    deferred: Vec::new(),
+                    touched_keys: Vec::new(),
+                    deleted_keys: Vec::new(),
+                }
             }
         };
-        for (hash, data) in r.fonts {
-            browser.shared.add_font(generation, hash, data);
+        for (hash, data) in &r.fonts {
+            browser.shared.add_font(generation, *hash, data.clone());
         }
-        for f in r.frames {
-            browser.shared.log(generation, f);
-        }
+        refiner.log_and_enqueue(&browser.shared, generation, r);
         browser.shared.maybe_compact(generation);
         n += 1;
         if n % 5000 == 0 {

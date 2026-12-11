@@ -195,6 +195,7 @@ impl Shared {
         hub.tail_bytes += frame.len();
         hub.frames.push(Arc::new(frame));
         hub.times.push(Instant::now());
+        let max_log = self.max_log;
         if hub.tail_bytes >= SEGMENT {
             // Seal what every viewer already has (a viewer sent part of the
             // tail must get the rest as frames, not as a segment).
@@ -206,25 +207,60 @@ impl Shared {
             let n = cut - hub.tail_base;
             let raw_len: usize = hub.frames[..n].iter().map(|f| f.len()).sum();
             if raw_len >= SEGMENT / 2 {
+                // Drain the slice under the lock and compress outside the lock so
+                // live viewers and incoming frames never stall on zstd sealing.
+                let drained_frames: Vec<Frame> = hub.frames.drain(..n).collect();
+                let drained_times: Vec<Instant> = hub.times.drain(..n).collect();
+                let start = hub.tail_base;
+                hub.tail_bytes -= raw_len;
+                hub.tail_base = cut;
+                let gen_now = hub.generation;
+                drop(hub);
+
                 let mut raw = Vec::with_capacity(raw_len);
-                for f in &hub.frames[..n] {
+                for f in &drained_frames {
                     raw.extend_from_slice(f);
                 }
-                match zstd::bulk::compress(&raw, 3) {
+                match zstd::bulk::compress(&raw, 1) {
                     Ok(data) => {
-                        let start = hub.tail_base;
-                        hub.bytes = hub.bytes - raw_len + data.len();
-                        hub.tail_bytes -= raw_len;
-                        hub.segments.push(Segment { start, data: Arc::new(data) });
-                        hub.frames.drain(..n);
-                        hub.times.drain(..n);
-                        hub.tail_base = cut;
+                        let mut hub = self.lock();
+                        if hub.generation == gen_now && !hub.truncated && hub.tail_base >= cut {
+                            hub.segments.push(Segment { start, data: Arc::new(data) });
+                            hub.bytes = hub.segments.iter().map(|s| s.data.len()).sum::<usize>() + hub.tail_bytes;
+                            if hub.bytes > max_log {
+                                eprintln!(
+                                    "facet-server: replay log reached {} MiB; dropped (connected clients continue, a new one restarts the browser)",
+                                    hub.bytes >> 20
+                                );
+                                let end = hub.end();
+                                hub.clear_log(end);
+                                hub.truncated = true;
+                            }
+                        }
                     }
-                    Err(e) => eprintln!("facet-server: compressing the replay log: {e}"),
+                    Err(e) => {
+                        eprintln!("facet-server: compressing the replay log: {e}");
+                        let mut hub = self.lock();
+                        if hub.generation == gen_now && !hub.truncated && hub.tail_base == cut {
+                            let old_tail = std::mem::take(&mut hub.frames);
+                            let old_times = std::mem::take(&mut hub.times);
+                            let mut restored = drained_frames;
+                            restored.extend(old_tail);
+                            let mut restored_times = drained_times;
+                            restored_times.extend(old_times);
+                            hub.frames = restored;
+                            hub.times = restored_times;
+                            hub.tail_base = start;
+                            hub.tail_bytes += raw_len;
+                            hub.bytes = hub.segments.iter().map(|s| s.data.len()).sum::<usize>() + hub.tail_bytes;
+                        }
+                    }
                 }
+                self.notify();
+                return;
             }
         }
-        if hub.bytes > self.max_log {
+        if hub.bytes > max_log {
             eprintln!(
                 "facet-server: replay log reached {} MiB; dropped (connected clients continue, a new one restarts the browser)",
                 hub.bytes >> 20

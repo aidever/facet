@@ -28,10 +28,14 @@ pub fn connect(
     fonts: &[String],
     images: &[String],
     session: &str,
+    resume: Option<(u64, usize)>,
 ) -> io::Result<Tls> {
     let mut extra = serde_json::json!({ "session": session });
     if role == "view" {
-        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "vdiff", "dup", "imgcache", "qaudio"]);
+        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "vdiff", "dup", "imgcache", "qaudio", "resume"]);
+        if let Some((gen, pos)) = resume {
+            extra["resume"] = serde_json::json!({"gen": gen, "pos": pos});
+        }
     }
     if !fonts.is_empty() {
         extra["fonts"] = serde_json::json!(fonts);

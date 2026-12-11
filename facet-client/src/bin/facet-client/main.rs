@@ -293,6 +293,38 @@ fn start_gpu(mode: GpuMode, target: Option<GpuTarget>) -> Option<Rc<Gpu>> {
     }
 }
 
+/// Persistent renderer state kept across reconnects so transient cross-border
+/// drops can resume incrementally (`"resume"` cap) without a full replay.
+struct ResumeCtx {
+    tx: mpsc::Sender<EngineMsg>,
+    rx: mpsc::Receiver<EngineMsg>,
+    session: Session,
+    frames: HashMap<DocumentId, Frame>,
+    popups: Vec<(i32, i32, i32, i32)>,
+    popup_docs: Vec<Option<DocumentId>>,
+    resume_pos: Option<(u64, usize)>,
+}
+
+impl ResumeCtx {
+    fn new(gpu: Option<Rc<Gpu>>) -> Self {
+        let (tx, rx) = mpsc::channel::<EngineMsg>();
+        let session = Session::with_gpu(tx.clone(), gpu);
+        ResumeCtx {
+            tx,
+            rx,
+            session,
+            frames: HashMap::new(),
+            popups: Vec::new(),
+            popup_docs: Vec::new(),
+            resume_pos: None,
+        }
+    }
+
+    fn drain_stale(&self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
 /// Keeps the client connected: connects, streams until the connection
 /// ends, and reconnects with back-off. Runs the WebRender engine, so it
 /// needs a large stack.
@@ -305,11 +337,12 @@ fn connection(
     gpu: (GpuMode, Option<GpuTarget>),
 ) {
     let gpu = start_gpu(gpu.0, gpu.1);
+    let mut ctx = ResumeCtx::new(gpu.clone());
     let mut delay = Duration::from_secs(1);
     let mut rejected = 0;
     loop {
         let started = Instant::now();
-        let end = session(&link, &outbox, &proxy, &latest, audio.clone(), gpu.clone());
+        let end = session(&link, &outbox, &proxy, &latest, audio.clone(), gpu.clone(), &mut ctx);
         outbox.set(None);
         let why = match end {
             End::Fatal(msg) => {
@@ -409,6 +442,7 @@ fn session(
     latest: &Arc<Mutex<Option<Frame>>>,
     audio: Option<Arc<audio::Audio>>,
     gpu: Option<Rc<Gpu>>,
+    ctx: &mut ResumeCtx,
 ) -> End {
     let classify = |e: std::io::Error| {
         let s = e.to_string();
@@ -421,6 +455,7 @@ fn session(
             End::Retry(s)
         }
     };
+    ctx.drain_stale();
     log(&format!("connecting to {}", link.server));
     IMG_CACHE_HITS.store(0, Ordering::Relaxed);
     IMG_CACHE_TOTAL.store(0, Ordering::Relaxed);
@@ -433,9 +468,9 @@ fn session(
     let input_handle = {
         let link = link.clone();
         let sid = session_id.clone();
-        thread::spawn(move || net::connect(&link, "input", None, &[], &[], &sid))
+        thread::spawn(move || net::connect(&link, "input", None, &[], &[], &sid, None))
     };
-    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed(), &disk_images.listed(), &session_id) {
+    let view = match net::connect(link, "view", Some(VIEW_TIMEOUT), &fonts.listed(), &disk_images.listed(), &session_id, ctx.resume_pos) {
         Ok(v) => v,
         Err(e) => return classify(e),
     };
@@ -556,14 +591,14 @@ fn session(
             let _ = ftx.send(Incoming::End(r));
         })
         .unwrap_or_else(|e| fail(format!("view thread: {e}")));
-    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let tx = ctx.tx.clone();
     let backlog = Arc::new(Backlog::default());
     *ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
     // Dedicated video decoding thread: keeps OpenH264 decode off the net
     // thread so audio, cursor, caret and page records are never stalled by video.
     let (vtx, vrx) = mpsc::sync_channel::<Vec<u8>>(8);
-    {
+    let video_thread = {
         let (tx, outbox) = (tx.clone(), outbox.clone());
         thread::Builder::new()
             .name("video".into())
@@ -579,8 +614,8 @@ fn session(
                     }
                 }
             })
-            .unwrap_or_else(|e| fail(format!("video thread: {e}")));
-    }
+            .unwrap_or_else(|e| fail(format!("video thread: {e}")))
+    };
     // Background font indexer for typing prediction: avoids blocking first
     // paint on parsing 30+ MB of TTF/TTC tables.
     let (font_tx, font_rx) = mpsc::channel::<Arc<Vec<u8>>>();
@@ -597,7 +632,7 @@ fn session(
     // kept in strict order), so `net` never blocks `pong`, `cursor`, `caret`,
     // `audio`, `video`, or `INPUT_TIMES.echoed` behind slow frames.
     let (rtx, rrx) = mpsc::sync_channel::<EngineMsg>(128);
-    {
+    let gate_thread = {
         let (tx, backlog, alive) = (tx.clone(), backlog.clone(), alive.clone());
         thread::Builder::new()
             .name("record-gate".into())
@@ -614,9 +649,9 @@ fn session(
                     }
                 }
             })
-            .unwrap_or_else(|e| fail(format!("record-gate thread: {e}")));
-    }
-    {
+            .unwrap_or_else(|e| fail(format!("record-gate thread: {e}")))
+    };
+    let net_thread = {
         let (tx, rtx, proxy, fatal, outbox, pings) = (tx.clone(), rtx, proxy.clone(), fatal.clone(), outbox.clone(), pings.clone());
         thread::Builder::new()
             .name("net".into())
@@ -813,7 +848,7 @@ fn session(
                                 KIND_EVENT => {
                                     let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
                                     let ev = match v["t"].as_str().unwrap_or("") {
-                                        "title" | "popups" | "log" | "replay" | "live" | "echo" => {
+                                        "title" | "popups" | "log" | "replay" | "resumed" | "live" | "sync" | "echo" => {
                                             if let Some(q) = v["q"].as_u64().filter(|_| v["t"] == "echo") {
                                                 INPUT_TIMES.echoed(q);
                                             }
@@ -902,12 +937,16 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                 })();
                 let _ = tx.send(EngineMsg::Closed(result.err().map(|e| e.to_string())));
             })
-            .unwrap_or_else(|e| fail(format!("network thread: {e}")));
-    }
-    let why = engine(tx, rx, proxy, latest, &backlog, outbox, gpu);
+            .unwrap_or_else(|e| fail(format!("network thread: {e}")))
+    };
+    let why = engine(ctx, proxy, latest, &backlog, outbox, gpu);
     alive.store(false, Ordering::Relaxed);
     backlog.drawn(0);
     let _ = view_sock.shutdown(std::net::Shutdown::Both);
+    let _ = net_thread.join();
+    let _ = gate_thread.join();
+    let _ = video_thread.join();
+    ctx.drain_stale();
     if let Some(msg) = fatal.lock().unwrap().take() {
         return End::Fatal(msg);
     }
@@ -917,14 +956,14 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
 /// Applies records to the WebRender session and publishes composed frames
 /// (window plus popups). Returns why the stream ended.
 fn engine(
-    tx: mpsc::Sender<EngineMsg>,
-    rx: mpsc::Receiver<EngineMsg>,
+    ctx: &mut ResumeCtx,
     proxy: &EventLoopProxy<UserEvent>,
     latest: &Arc<Mutex<Option<Frame>>>,
     backlog: &Backlog,
     outbox: &Outbox,
     gpu: Option<Rc<Gpu>>,
 ) -> String {
+    let ResumeCtx { tx: ctx_tx, rx, session, frames, popups, popup_docs, resume_pos } = ctx;
     // Live records drawn (a running total), reported to the server, which
     // keeps only a round trip's worth of pictures on the way.
     let mut drawn_live = 0u64;
@@ -940,22 +979,21 @@ fn engine(
     // drawn in the last round, given back to the record-gate thread.
     let mut building: HashMap<DocumentId, (VecDeque<(u64, u64, Instant)>, Instant)> = HashMap::new();
     let mut released = 0usize;
-    let mut first_frame = true;
-    let mut session = Session::with_gpu(tx, gpu);
+    let mut first_frame = frames.is_empty();
     // The GPU draws the window from here; else the window thread shows `latest`.
     let presents = session.presents();
     SCREEN.presents.store(presents, Ordering::SeqCst);
     let mut compose_failed = false;
     let mut last_view = None;
     let mut dirty = Vec::new();
-    // Open popups as reported by the browser: (x, y, w, h) in window pixels.
-    let mut popups: Vec<(i32, i32, i32, i32)> = Vec::new();
-    let mut popup_docs: Vec<Option<DocumentId>> = Vec::new();
-    let mut frames: HashMap<DocumentId, Frame> = HashMap::new();
     // Between the server's "replay" and "live": the records are the session's
     // past. They are applied but not drawn, so the client gets to the present
     // as fast as the data arrives and shows no outdated pictures.
     let mut catching_up = false;
+    // True once a live record has been applied since the last server `sync`
+    // checkpoint; if the link drops mid-batch before `sync`, we fall back to
+    // a clean full replay on reconnect instead of risking duplicate keys.
+    let mut dirty_since_sync = false;
     // Video statistics, logged every 10 s while video plays.
     let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
     // Recording time of the newest record whose frame is built, and how old
@@ -1029,16 +1067,19 @@ fn engine(
                     // The past (replay) is applied as fast as it comes.
                     if catching_up {
                         released += 1;
-                    } else if rec.generate_frame {
-                        let now = Instant::now();
-                        let b = building.entry(rec.document_id).or_insert_with(|| (VecDeque::new(), now));
-                        if b.0.is_empty() {
-                            b.1 = now;
-                        }
-                        b.0.push_back((rec.time_ns, std::mem::take(&mut echo), now));
                     } else {
-                        released += 1;
-                        drawn_live += 1;
+                        dirty_since_sync = true;
+                        if rec.generate_frame {
+                            let now = Instant::now();
+                            let b = building.entry(rec.document_id).or_insert_with(|| (VecDeque::new(), now));
+                            if b.0.is_empty() {
+                                b.1 = now;
+                            }
+                            b.0.push_back((rec.time_ns, std::mem::take(&mut echo), now));
+                        } else {
+                            released += 1;
+                            drawn_live += 1;
+                        }
                     }
                     if records == 1 {
                         log("first record received");
@@ -1104,11 +1145,37 @@ fn engine(
                         // The next record reflects input up to this number.
                         Some("echo") if !catching_up => echo = echo.max(v["q"].as_u64().unwrap_or(0)),
                         Some("replay") => {
+                            if session.records > 0 {
+                                *session = Session::with_gpu(ctx_tx.clone(), gpu.clone());
+                                frames.clear();
+                                popups.clear();
+                                popup_docs.clear();
+                                building.clear();
+                                dirty.clear();
+                                last_view = None;
+                                first_frame = true;
+                            }
+                            *resume_pos = None;
+                            dirty_since_sync = false;
                             catching_up = true;
                             let _ = proxy.send_event(UserEvent::Loading(true));
                         }
+                        Some("resumed") => {
+                            catching_up = false;
+                            dirty_since_sync = false;
+                            first_frame = false;
+                            if let (Some(g), Some(p)) = (v["gen"].as_u64(), v["pos"].as_u64()) {
+                                *resume_pos = Some((g, p as usize));
+                                log(&format!("resumed incrementally at gen {g} pos {p}"));
+                            }
+                            let _ = proxy.send_event(UserEvent::Loading(false));
+                        }
                         Some("live") => {
                             catching_up = false;
+                            dirty_since_sync = false;
+                            if let (Some(g), Some(p)) = (v["gen"].as_u64(), v["pos"].as_u64()) {
+                                *resume_pos = Some((g, p as usize));
+                            }
                             log(&format!("caught up after {records} records"));
                             let _ = proxy.send_event(UserEvent::Loading(false));
                             // Draw every document's current frame now.
@@ -1119,9 +1186,15 @@ fn engine(
                             }
                             changed = true;
                         }
+                        Some("sync") => {
+                            dirty_since_sync = false;
+                            if let (Some(g), Some(p)) = (v["gen"].as_u64(), v["pos"].as_u64()) {
+                                *resume_pos = Some((g, p as usize));
+                            }
+                        }
                         Some("popups") => {
                             let n = |p: &serde_json::Value, k: &str| p[k].as_f64().unwrap_or(0.0) as i32;
-                            popups = v["list"]
+                            *popups = v["list"]
                                 .as_array()
                                 .map(|l| l.iter().map(|p| (n(p, "x"), n(p, "y"), n(p, "w"), n(p, "h"))).collect())
                                 .unwrap_or_default();
@@ -1130,7 +1203,12 @@ fn engine(
                         _ => {}
                     }
                 }
-                EngineMsg::Closed(err) => return err.unwrap_or_else(|| "the server closed the connection".into()),
+                EngineMsg::Closed(err) => {
+                    if dirty_since_sync || catching_up {
+                        *resume_pos = None;
+                    }
+                    return err.unwrap_or_else(|| "the server closed the connection".into());
+                }
             }
             if (!urgent || catching_up) && Instant::now() < deadline {
                 msg = rx.try_recv().ok();
@@ -1149,17 +1227,17 @@ fn engine(
         // Match popups to documents (a popup's document may show up after
         // the browser reports it, so this is redone every round).
         let mut assigned: Vec<Option<DocumentId>> = Vec::new();
-        for &(_, _, w, h) in &popups {
+        for &(_, _, w, h) in popups.iter() {
             let taken: Vec<DocumentId> = assigned.iter().flatten().copied().collect();
             assigned.push(session.find_popup_doc(w, h, &taken));
         }
-        if assigned != popup_docs {
+        if assigned != *popup_docs {
             for doc in assigned.iter().flatten() {
                 if !popup_docs.contains(&Some(*doc)) && !dirty.contains(doc) {
                     dirty.push(*doc);
                 }
             }
-            popup_docs = assigned;
+            *popup_docs = assigned;
             changed = true;
         }
         for doc in dirty.drain(..) {
@@ -1188,7 +1266,7 @@ fn engine(
             };
             let layers: Vec<(DocumentId, i32, i32)> = popups
                 .iter()
-                .zip(&popup_docs)
+                .zip(popup_docs.iter())
                 .filter_map(|(&(x, y, _, _), d)| d.filter(|d| frames.contains_key(d)).map(|d| (d, x, y)))
                 .collect();
             let shown_doc = main.filter(|_| base.is_some());
@@ -1208,10 +1286,10 @@ fn engine(
             log(&format!("first frame rendered: {}x{} after {records} records", base.width, base.height));
         }
         if !presents {
-            let has_popups = popups.iter().zip(&popup_docs).any(|(_, doc)| doc.is_some_and(|d| frames.contains_key(&d)));
+            let has_popups = popups.iter().zip(popup_docs.iter()).any(|(_, doc)| doc.is_some_and(|d| frames.contains_key(&d)));
             let out = if has_popups {
                 let mut out = base.clone();
-                for (&(x, y, _, _), doc) in popups.iter().zip(&popup_docs) {
+                for (&(x, y, _, _), doc) in popups.iter().zip(popup_docs.iter()) {
                     if let Some(f) = doc.and_then(|d| frames.get(&d)) {
                         overlay(&mut out, f, x, y);
                     }
