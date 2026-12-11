@@ -254,6 +254,7 @@ enum UserEvent {
     Fullscreen(bool),
     DownloadProgress { name: String, received: u64, total: u64, bps: u64 },
     Downloaded { path: PathBuf, size: u64 },
+    RevealDownload(String),
     UploadProgress { files: usize, sent: u64, total: u64 },
     Notify { title: String, body: String },
     ExternalUrl(String),
@@ -262,8 +263,6 @@ enum UserEvent {
     Latency(Option<Duration>),
     /// How old the pictures shown lately were (median), see `PictureAges`.
     PictureAge(Duration),
-    /// A temporary title status (download finished) expired.
-    ClearStatus(String),
     /// What the link's token allows: admin, use or view (watch only).
     Access(String),
 }
@@ -932,6 +931,12 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                             }
                                             continue;
                                         }
+                                        "reveal-download" => {
+                                            if let Some(name) = v["name"].as_str() {
+                                                let _ = proxy.send_event(UserEvent::RevealDownload(name.to_owned()));
+                                            }
+                                            continue;
+                                        }
                                         "fullscreen" => {
                                             let _ = proxy.send_event(UserEvent::Fullscreen(v["on"].as_bool().unwrap_or(false)));
                                             continue;
@@ -1058,7 +1063,7 @@ fn engine(
     let (mut video_in, mut shown, mut stats_at) = (0u32, 0u32, Instant::now());
     // Recording time of the newest record whose frame is built, and how old
     // the pictures were when shown (records carry the browser's wall clock).
-    let mut built_ns: Option<u64> = None;
+    let mut built_timing: Option<(u64, Instant, Instant)> = None;
     let mut ages = PictureAges::default();
     // The newest input event the server says the next record reflects, and
     // the newest one a built frame reflects (shown with it, see `InputTimes`).
@@ -1155,10 +1160,13 @@ fn engine(
                         // `ready_at` (or at least the oldest one).
                         let mut popped = 0;
                         while q.front().is_some_and(|&(_, _, sent_at)| sent_at <= ready_at || popped == 0) {
-                            let (t, e, _) = q.pop_front().unwrap();
+                            let (t, e, sent_at) = q.pop_front().unwrap();
                             released += 1;
                             drawn_live += 1;
-                            built_ns = Some(built_ns.map_or(t, |b| b.max(t)));
+                            built_timing = Some(match built_timing {
+                                Some((bt, bs, br)) if bt >= t => (bt, bs, br),
+                                _ => (t, sent_at, ready_at),
+                            });
                             built_echo = built_echo.max(e);
                             popped += 1;
                         }
@@ -1376,8 +1384,8 @@ fn engine(
         }
         let _ = proxy.send_event(if presents { UserEvent::Presented } else { UserEvent::Frame });
         shown += 1;
-        if let Some(t) = built_ns.take() {
-            ages.add(t);
+        if let Some((t, recv_at, ready_at)) = built_timing.take() {
+            ages.add(t, recv_at, ready_at);
             if let Some(age) = ages.report() {
                 let _ = proxy.send_event(UserEvent::PictureAge(age));
             }
@@ -1550,6 +1558,9 @@ fn clock_sample(server_ns: u64, rtt: Duration) {
 #[derive(Default)]
 struct PictureAges {
     ms: Vec<u32>,
+    arrive_ms: Vec<u32>,
+    build_ms: Vec<u32>,
+    present_ms: Vec<u32>,
     since: Option<Instant>,
     recent: Vec<u32>,
     reported: Option<Instant>,
@@ -1569,24 +1580,42 @@ impl PictureAges {
         Some(Duration::from_millis(m as u64))
     }
 
-    fn add(&mut self, recorded_ns: u64) {
+    fn add(&mut self, recorded_ns: u64, recv_at: Instant, ready_at: Instant) {
+        let now = Instant::now();
         let server_now = wall_ns() + CLOCK_OFFSET_NS.load(Ordering::Relaxed) as i128;
         let since = *self.since.get_or_insert_with(Instant::now);
-        let ms = ((server_now - recorded_ns as i128).max(0) / 1_000_000).min(u32::MAX as i128) as u32;
-        self.ms.push(ms);
-        self.recent.push(ms);
+        let total_ms = ((server_now - recorded_ns as i128).max(0) / 1_000_000).min(u32::MAX as i128) as u32;
+        let build = ready_at.saturating_duration_since(recv_at).as_millis().min(u32::MAX as u128) as u32;
+        let present = now.saturating_duration_since(ready_at).as_millis().min(u32::MAX as u128) as u32;
+        let arrive = total_ms.saturating_sub(build.saturating_add(present));
+        self.ms.push(total_ms);
+        self.arrive_ms.push(arrive);
+        self.build_ms.push(build);
+        self.present_ms.push(present);
+        self.recent.push(total_ms);
         let secs = since.elapsed().as_secs_f64();
-        if secs >= 30.0 {
+        if secs >= 15.0 {
             self.ms.sort_unstable();
+            self.arrive_ms.sort_unstable();
+            self.build_ms.sort_unstable();
+            self.present_ms.sort_unstable();
             let n = self.ms.len();
+            let mid = n / 2;
             log(&format!(
-                "picture age over {n} pictures ({:.1}/s): median {} ms, p95 {} ms, max {} ms",
+                "picture age over {n} pictures ({:.1}/s): median {} ms (arrive {} + build {} + present {} ms), p95 {} ms, max {} ms",
                 n as f64 / secs,
-                self.ms[n / 2],
+                self.ms[mid],
+                self.arrive_ms[mid],
+                self.build_ms[mid],
+                self.present_ms[mid],
                 self.ms[(n * 95 / 100).min(n - 1)],
                 self.ms[n - 1]
             ));
-            (self.ms, self.since) = (Vec::new(), None);
+            self.ms.clear();
+            self.arrive_ms.clear();
+            self.build_ms.clear();
+            self.present_ms.clear();
+            self.since = None;
         }
     }
 }
@@ -1671,7 +1700,13 @@ impl Input {
         if self.view_only || !self.outbox.connected() {
             return None;
         }
-        let ((x, y), m) = (self.remote_pos(), self.mods());
+        // On macOS, Cmd+scroll is not a browser zoom gesture; only an actual
+        // Ctrl key should set the zoom modifier bit on wheel events.
+        let mut m = self.mods();
+        if MAC && self.modifiers.super_key() && !self.modifiers.control_key() {
+            m &= !2;
+        }
+        let (x, y) = self.remote_pos();
         let q = INPUT_TIMES.sent(false);
         let fast = facet_proto::input::is_fast("wh");
         let barrier = !fast && facet_proto::input::is_barrier(Some("wh"), true);
@@ -1753,12 +1788,35 @@ fn edit_op(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<predict:
 /// physical key made up from the character code, so `,` arrives as KeyZ,
 /// `?` as F5, `、` as Escape. Such an event is forwarded as text; sending its
 /// key would type the wrong character or press a function key.
-fn injected_text(event: &winit::event::KeyEvent) -> Option<String> {
-    let text = event.text.as_ref()?;
-    if text.is_empty() || text.chars().any(char::is_control) || dom_key(&event.logical_key) == text.as_str() {
+fn injected_text(event: &winit::event::KeyEvent, m: ModifiersState) -> Option<String> {
+    if m.control_key() || m.super_key() {
         return None;
     }
-    Some(text.to_string())
+    let text = event.text.as_ref()?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    // Non-ASCII printable characters (e.g. Chinese punctuation from macOS/Linux IMEs)
+    // must go through `commitCompositionWith` (`{"t":"text"}`), because Gecko's
+    // headless TextInputProcessor.keydown drops non-ASCII characters.
+    if !text.is_ascii() || dom_key(&event.logical_key) != text.as_str() {
+        return Some(text.to_string());
+    }
+    None
+}
+
+/// Normalizes `KeyA`..`KeyZ` to ASCII letter key names when Ctrl/Cmd is held
+/// so shortcuts like Ctrl+Z / Cmd+Z work reliably even under non-Latin IMEs.
+fn shortcut_letter(code: &str, shift: bool) -> Option<String> {
+    let rest = code.strip_prefix("Key")?;
+    if rest.len() == 1 {
+        let ch = rest.as_bytes()[0];
+        if ch.is_ascii_uppercase() {
+            let out = if shift { ch as char } else { (ch as char).to_ascii_lowercase() };
+            return Some(out.to_string());
+        }
+    }
+    None
 }
 
 /// DOM `key` from winit's logical key.
@@ -1882,6 +1940,8 @@ struct App {
     was_disconnected: bool,
     /// In-window HUD overlays (connecting card, toasts, live stats panel).
     hud: hud::Hud,
+    /// Maps original downloaded filenames to their saved local paths.
+    downloaded_files: HashMap<String, PathBuf>,
     hud_layers: Vec<facet::Overlay>,
     fps: u32,
     last_hud_refresh: Option<Instant>,
@@ -2600,7 +2660,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     format!("Downloading {name} ({:.1} MB{speed})", received as f64 / (1024.0 * 1024.0))
                 };
-                self.hud.show_toast(msg.clone(), hud::Tone::Info, Duration::from_secs(2));
+                // Show progress in the single top status pill + window title (not a second duplicate toast).
                 self.status = Some(msg);
                 self.update_title();
                 self.sync_hud();
@@ -2609,25 +2669,26 @@ impl ApplicationHandler<UserEvent> for App {
                 log(&format!("downloaded {}", path.display()));
                 window.request_user_attention(Some(UserAttentionType::Informational));
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.downloaded_files.insert(name.clone(), path.clone());
                 if !self.focused {
                     local_os::notify("Facet Download Complete", &name);
                 }
                 self.hud.show_download(path, size);
-                self.status = Some(format!("downloaded {name}"));
+                // Clear any in-progress download status pill; the bottom-right card shows completion.
+                if self.status.as_deref().is_some_and(|s| s.starts_with("Downloading ")) {
+                    self.status = None;
+                }
                 self.update_title();
                 self.sync_hud();
-                let (proxy, status) = (self.proxy.clone(), self.status.clone().unwrap_or_default());
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(6));
-                    let _ = proxy.send_event(UserEvent::ClearStatus(status));
-                });
             }
-            UserEvent::ClearStatus(s) => {
-                if self.status.as_deref() == Some(s.as_str()) {
-                    self.status = None;
-                    self.update_title();
-                    self.sync_hud();
-                }
+            UserEvent::RevealDownload(name) => {
+                let path = self
+                    .downloaded_files
+                    .get(&name)
+                    .cloned()
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| files::Downloads::find_downloaded(&name));
+                local_os::reveal_in_folder(&path);
             }
         }
     }
@@ -2659,6 +2720,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if self.hidpi {
                     self.input.dpr = scale_factor;
+                    self.sent_size = None;
                     if let Some(w) = &self.window {
                         self.window_resized(w.inner_size());
                     }
@@ -2794,11 +2856,11 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 3.0, -y as f64 * 3.0, 1),
                     MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y, 0),
                 };
-                let m = self.input.mods();
+                let zoom_wheel = self.input.modifiers.control_key();
                 let q = self.input.wheel(dx, dy, mode);
-                // Ctrl+wheel zooms; show an instant local zoom preview around the
-                // cursor while waiting for the server's crisp re-rendered frame.
-                if !self.input.view_only && m & 2 == 0 {
+                // Ctrl+wheel zooms (not Cmd+wheel on macOS); show an instant local
+                // zoom preview around the cursor while waiting for the server frame.
+                if !self.input.view_only && !zoom_wheel {
                     if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let _ = tx.send(EngineMsg::Wheel(dx as f32, dy as f32, mode));
                     }
@@ -2819,7 +2881,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if !self.input.view_only && delta != 0.0 {
+                // Ignore tiny accidental two-finger jitter on macOS trackpads.
+                if !self.input.view_only && delta.abs() >= 0.025 {
                     self.flush_mouse_move();
                     let (x, y) = self.input.remote_pos();
                     let m = self.input.mods() | 2; // Ctrl modifier for browser zoom
@@ -2840,7 +2903,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if injected_text(&event).is_none()
+                if injected_text(&event, self.input.modifiers).is_none()
                     && (event.logical_key == Key::Named(NamedKey::F11)
                         || (MAC && self.input.modifiers.super_key() && event.logical_key == Key::Character("q".into()))
                         || (self.input.modifiers.alt_key()
@@ -2927,6 +2990,11 @@ impl ApplicationHandler<UserEvent> for App {
                     key = "Control".into();
                     code = code.replace("Meta", "Control");
                 }
+                if self.input.modifiers.control_key() || (MAC && self.input.modifiers.super_key()) {
+                    if let Some(letter) = shortcut_letter(&code, self.input.modifiers.shift_key()) {
+                        key = letter;
+                    }
+                }
                 let id = if code.is_empty() { key.clone() } else { code.clone() };
                 // Paste: make sure the browser has the current local
                 // clipboard first (focus changes are not always reported).
@@ -2945,7 +3013,7 @@ impl ApplicationHandler<UserEvent> for App {
                     });
                 }
                 if !is_synthetic {
-                    if let Some(text) = injected_text(&event) {
+                    if let Some(text) = injected_text(&event, self.input.modifiers) {
                         // Typed as a character, not a key: send the text.
                         // (The release finds nothing held and is dropped.)
                         if down {
@@ -2987,6 +3055,7 @@ impl ApplicationHandler<UserEvent> for App {
                     "key": key,
                     "code": code,
                     "rep": event.repeat,
+                    "m": self.input.mods(),
                 }));
                 if down {
                     // Typing and editing keys in a text field are drawn
@@ -3084,7 +3153,10 @@ struct Placement {
 
 impl Placement {
     fn fit(win: (usize, usize), frame: (usize, usize)) -> Self {
-        let scale = (win.0 as f64 / frame.0 as f64).min(win.1 as f64 / frame.1 as f64).min(1.0);
+        if win.0 == 0 || win.1 == 0 || frame.0 == 0 || frame.1 == 0 {
+            return Placement { scale: 1.0, ox: 0.0, oy: 0.0 };
+        }
+        let scale = (win.0 as f64 / frame.0 as f64).min(win.1 as f64 / frame.1 as f64);
         let ox = ((win.0 as f64 - frame.0 as f64 * scale) / 2.0).max(0.0).floor();
         let oy = ((win.1 as f64 - frame.1 as f64 * scale) / 2.0).max(0.0).floor();
         Placement { scale, ox, oy }
@@ -3555,6 +3627,7 @@ fn main() {
         has_frame: false,
         was_disconnected: false,
         hud: hud::Hud::default(),
+        downloaded_files: HashMap::new(),
         hud_layers: Vec::new(),
         fps: 0,
         last_hud_refresh: None,
@@ -3575,4 +3648,30 @@ fn main() {
     event_loop.run_app(&mut app).unwrap_or_else(|e| fail(format!("{e}")));
     // Network and audio threads must not keep the process alive.
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod input_fix_tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_letter_normalizes_ctrl_keys() {
+        assert_eq!(shortcut_letter("KeyZ", false).as_deref(), Some("z"));
+        assert_eq!(shortcut_letter("KeyZ", true).as_deref(), Some("Z"));
+        assert_eq!(shortcut_letter("KeyA", false).as_deref(), Some("a"));
+        assert_eq!(shortcut_letter("Digit1", false), None);
+        assert_eq!(shortcut_letter("Enter", false), None);
+    }
+
+    #[test]
+    fn placement_fit_scales_to_fill_window() {
+        let p = Placement::fit((2560, 1440), (1280, 720));
+        assert!((p.scale - 2.0).abs() < 1e-6);
+        assert_eq!(p.ox, 0.0);
+        assert_eq!(p.oy, 0.0);
+        let p2 = Placement::fit((1920, 1080), (1920, 1080));
+        assert!((p2.scale - 1.0).abs() < 1e-6);
+        let p3 = Placement::fit((1280, 720), (2560, 1440));
+        assert!((p3.scale - 0.5).abs() < 1e-6);
+    }
 }

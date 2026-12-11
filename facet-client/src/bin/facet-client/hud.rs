@@ -271,15 +271,18 @@ impl Hud {
 
         // 2. Transient toast notification (top-center, offset below status banner if present).
         if let Some(toast) = &self.toast {
-            let rem = toast.until.saturating_duration_since(now);
-            let alpha = if rem < TOAST_FADE {
-                (rem.as_secs_f32() / TOAST_FADE.as_secs_f32()).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            if alpha > 0.02 {
-                let top_y = if info.has_frame && info.status.is_some() { 56 * s } else { 16 * s };
-                out.push(render_pill(win_w, top_y, s, &toast.text, toast.tone, alpha));
+            let duplicate_status = info.has_frame && info.status.as_deref() == Some(toast.text.as_str());
+            if !duplicate_status {
+                let rem = toast.until.saturating_duration_since(now);
+                let alpha = if rem < TOAST_FADE {
+                    (rem.as_secs_f32() / TOAST_FADE.as_secs_f32()).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if alpha > 0.02 {
+                    let top_y = if info.has_frame && info.status.is_some() { 56 * s } else { 16 * s };
+                    out.push(render_pill(win_w, top_y, s, &toast.text, toast.tone, alpha));
+                }
             }
         }
 
@@ -872,5 +875,18 @@ mod tests {
         assert_eq!(hud.hit_test((fx + fw as i32 / 2) as f64, (fy + fh as i32 / 2) as f64), Some(HudAction::RevealDownload(path)));
         let (_, cx, cy, cw, ch) = btns[2];
         assert_eq!(hud.hit_test((cx + cw as i32 / 2) as f64, (cy + ch as i32 / 2) as f64), Some(HudAction::DismissDownload));
+    }
+
+    #[test]
+    fn duplicate_toast_suppressed_when_matching_status() {
+        let mut hud = Hud::default();
+        hud.show_toast("Downloading file.tar.gz (22% 134 KB/s)", Tone::Info, Duration::from_secs(2));
+        let info = Telemetry {
+            has_frame: true,
+            status: Some("Downloading file.tar.gz (22% 134 KB/s)".into()),
+            ..Default::default()
+        };
+        let layers = hud.render(1280, 720, 1.0, &info);
+        assert_eq!(layers.len(), 1, "duplicate toast pill should be suppressed when matching status");
     }
 }

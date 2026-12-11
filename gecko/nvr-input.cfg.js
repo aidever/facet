@@ -427,6 +427,37 @@ addEventListener("click", e => {
     ["Shift", "ShiftLeft"], ["Shift", "ShiftRight"],
     ["Meta", "MetaLeft"], ["Meta", "MetaRight"],
   ];
+  const MOD_BITS = [
+    [1, "Alt", "AltLeft"],
+    [2, "Control", "ControlLeft"],
+    [4, "Shift", "ShiftLeft"],
+    [8, "Meta", "MetaLeft"],
+  ];
+  let modDown = 0;
+  function modBitForKey(key) {
+    if (key === "Alt" || key === "AltGraph") return 1;
+    if (key === "Control") return 2;
+    if (key === "Shift") return 4;
+    if (key === "Meta") return 8;
+    return 0;
+  }
+  function syncModifiers(win, t, want) {
+    for (const [bit, key, code] of MOD_BITS) {
+      const has = (modDown & bit) !== 0;
+      const need = (want & bit) !== 0;
+      if (need && !has) {
+        try {
+          t.keydown(new win.KeyboardEvent("", { key, code }), t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT);
+          modDown |= bit;
+        } catch (e) {}
+      } else if (!need && has) {
+        try {
+          t.keyup(new win.KeyboardEvent("", { key, code }), t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT);
+          modDown &= ~bit;
+        } catch (e) {}
+      }
+    }
+  }
   function releaseModifiers(win) {
     const t = textInput(win);
     for (const [key, code] of MODIFIERS) {
@@ -434,6 +465,52 @@ addEventListener("click", e => {
         t.keyup(new win.KeyboardEvent("", { key, code }), t.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT);
       } catch (e) {}
     }
+    modDown = 0;
+  }
+
+  function dismissPopupsOutside(win, x, y) {
+    if (!openPopups.size) {
+      return false;
+    }
+    const active = [];
+    for (const p of openPopups) {
+      if (!p.isConnected || p.state !== "open") {
+        openPopups.delete(p);
+        continue;
+      }
+      if (p.localName === "tooltip") {
+        continue;
+      }
+      active.push(p);
+    }
+    if (!active.length) {
+      return false;
+    }
+    for (const p of active) {
+      try {
+        const r = p.getOuterScreenRect();
+        const pw = (p.ownerDocument && p.ownerDocument.defaultView) || win;
+        const left = r.left - pw.mozInnerScreenX;
+        const top = r.top - pw.mozInnerScreenY;
+        if (x >= left && x <= left + r.width && y >= top && y <= top + r.height) {
+          return false;
+        }
+      } catch (e) {}
+    }
+    let dismissed = false;
+    for (const p of active) {
+      try {
+        if (typeof p.hidePopup === "function") {
+          p.hidePopup();
+          openPopups.delete(p);
+          dismissed = true;
+        }
+      } catch (e) {}
+    }
+    if (dismissed) {
+      reportPopups(false);
+    }
+    return dismissed;
   }
 
   function mouse(win, type, m) {
@@ -453,6 +530,9 @@ addEventListener("click", e => {
     switch (m.t) {
       case "mm": mouse(win, "mousemove", m); break;
       case "md":
+        if (dismissPopupsOutside(win, m.x, m.y) && (m.b | 0) !== 2) {
+          break;
+        }
         mouse(win, "mousedown", m);
         // The OS widget layer normally turns a right press into a context
         // menu event; synthesized input has to ask for it (as Juggler does).
@@ -469,6 +549,16 @@ addEventListener("click", e => {
       case "kd":
       case "ku": {
         const t = textInput(win);
+        const mbit = modBitForKey(m.key);
+        if (mbit) {
+          if (m.t === "kd") {
+            modDown |= mbit;
+          } else {
+            modDown &= ~mbit;
+          }
+        } else if (m.t === "kd" && typeof m.m === "number") {
+          syncModifiers(win, t, m.m | 0);
+        }
         // "quiet": a release the user did not make (focus loss); for
         // modifiers it only updates the modifier state.
         // (The flag is an error for non-modifier keys.)
@@ -507,7 +597,7 @@ addEventListener("click", e => {
       case "text":
         textInput(win).commitCompositionWith(m.s);
         break;
-      case "resize":
+      case "resize": {
         // The window follows the client's window. CamoufoxWindow holds the
         // identity's startup size for a few seconds (and may pin the content
         // area); this event is its hook for a driver taking over the size.
@@ -517,16 +607,37 @@ addEventListener("click", e => {
         }
         // HiDPI clients: the browser renders at the client's scale factor
         // (sizes and coordinates stay in CSS pixels), so text is sharp.
+        let scaleChanged = false;
         if (m.scale > 0 && m.scale <= 4) {
           const want = String(Math.round(m.scale * 100) / 100);
           if (Services.prefs.getCharPref("layout.css.devPixelsPerPx", "-1.0") !== want) {
             Services.prefs.setCharPref("layout.css.devPixelsPerPx", want);
+            scaleChanged = true;
           }
         }
-        if (m.w > 0 && m.h > 0 && (win.outerWidth !== m.w || win.outerHeight !== m.h)) {
-          win.resizeTo(m.w, m.h);
+        if (m.w > 0 && m.h > 0) {
+          const targetW = m.w | 0;
+          const targetH = m.h | 0;
+          const seq = (win._nvrResizeSeq = (win._nvrResizeSeq || 0) + 1);
+          const applyResize = () => {
+            const cur = browserWindow();
+            if (!cur || cur._nvrResizeSeq !== seq) {
+              return;
+            }
+            if (cur.outerWidth !== targetW || cur.outerHeight !== targetH) {
+              cur.resizeTo(targetW, targetH);
+            }
+          };
+          applyResize();
+          // Changing devPixelsPerPx recalculates headless widget bounds asynchronously;
+          // re-apply resizeTo after Gecko settles so the viewport doesn't shrink.
+          if (scaleChanged) {
+            win.setTimeout(applyResize, 0);
+            win.setTimeout(applyResize, 60);
+          }
         }
         break;
+      }
       case "clip":
         setClipboard(m);
         break;
@@ -910,6 +1021,20 @@ addEventListener("click", e => {
   // Stream downloads to connected clients as they are written to disk so
   // large files arrive at the client concurrently with the browser download.
   function watchDownloads() {
+    // Forward "Show in Folder" from Firefox's Downloads panel / Library to the client.
+    try {
+      const { DownloadIntegration } = ChromeUtils.importESModule("resource://gre/modules/DownloadIntegration.sys.mjs");
+      if (DownloadIntegration && typeof DownloadIntegration.showContainingDirectory === "function") {
+        DownloadIntegration.showContainingDirectory = async function(path) {
+          const name = String(path || "").split(/[\/\\]/).pop() || "";
+          if (name) {
+            send({ t: "reveal-download", name });
+          }
+        };
+      }
+    } catch (e) {
+      Services.console.logStringMessage("NVR: DownloadIntegration hook: " + e);
+    }
     const { Downloads } = ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs");
     Downloads.getList(Downloads.ALL).then(list => {
       const done = new WeakSet();
@@ -1026,7 +1151,10 @@ addEventListener("click", e => {
     if (!win) {
       return;
     }
-    const scale = win.windowUtils.toTopLevelWidgetRect(0, 0, 1, 1).width || 1;
+    let scale = win.devicePixelRatio || 1;
+    try {
+      scale = win.windowUtils.toTopLevelWidgetRect(0, 0, 1, 1).width || scale;
+    } catch (e) {}
     const list = [];
     const menuItems = [];
     for (const p of openPopups) {

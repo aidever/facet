@@ -79,6 +79,14 @@ impl Downloads {
         dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir)
     }
 
+    /// Resolves a downloaded filename to its local path in Downloads, falling
+    /// back to the Downloads directory itself if the exact file is not found.
+    pub fn find_downloaded(name: &str) -> PathBuf {
+        let dir = Self::dir();
+        let candidate = dir.join(safe_name(name));
+        if candidate.exists() { candidate } else { dir }
+    }
+
     /// Handles one frame; returns progress updates or the saved path when complete.
     pub fn handle(&mut self, payload: &[u8]) -> Option<DownloadEvent> {
         if payload.len() < 5 {
