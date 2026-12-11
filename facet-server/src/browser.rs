@@ -329,6 +329,12 @@ fn facet_prefs(cfg: &Config) -> Vec<(&'static str, serde_json::Value)> {
         ("browser.download.alwaysOpenPanel", json!(true)),
         // The client sets the scale per window; start at 1 (no stale value).
         ("layout.css.devPixelsPerPx", json!("-1.0")),
+        // Pre-render a larger displayport around the viewport so fast local
+        // scroll prediction on high-RTT links does not expose blank areas.
+        ("apz.y_skate_size_multiplier", json!("4.0")),
+        ("apz.y_stationary_size_multiplier", json!("3.5")),
+        ("apz.x_skate_size_multiplier", json!("2.0")),
+        ("apz.displayport_expiry_ms", json!(15000)),
     ]
 }
 

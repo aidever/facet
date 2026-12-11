@@ -24,7 +24,7 @@ pub use facet_sdk::conn::{Tls, CERT_MISMATCH};
 pub fn connect(link: &Link, role: &str, read_timeout: Option<Duration>, fonts: &[String], session: &str) -> io::Result<Tls> {
     let mut extra = serde_json::json!({ "session": session });
     if role == "view" {
-        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "dup"]);
+        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "dup", "imgcache"]);
     }
     if !fonts.is_empty() {
         extra["fonts"] = serde_json::json!(fonts);
@@ -189,7 +189,8 @@ impl Outbox {
             }
             v.to_string()
         };
-        self.enqueue(&mut f, line, fast, t == Some("drawn"))
+        let critical = fast && matches!(t, Some("md" | "mu" | "kd" | "ku" | "text"));
+        self.enqueue(&mut f, line, fast, critical, t == Some("drawn"))
     }
 
     /// Zero-`Value` fast path for high-frequency pointer/wheel/key events.
@@ -199,6 +200,9 @@ impl Outbox {
         if !self.connected() {
             return false;
         }
+        let critical = fast
+            && (json_without_closing_brace.starts_with(r#"{"t":"md""#)
+                || json_without_closing_brace.starts_with(r#"{"t":"mu""#));
         let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
         if fast {
             use std::fmt::Write as _;
@@ -209,7 +213,7 @@ impl Outbox {
             }
             json_without_closing_brace.push('}');
         }
-        self.enqueue(&mut f, json_without_closing_brace, fast, false)
+        self.enqueue(&mut f, json_without_closing_brace, fast, critical, false)
     }
 
     /// Zero-`Value` path for `drawn` flow-control updates.
@@ -219,17 +223,17 @@ impl Outbox {
         }
         let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
         let line = format!("{{\"t\":\"drawn\",\"n\":{n},\"busy\":{busy_us}}}");
-        self.enqueue(&mut f, line, false, true)
+        self.enqueue(&mut f, line, false, false, true)
     }
 
-    fn enqueue(&self, f: &mut Fast, line: String, fast: bool, is_drawn: bool) -> bool {
+    fn enqueue(&self, f: &mut Fast, line: String, fast: bool, critical: bool, is_drawn: bool) -> bool {
         let q = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(q) = q else { return false };
         if fast {
             if !q.push(line.clone()) {
                 return false;
             }
-            f.datagram(line);
+            f.datagram(line, critical);
         } else if is_drawn {
             if !q.push(line.clone()) {
                 return false;
@@ -247,7 +251,9 @@ impl Outbox {
 
 impl Fast {
     /// Sends `line` with the fast events of the last `REPEAT_MS` that fit.
-    fn datagram(&mut self, line: String) {
+    /// Discrete critical inputs (clicks, keystrokes) are sent twice on UDP so
+    /// a single cross-border lost packet does not stall behind TCP retransmit.
+    fn datagram(&mut self, line: String, critical: bool) {
         let Some(conn) = &self.conn else { return };
         let Some(max) = conn.max_datagram_size() else { return };
         let now = Instant::now();
@@ -269,9 +275,14 @@ impl Fast {
             return;
         }
         let lines: Vec<&str> = self.recent.iter().skip(self.recent.len() - n).map(|(_, l)| l.as_str()).collect();
-        if let Err(e) = conn.send_datagram(bytes::Bytes::from(lines.join("\n"))) {
-            if !matches!(e, quinn::SendDatagramError::TooLarge) {
-                self.conn = None;
+        let payload = bytes::Bytes::from(lines.join("\n"));
+        let copies = if critical { 2 } else { 1 };
+        for _ in 0..copies {
+            if let Err(e) = conn.send_datagram(payload.clone()) {
+                if !matches!(e, quinn::SendDatagramError::TooLarge) {
+                    self.conn = None;
+                }
+                break;
             }
         }
     }
@@ -311,6 +322,10 @@ pub fn datagrams(link: &Link, session: &str) -> io::Result<quinn::Connection> {
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(facet_sdk::conn::tls_config(link)).map_err(io::Error::other)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.initial_rtt(Duration::from_millis(160));
+    transport.datagram_receive_buffer_size(Some(512 << 10));
+    transport.datagram_send_buffer_size(256 << 10);
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     config.transport_config(Arc::new(transport));

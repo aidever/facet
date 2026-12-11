@@ -582,6 +582,8 @@ pub enum EngineMsg {
     FrameReady(DocumentId, std::time::Instant),
     /// A wheel turn sent to the browser (for local scroll prediction).
     Wheel(f32, f32, usize),
+    /// A keyboard scroll (PageUp/PageDown/Space/Arrows) in layout pixels.
+    KeyScroll(f32),
     /// Draw the window again (it was resized or uncovered); see
     /// `Session::compose`.
     Repaint,
@@ -1066,6 +1068,12 @@ impl Session {
     /// scrolls locally right away when the predictor knows how.
     pub fn wheel(&mut self, dx: f32, dy: f32, mode: usize) {
         self.decoder.scroll.wheel(dx, dy, mode, std::time::Instant::now());
+        self.flush_scroll();
+    }
+
+    /// A keyboard scroll (PageUp/PageDown/Space/Arrows) in layout pixels.
+    pub fn key_scroll(&mut self, dy: f32) {
+        self.decoder.scroll.key_scroll(dy, std::time::Instant::now());
         self.flush_scroll();
     }
 

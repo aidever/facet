@@ -113,17 +113,23 @@ pub struct Downlink {
 
 impl Downlink {
     /// Sends a compressed segment; false without a connection or room.
-    pub fn send(&self, epoch: u32, segment: u32, data: &[u8]) -> bool {
+    /// When `repeat` is true and the segment fits in at most 2 datagrams
+    /// (small interactive echo responses), each fragment is transmitted twice
+    /// to survive single-packet cross-border UDP loss without waiting for TCP.
+    pub fn send(&self, epoch: u32, segment: u32, data: &[u8], repeat: bool) -> bool {
         let Some(conn) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
         let Some(max) = conn.max_datagram_size() else { return false };
         let parts = facet_proto::dup::fragments(epoch, segment, data, max);
         if parts.is_empty() {
             return false;
         }
-        for p in parts {
-            self.bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
-            if conn.send_datagram(p.into()).is_err() {
-                return false;
+        let copies = if repeat && parts.len() <= 2 { 2 } else { 1 };
+        for _ in 0..copies {
+            for p in &parts {
+                self.bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
+                if conn.send_datagram(p.clone().into()).is_err() {
+                    return false;
+                }
             }
         }
         self.segments.fetch_add(1, Ordering::Relaxed);
@@ -150,6 +156,10 @@ pub fn start(addr: SocketAddr, tls: Arc<rustls::ServerConfig>, host: Arc<dyn Hos
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| format!("QUIC TLS: {e}"))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.initial_rtt(Duration::from_millis(160));
+    transport.datagram_receive_buffer_size(Some(256 << 10));
+    transport.datagram_send_buffer_size(512 << 10);
     transport.max_concurrent_bidi_streams(0u32.into());
     transport.max_concurrent_uni_streams(1u32.into());
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));

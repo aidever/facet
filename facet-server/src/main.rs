@@ -33,7 +33,7 @@ mod sysstats;
 mod tls;
 mod video;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -44,7 +44,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, KIND_RECORD, KIND_RECORD_XOR, PROTOCOL};
+use facet_proto::{frame, Link, KIND_EVENT, KIND_FONT, KIND_IMAGE, KIND_IMAGE_REF, KIND_RECORD, KIND_RECORD_XOR, PROTOCOL};
+use sha2::{Digest, Sha256};
 
 use access::{Access, Grant, Level};
 use browser::{Browser, MAGIC};
@@ -59,7 +60,7 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A viewer whose oldest unsent log frame waited this long gets the newest
 /// picture instead of every one in between (also without a rate measurement).
-const COALESCE_AFTER: Duration = Duration::from_millis(100);
+const COALESCE_AFTER: Duration = Duration::from_millis(45);
 /// Merging also pays off when sending the backlog as is would take longer
 /// than this at the measured rate.
 const FRAME_BUDGET: Duration = Duration::from_millis(33);
@@ -382,7 +383,7 @@ struct Credit {
 
 impl Credit {
     const MIN: u64 = 2;
-    const MAX: u64 = 32;
+    const MAX: u64 = 20;
 
     fn new(drawn: Arc<Drawn>) -> Self {
         Credit { drawn, rate: 0.0, at: Instant::now(), seen: 0, seen_busy: 0 }
@@ -482,7 +483,7 @@ impl Server {
                     let entry = Arc::new(Session { drawn: drawn.clone(), echo: echo.clone(), down: down.clone().unwrap_or_default() });
                     self.sessions.lock().unwrap().insert(s.clone(), entry);
                 }
-                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo, cap("xor"), down.clone());
+                let r = self.serve_view(&browser, &grant, tls, have, drawn.map(Credit::new), echo, cap("xor"), cap("imgcache"), down.clone());
                 if let Some(d) = &down {
                     let n = d.segments.load(Ordering::Relaxed);
                     if n > 0 {
@@ -537,6 +538,7 @@ impl Server {
         mut credit: Option<Credit>,
         echo: Option<Arc<browser::Echo>>,
         xor: bool,
+        imgcache: bool,
         down: Option<Arc<datagrams::Downlink>>,
     ) -> std::io::Result<()> {
         let shared = &browser.shared;
@@ -577,7 +579,7 @@ impl Server {
         let mut stats = ViewStats::new(id);
 
         let result = (|| -> std::io::Result<()> {
-            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?.with_xor(xor);
+            let mut w = ViewWriter::new(BufWriter::with_capacity(1 << 16, tls))?.with_xor(xor).with_imgcache(imgcache);
             w.raw(MAGIC)?;
             if let Some(d) = down {
                 w.segments(d);
@@ -1083,11 +1085,50 @@ fn main() {
 /// zstd window of the view stream (64 MiB; see `ViewWriter::encoder`).
 const VIEW_WINDOW_LOG: u32 = 26;
 
+/// Per-viewer LRU of WebP image hashes already sent on this connection so
+/// repeated images (tab switches, scroll-back, avatars) go out as 24-byte
+/// `KIND_IMAGE_REF` frames instead of full WebP blobs.
+const IMG_CACHE_CAP: usize = 512;
+
+#[derive(Default)]
+struct ImgCache {
+    seen: HashSet<[u8; 16]>,
+    order: VecDeque<[u8; 16]>,
+}
+
+impl ImgCache {
+    /// Returns true if `hash` was already sent (and refreshes its recency).
+    fn check_or_insert(&mut self, hash: [u8; 16]) -> bool {
+        if self.seen.contains(&hash) {
+            if let Some(pos) = self.order.iter().position(|h| h == &hash) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(hash);
+            return true;
+        }
+        self.seen.insert(hash);
+        self.order.push_back(hash);
+        while self.order.len() > IMG_CACHE_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.order.clear();
+    }
+}
+
 struct ViewWriter<W: Write> {
     enc: Option<zstd::stream::write::Encoder<'static, W>>,
     out: Option<W>,
     /// The viewer takes `KIND_RECORD_XOR`: the records it has.
     xor: Option<facet_proto::xor::History>,
+    /// The viewer takes `KIND_IMAGE_REF`: the image hashes it has.
+    imgcache: Option<ImgCache>,
     /// Copies of small segments as datagrams (see `facet_proto::dup`).
     seg: Option<Segmenter>,
 }
@@ -1106,8 +1147,8 @@ struct Segmenter {
 }
 
 /// Copied segments: at most this big compressed, or this when they answer input.
-const COPY_MAX: usize = 3 << 10;
-const COPY_ECHO_MAX: usize = 16 << 10;
+const COPY_MAX: usize = 8 << 10;
+const COPY_ECHO_MAX: usize = 32 << 10;
 
 impl Segmenter {
     fn note(&mut self, frame: &[u8]) {
@@ -1122,13 +1163,14 @@ impl Segmenter {
         if self.copy && self.cur.whole() {
             let max = if self.echo { COPY_ECHO_MAX } else { COPY_MAX };
             let dict = self.prev.dict();
+            // Level 1 is ~2.5x faster on the send hot-path with nearly identical ratio on small segments.
             let c = if dict.is_empty() {
-                zstd::bulk::compress(&self.cur.bytes, 3).ok()
+                zstd::bulk::compress(&self.cur.bytes, 1).ok()
             } else {
-                zstd::bulk::Compressor::with_dictionary(3, dict).and_then(|mut c| c.compress(&self.cur.bytes)).ok()
+                zstd::bulk::Compressor::with_dictionary(1, dict).and_then(|mut c| c.compress(&self.cur.bytes)).ok()
             };
             if let Some(c) = c.filter(|c| c.len() <= max) {
-                self.down.send(self.epoch, self.n, &c);
+                self.down.send(self.epoch, self.n, &c, self.echo);
             }
         }
         self.prev = std::mem::take(&mut self.cur);
@@ -1139,7 +1181,7 @@ impl Segmenter {
 
 impl<W: Write> ViewWriter<W> {
     fn new(w: W) -> std::io::Result<Self> {
-        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None, seg: None })
+        Ok(ViewWriter { enc: Some(Self::encoder(w)?), out: None, xor: None, imgcache: None, seg: None })
     }
 
     /// Counts segments from here on (after `MAGIC`), copying them to `down`
@@ -1168,8 +1210,28 @@ impl<W: Write> ViewWriter<W> {
         self
     }
 
-    /// Writes one log frame: a record possibly as `KIND_RECORD_XOR`.
+    /// Sends repeated `KIND_IMAGE` frames as 24-byte `KIND_IMAGE_REF` references.
+    fn with_imgcache(mut self, on: bool) -> Self {
+        self.imgcache = on.then(Default::default);
+        self
+    }
+
+    /// Writes one log frame: a record possibly as `KIND_RECORD_XOR`, or a
+    /// repeated image as `KIND_IMAGE_REF`.
     fn frame(&mut self, f: &[u8]) -> std::io::Result<()> {
+        if let Some(cache) = &mut self.imgcache {
+            if f.len() > 13 && f[0] == KIND_IMAGE {
+                let digest = Sha256::digest(&f[13..]);
+                let mut hash = [0u8; 16];
+                hash.copy_from_slice(&digest[..16]);
+                if cache.check_or_insert(hash) {
+                    let mut p = [0u8; 24];
+                    p[..8].copy_from_slice(&f[5..13]);
+                    p[8..24].copy_from_slice(&hash);
+                    return self.raw(&frame(KIND_IMAGE_REF, &p));
+                }
+            }
+        }
         if let Some(h) = &mut self.xor {
             if f.len() >= 5 && f[0] == KIND_RECORD {
                 if let Some((back, x)) = h.encode(&f[5..]) {
@@ -1209,9 +1271,12 @@ impl<W: Write> ViewWriter<W> {
     }
 
     fn sealed(&mut self, data: &[u8]) -> std::io::Result<()> {
-        // Records the viewer gets from here are not seen by `frame`.
+        // Records/images the viewer gets from here are not seen by `frame`.
         if let Some(h) = &mut self.xor {
             h.clear();
+        }
+        if let Some(c) = &mut self.imgcache {
+            c.clear();
         }
         if let Some(e) = self.enc.take() {
             self.out = Some(e.finish()?);
@@ -1345,5 +1410,28 @@ mod view_tests {
         assert!(should_coalesce(&big, Some(ms(5)), Some(&slow)));
         assert!(!should_coalesce(&big, Some(ms(5)), Some(&fast)));
         assert!(!should_coalesce(&big, Some(ms(5)), Some(&idle)));
+    }
+
+    #[test]
+    fn imgcache_deduplicates_repeated_images() {
+        let mut w = ViewWriter::new(Vec::new()).unwrap().with_imgcache(true);
+        let mut img1 = 42u64.to_le_bytes().to_vec();
+        img1.extend_from_slice(&[0xAB; 256]);
+        let mut img2 = 99u64.to_le_bytes().to_vec();
+        img2.extend_from_slice(&[0xAB; 256]);
+        w.frame(&frame(KIND_IMAGE, &img1)).unwrap();
+        w.frame(&frame(KIND_IMAGE, &img2)).unwrap();
+        let bytes = w.enc.take().unwrap().finish().unwrap();
+        let mut out = Vec::new();
+        zstd::stream::read::Decoder::new(&bytes[..]).unwrap().read_to_end(&mut out).unwrap();
+        // First frame is full KIND_IMAGE (5 + 264 bytes), second is KIND_IMAGE_REF (5 + 24 bytes).
+        assert_eq!(out[0], KIND_IMAGE);
+        let len1 = u32::from_le_bytes(out[1..5].try_into().unwrap()) as usize;
+        assert_eq!(len1, 8 + 256);
+        let off2 = 5 + len1;
+        assert_eq!(out[off2], KIND_IMAGE_REF);
+        let len2 = u32::from_le_bytes(out[off2 + 1..off2 + 5].try_into().unwrap()) as usize;
+        assert_eq!(len2, 24);
+        assert_eq!(u64::from_le_bytes(out[off2 + 5..off2 + 13].try_into().unwrap()), 99);
     }
 }

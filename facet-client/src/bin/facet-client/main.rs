@@ -50,8 +50,9 @@ use net::Outbox;
 use facet::webrender::api::DocumentId;
 use facet::gpu::{Gpu, GpuTarget};
 use facet::{EngineMsg, Frame, Session};
-use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_RECORD, KIND_RECORD_XOR, KIND_VIDEO};
+use facet_proto::{Link, KIND_AUDIO, KIND_EVENT, KIND_FILE, KIND_FONT, KIND_FONT_DATA, KIND_IMAGE, KIND_IMAGE_REF, KIND_RECORD, KIND_RECORD_XOR, KIND_VIDEO};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -557,6 +558,10 @@ fn session(
                     let mut records = facet_proto::xor::History::default();
                     let mut merge = merge::Merge::default();
                     let mut copies_noted = 0;
+                    // Decoded BGRA pixel LRU for `KIND_IMAGE_REF` (cap > server's 512).
+                    const IMG_CACHE_CAP: usize = 576;
+                    let mut img_cache: HashMap<[u8; 16], Arc<Vec<u8>>> = HashMap::new();
+                    let mut img_order: VecDeque<[u8; 16]> = VecDeque::new();
                     loop {
                         let frames = match frx.recv() {
                             Ok(Incoming::Frame(k, p)) => merge.tcp(k, p),
@@ -584,9 +589,41 @@ fn session(
                                 KIND_IMAGE if payload.len() > 8 => {
                                     let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
                                     match facet::decode_webp_bgra(&payload[8..]) {
-                                        Some(px) => EngineMsg::Image(key, Arc::new(px)),
+                                        Some(px) => {
+                                            let px = Arc::new(px);
+                                            let digest = Sha256::digest(&payload[8..]);
+                                            let mut hash = [0u8; 16];
+                                            hash.copy_from_slice(&digest[..16]);
+                                            if !img_cache.contains_key(&hash) {
+                                                img_order.push_back(hash);
+                                            }
+                                            img_cache.insert(hash, px.clone());
+                                            while img_order.len() > IMG_CACHE_CAP {
+                                                if let Some(old) = img_order.pop_front() {
+                                                    img_cache.remove(&old);
+                                                }
+                                            }
+                                            EngineMsg::Image(key, px)
+                                        }
                                         None => {
                                             log(&format!("image {key:x}: undecodable WebP"));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                KIND_IMAGE_REF if payload.len() == 24 => {
+                                    let key = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                                    let hash: [u8; 16] = payload[8..24].try_into().unwrap();
+                                    match img_cache.get(&hash) {
+                                        Some(px) => {
+                                            if let Some(pos) = img_order.iter().position(|h| h == &hash) {
+                                                img_order.remove(pos);
+                                                img_order.push_back(hash);
+                                            }
+                                            EngineMsg::Image(key, px.clone())
+                                        }
+                                        None => {
+                                            log(&format!("image ref {key:x}: cache miss"));
                                             continue;
                                         }
                                     }
@@ -865,6 +902,12 @@ fn engine(
                 EngineMsg::Wheel(dx, dy, mode) => {
                     if !catching_up {
                         session.wheel(dx, dy, mode);
+                        urgent = true;
+                    }
+                }
+                EngineMsg::KeyScroll(dy) => {
+                    if !catching_up {
+                        session.key_scroll(dy);
                         urgent = true;
                     }
                 }
@@ -2245,6 +2288,34 @@ impl ApplicationHandler<UserEvent> for App {
                         (Some(op), Some(q)) => self.typing.op(q, op),
                         _ if modifier => {}
                         _ => self.typing.unknown(q),
+                    }
+                    // Local keyboard scroll prediction when no text field has focus
+                    // and no Ctrl/Alt/Super modifier is held.
+                    let m = self.input.modifiers;
+                    if !self.input.view_only
+                        && self.caret.is_none()
+                        && !m.control_key()
+                        && !m.alt_key()
+                        && !m.super_key()
+                    {
+                        let page = self
+                            .window
+                            .as_ref()
+                            .map_or(720.0, |w| (w.inner_size().height as f64 / self.input.dpr.max(0.5)) as f32)
+                            * 0.85;
+                        let dy = match &event.logical_key {
+                            Key::Named(NamedKey::PageDown) if !m.shift_key() => Some(page),
+                            Key::Named(NamedKey::PageUp) if !m.shift_key() => Some(-page),
+                            Key::Named(NamedKey::Space) => Some(if m.shift_key() { -page } else { page }),
+                            Key::Named(NamedKey::ArrowDown) if !m.shift_key() => Some(48.0),
+                            Key::Named(NamedKey::ArrowUp) if !m.shift_key() => Some(-48.0),
+                            _ => None,
+                        };
+                        if let Some(dy) = dy {
+                            if let Some(tx) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                let _ = tx.send(EngineMsg::KeyScroll(dy));
+                            }
+                        }
                     }
                     self.show_typing();
                 }

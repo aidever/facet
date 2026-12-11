@@ -13,8 +13,9 @@
 //! they are encoded lossless, keeping the colour of transparent pixels
 //! (`exact`).
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libwebp_sys as webp;
 use facet_proto::{frame, KIND_FONT, KIND_IMAGE, KIND_RECORD};
@@ -25,8 +26,56 @@ use webrender::render_api::ResourceUpdate;
 
 /// Smaller images stay in the record (zstd does fine on icons).
 const MIN_BYTES: usize = 16 << 10;
-/// WebP quality of opaque images.
-const QUALITY: f32 = 88.0;
+/// WebP quality of opaque images (tuned for cross-border bandwidth & speed).
+const QUALITY: f32 = 80.0;
+/// Max cached encoded WebP blobs in memory (avoids re-encoding repeated tiles/avatars).
+const ENCODE_CACHE_MAX_ENTRIES: usize = 512;
+const ENCODE_CACHE_MAX_BYTES: usize = 32 << 20;
+
+type CacheKey = ([u8; 16], usize, usize);
+
+#[derive(Default)]
+struct EncodeCache {
+    map: HashMap<CacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+}
+
+impl EncodeCache {
+    fn get(&self, key: &CacheKey) -> Option<Arc<Vec<u8>>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: CacheKey, val: Arc<Vec<u8>>) {
+        if val.len() > ENCODE_CACHE_MAX_BYTES / 4 {
+            return;
+        }
+        if let Some(old) = self.map.insert(key, val.clone()) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        } else {
+            self.order.push_back(key);
+        }
+        self.bytes += val.len();
+        while self.map.len() > ENCODE_CACHE_MAX_ENTRIES || self.bytes > ENCODE_CACHE_MAX_BYTES {
+            let Some(k) = self.order.pop_front() else { break };
+            if let Some(removed) = self.map.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
+fn encode_cache() -> &'static Mutex<EncodeCache> {
+    static CACHE: OnceLock<Mutex<EncodeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(EncodeCache::default()))
+}
+
+fn cache_key(px: &[u8], w: usize, h: usize) -> CacheKey {
+    let digest = Sha256::digest(px);
+    let mut h16 = [0u8; 16];
+    h16.copy_from_slice(&digest[..16]);
+    (h16, w, h)
+}
 
 /// A recorder record as log frames.
 pub struct Rewritten {
@@ -96,12 +145,17 @@ pub fn image_key_u64(k: ImageKey) -> u64 {
 }
 
 /// WebP of tight BGRA pixels; `None` if libwebp fails.
+/// Uses an in-memory content-addressed cache so repeated images encode in 0 ms.
 pub fn encode(px: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    let key = cache_key(px, w, h);
+    if let Some(hit) = encode_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Some((*hit).clone());
+    }
     let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
-    unsafe {
+    let out = unsafe {
         let mut config = webp::WebPConfig::new_with_preset(webp::WebPPreset::WEBP_PRESET_DEFAULT, QUALITY).ok()?;
         if opaque {
-            config.method = 3;
+            config.method = 1;
         } else {
             config.lossless = 1;
             config.exact = 1;
@@ -127,7 +181,11 @@ pub fn encode(px: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
         let out = ok.then(|| std::slice::from_raw_parts(writer.mem, writer.size).to_vec());
         webp::WebPMemoryWriterClear(&mut writer);
         out
+    };
+    if let Some(ref bytes) = out {
+        encode_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::new(bytes.clone()));
     }
+    out
 }
 
 #[cfg(test)]

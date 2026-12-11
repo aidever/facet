@@ -40,6 +40,9 @@
 //!   - `"xor"`: the server may send records as `KIND_RECORD_XOR`.
 //!   - `"dup"`: the server may also send small pieces of the view stream
 //!     as QUIC datagrams (see [`dup`]).
+//!   - `"imgcache"`: the server may replace repeated `KIND_IMAGE` frames
+//!     with 24-byte `KIND_IMAGE_REF` references (`key: u64 LE` + 16-byte
+//!     truncated SHA-256 of the WebP bytes).
 //! - **input datagrams** (QUIC on the same port, UDP): see [`input`].
 //!   - `"echo"`: the client numbers its input events (`"q"`, increasing);
 //!     the view stream says which ones the pictures reflect with
@@ -80,6 +83,10 @@ pub const KIND_FONT_DATA: u8 = 7;
 /// numbers in place, so most of the XOR is zeros, which compress far better
 /// than the record itself.
 pub const KIND_RECORD_XOR: u8 = 8;
+/// A reference to an image the client already received on this connection:
+/// `key: u64 LE`, then the first 16 bytes of SHA-256 of the WebP bytes.
+/// Only for viewers whose hello has the cap `"imgcache"`.
+pub const KIND_IMAGE_REF: u8 = 9;
 
 pub mod dup;
 pub mod input;

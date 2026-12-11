@@ -20,7 +20,9 @@ use webrender::api::{DocumentId, ExternalScrollId, SampledScrollOffset};
 pub type Key = (DocumentId, ExternalScrollId);
 
 /// Largest prediction ahead of the server, per axis (layout pixels).
-const MAX_AHEAD: f32 = 1500.0;
+/// Sized generously so fast continuous scrolling on 200+ ms cross-border links
+/// does not hit an artificial wall before the server catches up.
+const MAX_AHEAD: f32 = 2400.0;
 /// The server has stopped moving the frame this long: what is still
 /// pending will not come.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -130,6 +132,14 @@ impl Predictor {
         }
         let step = d * gain;
         if mode == 1 {
+            // Reversing scroll direction cancels any stale opposite-direction animation
+            // immediately so direction changes feel crisp.
+            if step.x != 0.0 && self.anim.x != 0.0 && step.x.signum() != self.anim.x.signum() {
+                self.anim.x = 0.0;
+            }
+            if step.y != 0.0 && self.anim.y != 0.0 && step.y.signum() != self.anim.y.signum() {
+                self.anim.y = 0.0;
+            }
             // Discrete notched mouse wheel: apply an immediate initial impulse
             // so response stays <= 1 frame, then ease the remainder smoothly.
             let immediate = step * DISCRETE_INITIAL_FRAC;
@@ -151,6 +161,35 @@ impl Predictor {
             self.last_anim = None;
             self.pending.x = self.pending.x.clamp(-MAX_AHEAD, MAX_AHEAD);
             self.pending.y = self.pending.y.clamp(-MAX_AHEAD, MAX_AHEAD);
+        }
+        self.push_target_update(target);
+    }
+
+    /// Keyboard scroll prediction (PageUp/PageDown/Space/Arrows) in layout pixels,
+    /// applied immediately with smooth ease-out when a scroll frame is known.
+    /// Does not alter wheel-gain calibration.
+    pub fn key_scroll(&mut self, dy: f32, now: Instant) {
+        if !self.enabled || dy == 0.0 {
+            return;
+        }
+        let target = match self.target {
+            Some(t) if self.last.contains_key(&t) => t,
+            _ => return,
+        };
+        if self.anim.y != 0.0 && dy.signum() != self.anim.y.signum() {
+            self.anim.y = 0.0;
+        }
+        let immediate = dy * DISCRETE_INITIAL_FRAC;
+        let rest = dy - immediate;
+        self.pending.y = (self.pending.y + immediate).clamp(-MAX_AHEAD, MAX_AHEAD);
+        let total_y = (self.pending.y + self.anim.y + rest).clamp(-MAX_AHEAD, MAX_AHEAD);
+        self.anim.y = total_y - self.pending.y;
+        self.last_anim = Some(now);
+        // Ensure tick() settles/drops pending if the page is at top/bottom or ignores the key.
+        if let Some(b) = self.burst.as_mut() {
+            b.last_wheel = now;
+        } else {
+            self.burst = Some(Burst { mode: 1, sent: LayoutVector2D::zero(), moved: HashMap::new(), last_wheel: now });
         }
         self.push_target_update(target);
     }
@@ -409,5 +448,27 @@ mod tests {
         let shown = p.server(key(1), off(90.0), ms(40));
         assert_eq!(shown[0].offset.y, 90.0);
         assert!(!p.animating());
+    }
+
+    #[test]
+    fn reverse_wheel_cancels_stale_anim_and_key_scroll_predicts() {
+        let mut p = Predictor { enabled: true, target: Some(key(1)), gain: [None, Some(30.0)], ..Default::default() };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        p.server(key(1), off(500.0), ms(0));
+        // Scroll down, then immediately reverse upward: opposite anim clears immediately.
+        p.wheel(0.0, 3.0, 1, ms(10));
+        assert!(p.anim.y > 0.0);
+        p.wheel(0.0, -3.0, 1, ms(15));
+        assert!(p.anim.y < 0.0, "expected anim.y to flip negative, got {}", p.anim.y);
+        let _ = p.take_updates();
+        // Reset and test keyboard scroll prediction (e.g., PageDown +600px).
+        p.pending = LayoutVector2D::zero();
+        p.anim = LayoutVector2D::zero();
+        p.key_scroll(600.0, ms(100));
+        let u = p.take_updates();
+        assert_eq!(u.len(), 1);
+        assert!(u[0].1[0].offset.y > 700.0 && u[0].1[0].offset.y < 720.0);
+        assert!(p.animating());
     }
 }
