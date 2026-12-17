@@ -158,7 +158,7 @@ fn main() {
     mgr.shutdown_all();
 }
 
-fn handle_request(mut req: Request, mgr: &SessionManager, expected_token: Option<&str>) {
+fn handle_request(mut req: Request, mgr: &Arc<SessionManager>, expected_token: Option<&str>) {
     if let Some(secret) = expected_token {
         let ok = req
             .headers()

@@ -1,0 +1,5 @@
+audio samples [26880, 24960]
+frame counts [(True, 28), (True, 26)]
+tone 0 6992 7
+tone 1 7338 6
+{"ok": true, "noise_verified": false, "two_exact_workspace_streams": true, "continuous_canvas_updates": [2, 2], "late_join": true, "scoped_video_planes": true, "epoch_guarded_native_input": true, "ime_preedit": true, "dom_drag": true, "scoped_native_popup": true, "human_capture_calls": 0, "fixture_memory": {"browser_server_tree_pss_mib": 577.0, "each_native_viewer_with_xvfb_pss_mib": [133.5, 115.8]}}

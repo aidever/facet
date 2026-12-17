@@ -1,0 +1,160 @@
+{
+  "contexts": {
+    "A": 10,
+    "B": 14,
+    "C": 17
+  },
+  "snapshot": {
+    "n": 30,
+    "p50_ms": 8.6,
+    "p95_ms": 9.55
+  },
+  "resnapshot": true,
+  "cold": [
+    [
+      "A中文",
+      false,
+      "focus:,focus:,focus:,input:,input:,click:,",
+      "1",
+      400
+    ],
+    [
+      "B中文",
+      false,
+      "focus:,focus:,focus:,input:,input:,click:,",
+      "1",
+      200
+    ],
+    [
+      "",
+      true,
+      "",
+      "0",
+      0
+    ]
+  ],
+  "parent_fields": [
+    "",
+    "",
+    "A中文B中文C中文"
+  ],
+  "parent_buttons": [
+    "1",
+    "1",
+    "1"
+  ],
+  "tip": [
+    [
+      "A中文",
+      "0",
+      false,
+      0
+    ],
+    [
+      "B中文",
+      "0",
+      false,
+      0
+    ],
+    [
+      "C中文",
+      "0",
+      true,
+      0
+    ]
+  ],
+  "key": [
+    [
+      "a",
+      "0",
+      false,
+      0
+    ],
+    [
+      "b",
+      "0",
+      false,
+      0
+    ],
+    [
+      "c",
+      "0",
+      true,
+      0
+    ]
+  ],
+  "semantic": [
+    [
+      "A中文",
+      "1",
+      false,
+      0
+    ],
+    [
+      "B中文",
+      "1",
+      false,
+      0
+    ],
+    [
+      "C中文",
+      "1",
+      true,
+      0
+    ]
+  ],
+  "mouse": [
+    [
+      "",
+      "1",
+      false,
+      0
+    ],
+    [
+      "",
+      "1",
+      false,
+      0
+    ],
+    [
+      "",
+      "1",
+      true,
+      1
+    ]
+  ],
+  "interleaved": 10000,
+  "picker_contexts": [
+    10,
+    14,
+    17
+  ],
+  "download_source": [
+    [
+      "A",
+      "A"
+    ],
+    [
+      "B",
+      "B"
+    ],
+    [
+      "C",
+      "C"
+    ]
+  ],
+  "popups": [
+    [
+      "A",
+      "A"
+    ],
+    [
+      "B",
+      "B"
+    ],
+    [
+      "C",
+      "C"
+    ]
+  ]
+}

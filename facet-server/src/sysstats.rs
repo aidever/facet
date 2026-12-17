@@ -7,6 +7,7 @@
 //! In a container with a memory limit (cgroup v2), memory is the
 //! container's.
 
+mod workload;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -85,6 +86,10 @@ fn memory() -> (u64, u64) {
             * 1024
     };
     let (total, avail) = (field("MemTotal:"), field("MemAvailable:"));
+    if crate::workspace::enabled() {
+        // The workspace sampler examines host and parent limits separately.
+        return (total.saturating_sub(avail),total);
+    }
     let max = read("/sys/fs/cgroup/memory.max");
     if let Ok(limit) = max.trim().parse::<u64>() {
         if limit < total {
@@ -98,6 +103,17 @@ fn memory() -> (u64, u64) {
         }
     }
     (total.saturating_sub(avail), total)
+}
+
+pub(crate) fn pressure_level(previous:u8,used:u64,total:u64)->u8 {
+    if total==0 {return previous;}
+    match used.saturating_mul(100)/total {
+        90.. =>2,
+        85..=89 if previous==2=>2,
+        80..=89=>1,
+        75..=79 if previous>0=>1,
+        _=>0,
+    }
 }
 
 fn net_bytes() -> (u64, u64) {
@@ -196,6 +212,10 @@ impl Stats {
         std::thread::Builder::new()
             .name("stats".into())
             .spawn(move || {
+                let mut sampler = workload::Sampler::default();
+                let mut pressure=0;
+                let mut cpu_pressure=0;
+                let mut cpu_average=0.0f32;
                 let mut last_cpu = cpu_times();
                 let mut last_net = net_bytes();
                 // Browser pid -> its jiffies at the last sample.
@@ -212,11 +232,39 @@ impl Stats {
                         net_tx: net.1.saturating_sub(last_net.1) / EVERY.as_secs().max(1),
                         ..Default::default()
                     };
-                    (sample.mem_used, sample.mem_total) = memory();
                     let table = procs();
+                    (sample.mem_used, sample.mem_total) = memory();
+                    let mut cpu_pct = sample.cpu;
+                    let mut cpu_stall = 0.0;
+                    if crate::workspace::enabled() {
+                        let (usage, external) = sampler.measure(&table, (sample.mem_used, sample.mem_total), sample.cpu);
+                        cpu_pct = usage.cpu_pct;
+                        cpu_stall = usage.cpu_stall;
+                        sample.mem_total = usage.total;
+                        sample.mem_used = usage.total.saturating_sub(usage.headroom);
+                        let host = pressure_level(pressure, sample.mem_used, sample.mem_total);
+                        pressure = crate::workspace::resources::sample(usage, external.max(host));
+                        crate::workspace::set_pressure(pressure);
+                    }
+                    cpu_average += 0.3 * (cpu_pct - cpu_average);
+                    cpu_pressure = pressure_level(cpu_pressure, cpu_average.round() as u64, 100);
+                    if cpu_stall >= 75.0 {cpu_pressure = 2;}
+                    else if cpu_stall >= 40.0 {cpu_pressure = cpu_pressure.max(1);}
                     let mut now_browser = HashMap::new();
                     let mut per = HashMap::new();
+                    let mut active_streams = Vec::new();
                     for b in browsers.all() {
+                        if crate::workspace::enabled() {
+                            let idle = b.streams.try_lock().ok()
+                                .map(|streams| streams.collect_streams(&mut active_streams));
+                            if let Some(idle) = idle {
+                                b.send_input(&json!({
+                                    "t":"workspace",
+                                    "policy":{"idle":idle, "pressure":pressure, "cpu":cpu_pressure,
+                                              "delay_ms":crate::workspace::idle_delay(pressure.max(cpu_pressure))}
+                                }));
+                            }
+                        }
                         let Some(pid) = b.pid() else { continue };
                         let (j, rss) = tree(&table, pid);
                         let cpu = match last_browser.get(&pid) {
@@ -228,6 +276,7 @@ impl Stats {
                         sample.browser_cpu += cpu;
                         per.insert(b.config().profile_id, (cpu, rss));
                     }
+                    crate::workspace_stream::rebalance(active_streams, sample.mem_total, pressure, cpu_pressure);
                     sample.browser_cpu = sample.browser_cpu.min(100.0);
                     last_browser = now_browser;
                     *s.per_browser.lock().unwrap() = per;
@@ -284,6 +333,16 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_has_hysteresis() {
+        let mut level=0;
+        for (used,expected) in [(80,1),(78,1),(90,2),(85,2),(84,1),(74,0)] {
+            level=pressure_level(level,used,100);
+            assert_eq!(level,expected);
+        }
+        assert_eq!(pressure_level(2,0,0),2);
+    }
 
     #[test]
     fn proc_readers() {

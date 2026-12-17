@@ -47,6 +47,10 @@ struct Extra {
     access: Level,
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    expires: Option<u64>,
     /// Unix ms.
     created: u64,
 }
@@ -58,6 +62,7 @@ pub struct Grant {
     pub level: Level,
     /// Only this browser.
     pub profile: Option<String>,
+    pub workspace: Option<String>,
 }
 
 pub struct Access {
@@ -126,12 +131,13 @@ impl Access {
             return None;
         }
         if ct_eq(token.as_bytes(), self.main.lock().unwrap().as_bytes()) {
-            return Some(Grant { id: MAIN_ID.into(), level: Level::Admin, profile: None });
+            return Some(Grant { id: MAIN_ID.into(), level: Level::Admin, profile: None,workspace:None });
         }
-        self.extra.lock().unwrap().iter().find(|e| ct_eq(token.as_bytes(), e.token.as_bytes())).map(|e| Grant {
+        self.extra.lock().unwrap().iter().find(|e| e.expires.is_none_or(|t|t > crate::sysstats::now_ms()) && ct_eq(token.as_bytes(), e.token.as_bytes())).map(|e| Grant {
             id: e.id.clone(),
             level: e.access,
             profile: e.profile.clone(),
+            workspace:e.workspace.clone(),
         })
     }
 
@@ -160,9 +166,12 @@ impl Access {
     }
 
     fn json(&self, e: &Extra) -> Value {
+        let mut scoped=self.link(&e.token,e.profile.as_deref());
+        scoped.workspace=e.workspace.clone();
         json!({
             "id": e.id, "name": e.name, "access": e.access.name(), "profile": e.profile, "created": e.created,
-            "link": self.link(&e.token, e.profile.as_deref()).to_url(),
+            "workspace":e.workspace,
+            "link":scoped.to_url(),
         })
     }
 
@@ -176,6 +185,15 @@ impl Access {
     }
 
     pub fn create(&self, name: &str, access: &str, profile: Option<&str>) -> Result<Value, String> {
+        self.create_scoped(name,access,profile,None)
+    }
+
+    pub fn create_scoped(&self,name:&str,access:&str,profile:Option<&str>,workspace:Option<&str>)->Result<Value,String>{
+        self.create_expiring(name,access,profile,workspace,None)
+    }
+    pub fn create_expiring(&self,name:&str,access:&str,profile:Option<&str>,workspace:Option<&str>,ttl:Option<u64>)->Result<Value,String>{
+        if ttl.is_some_and(|t|t==0 || t>86400){return Err("INVALID_TOKEN_TTL".into());}
+        if workspace.is_some_and(|w|!facet_proto::valid_profile_id(w)){return Err("INVALID_WORKSPACE".into());}
         let access = match access {
             "use" => Level::Use,
             "view" => Level::View,
@@ -187,6 +205,7 @@ impl Access {
             }
         }
         let mut extra = self.extra.lock().unwrap();
+        extra.retain(|e|{let valid=e.expires.is_none_or(|t|t > crate::sysstats::now_ms());if !valid{self.close_conns(&e.id);}valid});
         if extra.len() >= 100 {
             return Err("too many tokens; revoke some first".into());
         }
@@ -196,6 +215,8 @@ impl Access {
             token: crate::random_token(),
             access,
             profile: profile.map(str::to_owned),
+            workspace:workspace.map(str::to_owned),
+            expires:ttl.map(|t|crate::sysstats::now_ms()+t*1000),
             created: crate::sysstats::now_ms(),
         };
         let mut next = extra.clone();
@@ -212,6 +233,7 @@ impl Access {
         let mut extra = self.extra.lock().unwrap();
         let next: Vec<Extra> = extra.iter().filter(|e| e.id != id).cloned().collect();
         if next.len() == extra.len() {
+            self.close_conns(id);
             return Err(format!("no token {id}"));
         }
         self.save(&next)?;
@@ -247,10 +269,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_tokens_expire_and_cannot_change_scope() {
+        let dir=std::env::temp_dir().join(format!("facet-access-scope-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base=Link{token:String::new(),server:"h:1".into(),cert:"ab".repeat(32),profile:None,workspace:None};
+        let a=Access::new("m".repeat(36),false,dir.clone(),base);
+        assert!(a.create_expiring("viewer","use",Some("p1"),Some("a"),Some(0)).is_err());
+        let t=a.create_expiring("viewer","use",Some("p1"),Some("a"),Some(60)).unwrap();
+        let link=Link::parse(t["link"].as_str().unwrap()).unwrap();
+        let grant=a.check(&link.token).unwrap();
+        assert_eq!(grant.workspace.as_deref(),Some("a"));assert_eq!(link.workspace.as_deref(),Some("a"));
+        a.extra.lock().unwrap()[0].expires=Some(0);assert!(a.check(&link.token).is_none());
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn tokens() {
         let dir = std::env::temp_dir().join(format!("facet-access-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let base = Link { token: String::new(), server: "h:1".into(), cert: "ab".repeat(32), profile: None };
+        let base = Link { token: String::new(), server: "h:1".into(), cert: "ab".repeat(32), profile: None, workspace:None };
         let a = Arc::new(Access::new("m".repeat(36), false, dir.clone(), base.clone()));
         assert_eq!(a.check(&"m".repeat(36)).unwrap().level, Level::Admin);
         assert!(a.check("x").is_none() && a.check("").is_none());

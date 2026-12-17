@@ -147,10 +147,14 @@ impl Video {
                     }
                 }
             }
+            let watched = !shared.lock().viewers.is_empty();
+            let encode_started = Instant::now();
+            let had_work = !work.is_empty();
             for (key, raw) in work {
                 let s = streams.entry(key).or_insert_with(Stream::new);
                 s.used = Instant::now();
                 s.last = Some(raw.clone());
+                if !watched {continue;}
                 let t = Instant::now();
                 let out = s.encode(key, &raw, quality);
                 busy += t.elapsed();
@@ -173,11 +177,19 @@ impl Video {
             // Idle streams: free the encoder soon, the last picture later.
             let now = Instant::now();
             streams.retain(|_, s| {
-                if now - s.used > Duration::from_secs(10) {
+                if !watched || now - s.used > Duration::from_secs(10) {
                     s.enc = None;
                 }
                 now - s.used < Duration::from_secs(600)
             });
+            shared.video_encoders.store(streams.values().filter(|s| s.enc.is_some()).count(), Ordering::Relaxed);
+            // Delay this worker only. The producer keeps replacing pending
+            // frames, including a paused video's final frame.
+            let fps = shared.video_fps_limit.load(Ordering::Relaxed);
+            if watched && had_work && fps > 0 {
+                let interval = Duration::from_secs_f64(1.0 / fps as f64);
+                thread::sleep(interval.saturating_sub(encode_started.elapsed()));
+            }
         }
     }
 }

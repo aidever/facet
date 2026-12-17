@@ -36,6 +36,7 @@ pub mod fingerprint;
 pub mod manager;
 pub mod store;
 pub mod viewer;
+pub mod workspace;
 
 /// This library's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

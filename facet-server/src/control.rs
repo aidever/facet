@@ -103,11 +103,16 @@ impl Control {
                 Ok(json!({"samples": self.stats.history(since).iter().map(|s| s.to_json()).collect::<Vec<_>>()}))
             }
             "launch" => {
-                bs.launch(&req["profile"])?;
+                crate::workspace::resources::run(Some(crate::workspace::resources::Kind::Browser),
+                    || bs.launch(&req["profile"]))?;
                 Ok(json!({}))
             }
             "stop" => bs.stop(target()).map(|_| json!({})),
-            "start" => bs.start(target()).map(|_| json!({})),
+            "start" => {
+                let new = bs.find(target())?.paused();
+                crate::workspace::resources::run(new.then_some(crate::workspace::resources::Kind::Browser),
+                    || bs.start(target())).map(|_| json!({}))
+            }
             "restart" => {
                 bs.start(target())?;
                 bs.find(target())?.request_restart();
@@ -148,6 +153,38 @@ impl Control {
                 let n = req["n"].as_u64().unwrap_or(200).min(3000) as usize;
                 Ok(json!({"lines": crate::logbuf::tail(n)}))
             }
+            "workspace" => {
+                let id = target().ok_or("PROFILE_REQUIRED")?;
+                let browser = bs.find(Some(id))?;
+                let mut result = crate::workspace::resources::request(&req["body"], ||
+                    browser.mailbox.request(&req["body"], |v| browser.send_input(v)))?;
+                if req["body"]["op"] == "list" {
+                    result["streams"] = browser.streams.lock().unwrap().metrics();
+                    result["resources"] = crate::workspace::resources::report();
+                }
+                if req["body"]["op"] == "stream_info" {
+                    let ws=req["body"]["ws"].as_str().ok_or("INVALID_WORKSPACE")?;
+                    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+                    loop {
+                        if let Some(stream)=browser.streams.lock().unwrap().get(ws){
+                            let hub=stream.shared.lock();
+                            let order = std::sync::atomic::Ordering::Relaxed;
+                            result["video"] = json!({
+                                "encoders":stream.shared.video_encoders.load(order),
+                                "fps_limit":stream.shared.video_fps_limit.load(order)
+                            });
+                            result["replay"]=json!({"generation":hub.generation,"bytes":hub.bytes,"checkpoints":hub.checkpoints,"forced":hub.forced_checkpoints,
+                                "reserve_bytes":hub.reserve_bytes(),"baseline_bytes":hub.segments.first().map_or(0, |s| s.data.len()),
+                                "tail_base":hub.tail_base,"viewers":hub.viewers.len(),"target_bytes":stream.shared.target()});
+                            break;
+                        }
+                        if std::time::Instant::now()>=deadline{return Err("STREAM_UNAVAILABLE".into());}
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                Ok(result)
+            }
+            "open_url" if crate::workspace::enabled() => Err("WORKSPACE_REQUIRED".into()),
             "open_url" => {
                 let url = req["url"].as_str().unwrap_or("").trim();
                 if url.is_empty() {
@@ -158,7 +195,7 @@ impl Control {
             }
             "tokens" => Ok(json!({"tokens": self.access.list()})),
             "create_token" => {
-                let t = self.access.create(req["name"].as_str().unwrap_or(""), req["access"].as_str().unwrap_or(""), target())?;
+                let t = self.access.create_expiring(req["name"].as_str().unwrap_or(""), req["access"].as_str().unwrap_or(""), target(),req["workspace"].as_str(),req["ttl_sec"].as_u64())?;
                 Ok(json!({"token": t}))
             }
             "revoke_token" => self.access.revoke(req["token"].as_str().unwrap_or("")).map(|_| json!({})),

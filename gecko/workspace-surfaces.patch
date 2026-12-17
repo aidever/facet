@@ -1,0 +1,42 @@
+diff --git a/dom/base/nsDOMWindowUtils.cpp b/dom/base/nsDOMWindowUtils.cpp
+--- a/dom/base/nsDOMWindowUtils.cpp
++++ b/dom/base/nsDOMWindowUtils.cpp
+@@ -282,6 +282,23 @@
+     }
+   }
+   return nullptr;
++}
++
++NS_IMETHODIMP
++nsDOMWindowUtils::GetFacetSurfaceId(Element* aElement, nsACString& aResult) {
++  if (!nsContentUtils::IsCallerChrome()) {
++    return NS_ERROR_DOM_SECURITY_ERR;
++  }
++  nsIWidget* widget = GetWidgetForElement(aElement);
++  WindowRenderer* renderer = widget ? widget->GetWindowRenderer() : nullptr;
++  WebRenderLayerManager* manager = renderer ? renderer->AsWebRender() : nullptr;
++  WebRenderBridgeChild* bridge = manager ? manager->WrBridge() : nullptr;
++  if (!bridge) {
++    return NS_ERROR_NOT_AVAILABLE;
++  }
++  const auto pipeline = bridge->GetPipeline();
++  aResult.Assign(nsPrintfCString("%u:%u", pipeline.mNamespace, pipeline.mHandle));
++  return NS_OK;
+ }
+ 
+ CompositorBridgeChild* nsDOMWindowUtils::GetCompositorBridge() {
+diff --git a/dom/interfaces/base/nsIDOMWindowUtils.idl b/dom/interfaces/base/nsIDOMWindowUtils.idl
+--- a/dom/interfaces/base/nsIDOMWindowUtils.idl
++++ b/dom/interfaces/base/nsIDOMWindowUtils.idl
+@@ -60,6 +60,11 @@
+ 
+ [builtinclass, scriptable, uuid(4d6732ca-9da7-4176-b8a1-8dde15cd0bf9)]
+ interface nsIDOMWindowUtils : nsISupports {
++  /**
++   * Root pipeline of this window or a popup element's native widget.
++   * Only available to privileged callers.
++   */
++  ACString getFacetSurfaceId(in Element element);
+ 
+   /**
+    * Image animation mode of the window. When this attribute's value

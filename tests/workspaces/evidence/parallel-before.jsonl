@@ -1,0 +1,1 @@
+{"workspaces": 4, "submissions": 400, "seconds": 32.24, "p95_submission_ms": 236.03, "max_submission_ms": 9408.41, "isolation": true, "restarts": 0, "slow_worker": 1, "slow_round": 1, "slow_stages_ms": [2912.08, 56.23, 55.81, 6384.26]}

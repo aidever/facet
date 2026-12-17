@@ -1,0 +1,2 @@
+{"cpu_workers": 16, "initial": [0, 0], "peak_agent_human": [8, 15], "recovered": [0, 0]}
+{"ok": true, "noise_verified": false, "two_exact_workspace_streams": true, "continuous_canvas_updates": [2, 2], "late_join": true, "scoped_video_planes": true, "epoch_guarded_native_input": true, "native_input_rebound": true, "ime_preedit": true, "dom_drag": true, "scoped_native_popup": true, "human_capture_calls": 0, "fixture_memory": {"browser_server_tree_pss_mib": 572.2, "each_native_viewer_with_xvfb_pss_mib": [108.7, 98.6]}}

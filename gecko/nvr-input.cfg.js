@@ -85,9 +85,17 @@
   // window (see reportCaret).
   let tip = null;
   let tipWin = null;
+  const inputProcessors = new WeakMap();
   function textInput(win) {
-    if (!tip || tipWin !== win) {
+    const previous = tipWin;
+    tip = inputProcessors.get(win);
+    const fresh = !tip;
+    if (fresh) {
       tip = C["@mozilla.org/text-input-processor;1"].createInstance(I.nsITextInputProcessor);
+      inputProcessors.set(win, tip);
+    }
+    tipWin = win;
+    if (fresh || previous !== win) {
       tip.beginInputTransaction(win, (_tip, n) => {
         switch (n.type) {
           case "notify-focus":
@@ -102,7 +110,6 @@
         }
         return true;
       });
-      tipWin = win;
     }
     return tip;
   }
@@ -434,6 +441,7 @@ addEventListener("click", e => {
     [8, "Meta", "MetaLeft"],
   ];
   let modDown = 0;
+  const modifierStates = new WeakMap();
   function modBitForKey(key) {
     if (key === "Alt" || key === "AltGraph") return 1;
     if (key === "Control") return 2;
@@ -466,6 +474,7 @@ addEventListener("click", e => {
       } catch (e) {}
     }
     modDown = 0;
+    modifierStates.set(win, 0);
   }
 
   function dismissPopupsOutside(win, x, y) {
@@ -478,6 +487,7 @@ addEventListener("click", e => {
         openPopups.delete(p);
         continue;
       }
+      if (p.ownerDocument !== win.document) continue;
       if (p.localName === "tooltip") {
         continue;
       }
@@ -522,12 +532,12 @@ addEventListener("click", e => {
       m.bs | 0, win.windowUtils.DEFAULT_MOUSE_POINTER_ID, false /* disablePointerEvent */);
   }
 
-  function handle(m) {
-    const win = browserWindow();
+  function handle(m, win = browserWindow()) {
     if (!win) {
       return;
     }
-    switch (m.t) {
+    modDown = modifierStates.get(win) || 0;
+    try { switch (m.t) {
       case "mm": mouse(win, "mousemove", m); break;
       case "md":
         if (dismissPopupsOutside(win, m.x, m.y) && (m.b | 0) !== 2) {
@@ -671,7 +681,7 @@ addEventListener("click", e => {
           triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
         });
         break;
-    }
+    } } finally { modifierStates.set(win, modDown); }
   }
 
   const clients = new Set();
@@ -932,6 +942,10 @@ addEventListener("click", e => {
       throw Components.results.NS_ERROR_FAILURE;
     },
     open(callback) {
+      if (getenv("FACET_WORKSPACES") === "1") {
+        if (callback) Services.tm.dispatchToMainThread(() => callback.done(I.nsIFilePicker.returnCancel));
+        return;
+      }
       try {
         this._open(callback);
       } catch (e) {
@@ -1083,11 +1097,15 @@ addEventListener("click", e => {
     });
   }
 
+  // FACET_WORKSPACE_IMPLEMENTATION
+  const workspaceRPC = getenv("FACET_WORKSPACES") === "1" ? startWorkspaces() : null;
+
   // ---- One window -------------------------------------------------------
   // The client shows one window. Anything that would open another browser
   // window (Ctrl+N, a link's target, "open in new window") becomes a tab of
   // the first one instead.
   function mergeWindow(win) {
+    if (workspaceRPC) return;
     const main = Services.wm.getEnumerator("navigator:browser").getNext();
     if (!main || main === win || !win.gBrowser || !main.gBrowser) {
       return;
@@ -1261,6 +1279,7 @@ addEventListener("click", e => {
   let lastTitle = null;
   Services.tm.dispatchToMainThread(() => {
     try {
+      if (workspaceRPC) return;
       watchDownloads();
     } catch (e) {
       Services.console.logStringMessage("NVR: downloads: " + e);
@@ -1329,8 +1348,14 @@ addEventListener("click", e => {
               continue;
             }
             try {
-              handle(JSON.parse(line));
+              if (workspaceRPC) {
+                const msg = JSON.parse(line);
+                if (msg.t === "workspace") workspaceRPC(msg);
+              } else {
+                handle(JSON.parse(line));
+              }
             } catch (e) {
+              if (workspaceRPC) continue;
               send({ t: "log", s: "input: " + e + " in " + line });
               Services.console.logStringMessage("NVR input: " + e + " in " + line);
             }

@@ -329,6 +329,8 @@ struct ResumeCtx {
     frames: HashMap<DocumentId, Frame>,
     popups: Vec<(i32, i32, i32, i32)>,
     popup_docs: Vec<Option<DocumentId>>,
+    popup_hints: Vec<Option<DocumentId>>,
+    main_document:Option<DocumentId>,
     resume_pos: Option<(u64, usize)>,
 }
 
@@ -343,6 +345,8 @@ impl ResumeCtx {
             frames: HashMap::new(),
             popups: Vec::new(),
             popup_docs: Vec::new(),
+            popup_hints:Vec::new(),
+            main_document:None,
             resume_pos: None,
         }
     }
@@ -559,17 +563,37 @@ fn session(
     let _ = proxy.send_event(UserEvent::Connected);
 
     // Pings keep NAT mappings and show the server this client is alive; a
-    // broken input link also ends the view, so both reconnect.
+    // workspace handoff closes only input. Keep the renderer and view alive.
     let alive = Arc::new(AtomicBool::new(true));
     let pings = Arc::new(Pings::default());
     {
         let (alive1, outbox1) = (alive.clone(), outbox.clone());
         let sock = view_sock.try_clone().ok();
+        let workspace = link.workspace.as_ref().map(|_| (link.clone(), session_id.clone()));
         thread::spawn(move || {
             let (alive, outbox) = (alive1, outbox1);
             while alive.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(if workspace.is_some() { 100 } else { 500 }));
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
                 if !outbox.connected() {
+                    if let Some((link, sid)) = &workspace {
+                        match net::connect(link, "input", None, &[], &[], sid, None) {
+                            Ok(input) => {
+                                if !outbox.rebind(input, &alive) {
+                                    return;
+                                }
+                                log("workspace input rebound");
+                                continue;
+                            }
+                            Err(e) => {
+                                log(&format!("workspace input reconnect failed: {e}"));
+                                thread::sleep(Duration::from_secs(1));
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(s) = &sock {
                         let _ = s.shutdown(std::net::Shutdown::Both);
                     }
@@ -694,6 +718,8 @@ fn session(
                     const IMG_CACHE_CAP: usize = 576;
                     let mut img_cache: HashMap<[u8; 16], Arc<Vec<u8>>> = HashMap::new();
                     let mut img_order: VecDeque<[u8; 16]> = VecDeque::new();
+                    let mut grant_access="view".to_owned();
+                    let mut workspace_human=true;
                     // Parallel WebP decode pool: multi-image page loads decode across
                     // CPU cores without blocking `pong`, `echo`, cursor, audio, or video.
                     type ImgJob = (Vec<u8>, mpsc::SyncSender<Option<Arc<Vec<u8>>>>);
@@ -875,7 +901,7 @@ fn session(
                                 KIND_EVENT => {
                                     let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
                                     let ev = match v["t"].as_str().unwrap_or("") {
-                                        "title" | "popups" | "log" | "replay" | "resumed" | "live" | "sync" | "echo" => {
+                                        "workspace-main" | "title" | "popups" | "log" | "replay" | "resumed" | "live" | "sync" | "echo" => {
                                             if let Some(q) = v["q"].as_u64().filter(|_| v["t"] == "echo") {
                                                 INPUT_TIMES.echoed(q);
                                             }
@@ -942,7 +968,15 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
                                             continue;
                                         }
                                         "access" => {
-                                            let _ = proxy.send_event(UserEvent::Access(v["access"].as_str().unwrap_or("").into()));
+                                            grant_access=v["access"].as_str().unwrap_or("view").to_owned();
+                                            let effective=if !workspace_human || grant_access=="view" {"view"}else{&grant_access};
+                                            let _ = proxy.send_event(UserEvent::Access(effective.into()));
+                                            continue;
+                                        }
+                                        "workspace-control" => {
+                                            workspace_human=v["human"].as_bool().unwrap_or(false);
+                                            let effective=if !workspace_human || grant_access=="view" {"view"}else{&grant_access};
+                                            let _ = proxy.send_event(UserEvent::Access(effective.into()));
                                             continue;
                                         }
                                         "pong" => {
@@ -1005,7 +1039,7 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
             .unwrap_or_else(|e| fail(format!("network thread: {e}")))
     };
     let why = engine(ctx, proxy, latest, &backlog, outbox, gpu);
-    alive.store(false, Ordering::Relaxed);
+    alive.store(false, Ordering::Release);
     backlog.drawn(0);
     let _ = view_sock.shutdown(std::net::Shutdown::Both);
     let _ = net_thread.join();
@@ -1018,6 +1052,12 @@ let _ = proxy.send_event(UserEvent::Caret(rect, predict::style(&v), predict::lin
     End::Retry(why)
 }
 
+fn parse_document(v:&serde_json::Value)->Option<DocumentId>{
+    let ns=u32::try_from(v.get(0)?.as_u64()?).ok()?;
+    let id=u32::try_from(v.get(1)?.as_u64()?).ok()?;
+    Some(DocumentId::new(facet::webrender::api::IdNamespace(ns),id))
+}
+
 /// Applies records to the WebRender session and publishes composed frames
 /// (window plus popups). Returns why the stream ended.
 fn engine(
@@ -1028,7 +1068,7 @@ fn engine(
     outbox: &Outbox,
     gpu: Option<Rc<Gpu>>,
 ) -> String {
-    let ResumeCtx { tx: ctx_tx, rx, session, frames, popups, popup_docs, resume_pos } = ctx;
+    let ResumeCtx { tx: ctx_tx, rx, session, frames, popups, popup_docs, popup_hints, main_document, resume_pos } = ctx;
     // Live records drawn (a running total), reported to the server, which
     // keeps only a round trip's worth of pictures on the way.
     let mut drawn_live = 0u64;
@@ -1223,6 +1263,8 @@ fn engine(
                                 frames.clear();
                                 popups.clear();
                                 popup_docs.clear();
+                                popup_hints.clear();
+                                *main_document=None;
                                 building.clear();
                                 dirty.clear();
                                 last_view = None;
@@ -1265,7 +1307,12 @@ fn engine(
                                 *resume_pos = Some((g, p as usize));
                             }
                         }
+                        Some("workspace-main")=>{
+                            *main_document=parse_document(&v["doc"]);
+                            changed=true;
+                        }
                         Some("popups") => {
+                            *popup_hints=v["list"].as_array().map(|a|a.iter().map(|p|parse_document(&p["doc"])).collect()).unwrap_or_default();
                             let n = |p: &serde_json::Value, k: &str| p[k].as_f64().unwrap_or(0.0) as i32;
                             *popups = v["list"]
                                 .as_array()
@@ -1290,7 +1337,7 @@ fn engine(
         if !pending_video.is_empty() {
             session.video(pending_video.drain().collect());
         }
-        let main = session.main_doc();
+        let main = main_document.or_else(||session.main_doc());
         if let Some(main) = main {
             let view = session.view(main).map(|r| r.size());
             if view != last_view {
@@ -1304,9 +1351,10 @@ fn engine(
         // Match popups to documents (a popup's document may show up after
         // the browser reports it, so this is redone every round).
         let mut assigned: Vec<Option<DocumentId>> = Vec::new();
-        for &(_, _, w, h) in popups.iter() {
+        for (i,&(_, _, w, h)) in popups.iter().enumerate() {
             let taken: Vec<DocumentId> = assigned.iter().flatten().copied().collect();
-            assigned.push(session.find_popup_doc(w, h, &taken));
+            let hint=popup_hints.get(i).copied().flatten();
+            assigned.push(if main_document.is_some(){hint}else{hint.or_else(||session.find_popup_doc(w,h,&taken))});
         }
         if assigned != *popup_docs {
             for doc in assigned.iter().flatten() {
@@ -2032,6 +2080,7 @@ const RESIZE_SETTLE: Duration = Duration::from_millis(80);
 
 impl App {
     fn window_resized(&mut self, size: PhysicalSize<u32>) {
+        if self.link.as_ref().is_some_and(|l|l.workspace.is_some()){return;}
         // Minimized windows report 0x0; keep the browser as it is.
         if size.width == 0 || size.height == 0 {
             return;
@@ -3116,10 +3165,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.typing.preedit(String::new());
                 self.show_typing();
             }
-            WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                // Not sent to the page until committed: shown here only.
-                self.typing.preedit(text);
-                self.show_typing();
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                if self.link.as_ref().is_some_and(|link| link.workspace.is_some()) {
+                    // Winit gives UTF-8 byte positions. Gecko expects UTF-16 units.
+                    let caret = cursor.and_then(|(_, end)| text.get(..end))
+                        .unwrap_or(&text).encode_utf16().count();
+                    self.input.send(json!({"t":"preedit","s":text,"caret":caret}));
+                } else {
+                    self.typing.preedit(text);
+                    self.show_typing();
+                }
             }
             WindowEvent::HoveredFile(_) => {
                 if !self.input.view_only {

@@ -158,8 +158,7 @@ impl Refiner {
                 let rec_frame = frame(KIND_RECORD, &rec_bytes);
                 let guard = live_bg.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.get(&job.key) == Some(&ver) {
-                    shared.log(generation, img_frame);
-                    shared.log(generation, rec_frame);
+                    shared.transaction(generation, vec![img_frame, rec_frame]);
                 }
             }
         });
@@ -185,9 +184,7 @@ impl Refiner {
                     to_send.push((job, ver));
                 }
             }
-            for f in r.frames {
-                shared.log(generation, f);
-            }
+            shared.transaction(generation, r.frames);
         }
         for item in to_send {
             let _ = self.tx.try_send(item);
@@ -196,7 +193,13 @@ impl Refiner {
 }
 
 pub fn rewrite(buf: &[u8]) -> io::Result<Rewritten> {
-    let mut rec: Record = bincode::deserialize(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let rec = bincode::deserialize(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    rewrite_record(rec, buf)
+}
+
+// The router may have added font blobs. Those always take the re-encoding
+// path below. The original wire bytes are valid only on the untouched path.
+pub fn rewrite_record(mut rec: Record, buf: &[u8]) -> io::Result<Rewritten> {
     let mut out = Vec::new();
     let mut fonts = Vec::new();
     let mut touched_keys = Vec::new();

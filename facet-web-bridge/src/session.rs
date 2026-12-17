@@ -61,7 +61,10 @@ impl BridgeConfig {
             xvfb_bin: env_or("XVFB_BIN", "Xvfb"),
             pulseaudio_bin: env_or("PULSEAUDIO_BIN", "pulseaudio"),
             runtime_dir: PathBuf::from(env_or("FACET_BRIDGE_RUNTIME_DIR", "/tmp/facet-web-bridge")),
-            cache_dir: PathBuf::from(env_or("FACET_BRIDGE_CACHE_DIR", "/var/cache/facet-web-bridge")),
+            cache_dir: PathBuf::from(env_or(
+                "FACET_BRIDGE_CACHE_DIR",
+                "/var/cache/facet-web-bridge",
+            )),
             max_sessions: env_or("FACET_BRIDGE_MAX_SESSIONS", "4")
                 .parse()
                 .unwrap_or(4)
@@ -143,7 +146,10 @@ impl RunningSession {
             status: "ready",
             upstream: format!("http://127.0.0.1:{}", self.port),
             display: self.display,
-            resolution: Resolution { width: self.width, height: self.height },
+            resolution: Resolution {
+                width: self.width,
+                height: self.height,
+            },
             readonly: self.readonly,
             last_active_at: self.last_active_unix,
             idle_timeout_sec: self.idle_timeout_sec,
@@ -173,7 +179,10 @@ impl RunningSession {
             let any_alive = matches!(self.selkies.try_wait(), Ok(None))
                 || matches!(self.client.try_wait(), Ok(None))
                 || matches!(self.xvfb.try_wait(), Ok(None))
-                || self.pulse.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None)));
+                || self
+                    .pulse
+                    .as_mut()
+                    .is_some_and(|p| matches!(p.try_wait(), Ok(None)));
             if !any_alive {
                 break;
             }
@@ -275,13 +284,18 @@ impl SessionManager {
             let keys: Vec<String> = guard.sessions.keys().cloned().collect();
             for k in keys {
                 let stale = if let Some(s) = guard.sessions.get_mut(&k) {
-                    !s.is_alive() || s.last_active_instant.elapsed() >= Duration::from_secs(s.idle_timeout_sec)
+                    !s.is_alive()
+                        || s.last_active_instant.elapsed()
+                            >= Duration::from_secs(s.idle_timeout_sec)
                 } else {
                     false
                 };
                 if stale {
                     if let Some(s) = guard.sessions.remove(&k) {
-                        eprintln!("[facet-web-bridge] reaping session {} (key={})", s.session_id, s.key);
+                        eprintln!(
+                            "[facet-web-bridge] reaping session {} (key={})",
+                            s.session_id, s.key
+                        );
                         to_drop.push(s);
                     }
                 }
@@ -339,7 +353,10 @@ impl SessionManager {
             guard.sessions.remove(key)
         };
         if let Some(mut s) = removed {
-            eprintln!("[facet-web-bridge] stopping session {} (key={})", s.session_id, s.key);
+            eprintln!(
+                "[facet-web-bridge] stopping session {} (key={})",
+                s.session_id, s.key
+            );
             s.shutdown();
             true
         } else {
@@ -357,15 +374,66 @@ impl SessionManager {
         }
     }
 
-    pub fn create_or_reuse(&self, req: CreateSessionReq) -> Result<SessionView, (u16, &'static str, String)> {
-        let key = sanitize_key(&req.key)
-            .ok_or_else(|| (400, "INVALID_KEY", "session key must be 1..64 ASCII alnum/._- chars".into()))?;
+    pub fn create_or_reuse(
+        self: &Arc<Self>,
+        req: CreateSessionReq,
+    ) -> Result<SessionView, (u16, &'static str, String)> {
+        let manager = self.clone();
+        let key = req.key.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("bridge-supervisor".into())
+            .spawn(move || {
+                let result = manager.start_session(req);
+                let session = result.as_ref().ok().map(|v| v.session_id.clone());
+                if tx.send(result).is_err() {
+                    manager.delete(&key);
+                    return;
+                }
+                if let Some(session) = session {
+                    loop {
+                        let exists = manager
+                            .state
+                            .lock()
+                            .unwrap()
+                            .sessions
+                            .get(&key)
+                            .is_some_and(|s| s.session_id == session);
+                        if !exists {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .map_err(|e| (500, "SPAWN_SUPERVISOR_FAILED", e.to_string()))?;
+        rx.recv()
+            .map_err(|e| (500, "SUPERVISOR_FAILED", e.to_string()))?
+    }
+
+    fn start_session(
+        &self,
+        req: CreateSessionReq,
+    ) -> Result<SessionView, (u16, &'static str, String)> {
+        let key = sanitize_key(&req.key).ok_or_else(|| {
+            (
+                400,
+                "INVALID_KEY",
+                "session key must be 1..64 ASCII alnum/._- chars".into(),
+            )
+        })?;
         let link = Link::parse(req.facet_link.trim())
             .ok_or_else(|| (400, "INVALID_FACET_LINK", "invalid facet:// link".into()))?;
         let canonical_link = link.to_url();
 
-        let width = req.width.unwrap_or(DEFAULT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH);
-        let height = req.height.unwrap_or(DEFAULT_HEIGHT).clamp(MIN_HEIGHT, MAX_HEIGHT);
+        let width = req
+            .width
+            .unwrap_or(DEFAULT_WIDTH)
+            .clamp(MIN_WIDTH, MAX_WIDTH);
+        let height = req
+            .height
+            .unwrap_or(DEFAULT_HEIGHT)
+            .clamp(MIN_HEIGHT, MAX_HEIGHT);
         let idle_timeout_sec = req
             .idle_timeout_sec
             .unwrap_or(self.cfg.default_idle_timeout_sec)
@@ -424,19 +492,37 @@ impl SessionManager {
             let Some(d) = alloc_display(&used_displays) else {
                 drop(st);
                 drop(old_to_drop);
-                return Err((503, "NO_FREE_DISPLAY", "no free X11 display in :100..:199".into()));
+                return Err((
+                    503,
+                    "NO_FREE_DISPLAY",
+                    "no free X11 display in :100..:199".into(),
+                ));
             };
             display = d;
             st.starting.insert(key.clone());
             st.reserved_displays.insert(display);
         }
-        let mut start_guard = StartGuard { mgr: self, key: key.clone(), display, armed: true };
+        let mut start_guard = StartGuard {
+            mgr: self,
+            key: key.clone(),
+            display,
+            armed: true,
+        };
         drop(old_to_drop);
 
-        let port = alloc_loopback_port()
-            .ok_or_else(|| (503, "NO_FREE_PORT", "failed to allocate loopback port".into()))?;
+        let port = alloc_loopback_port().ok_or_else(|| {
+            (
+                503,
+                "NO_FREE_PORT",
+                "failed to allocate loopback port".into(),
+            )
+        })?;
 
-        let session_id = format!("ws_{:x}_{}", unix_now(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        let session_id = format!(
+            "ws_{:x}_{}",
+            unix_now(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
         let runtime_dir = self.cfg.runtime_dir.join(&session_id);
         let pulse_dir = runtime_dir.join("pulse");
         fs::create_dir_all(&pulse_dir)
@@ -483,7 +569,10 @@ impl SessionManager {
                     "-L",
                     "module-null-sink sink_name=output",
                     "-L",
-                    &format!("module-native-protocol-unix socket={} auth-anonymous=1", pulse_sock.display()),
+                    &format!(
+                        "module-native-protocol-unix socket={} auth-anonymous=1",
+                        pulse_sock.display()
+                    ),
                 ])
                 .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("HOME", &runtime_dir)
@@ -505,7 +594,11 @@ impl SessionManager {
                 let _ = pa.wait();
             }
             let _ = fs::remove_dir_all(&runtime_dir);
-            return Err((500, "XVFB_TIMEOUT", format!("Xvfb :{display} did not become ready")));
+            return Err((
+                500,
+                "XVFB_TIMEOUT",
+                format!("Xvfb :{display} did not become ready"),
+            ));
         }
 
         let mut pulse: Option<Child> = None;
@@ -551,7 +644,9 @@ impl SessionManager {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if audio_ok {
-            client_cmd.env("PULSE_SERVER", &pulse_server).env("PULSE_SINK", "output");
+            client_cmd
+                .env("PULSE_SERVER", &pulse_server)
+                .env("PULSE_SINK", "output");
         }
         configure_isolated_child(&mut client_cmd);
         let mut client = match client_cmd.spawn() {
@@ -566,7 +661,11 @@ impl SessionManager {
                     let _ = p.wait();
                 }
                 let _ = fs::remove_dir_all(&runtime_dir);
-                return Err((500, "SPAWN_CLIENT_FAILED", format!("spawn facet-client: {e}")));
+                return Err((
+                    500,
+                    "SPAWN_CLIENT_FAILED",
+                    format!("spawn facet-client: {e}"),
+                ));
             }
         };
 
@@ -579,6 +678,7 @@ impl SessionManager {
                 "--port",
                 &port.to_string(),
                 "--enable-basic-auth=false",
+                "--enable-https=false",
                 "--enable-resize",
                 "false",
                 "--enable-clipboard",
@@ -597,6 +697,8 @@ impl SessionManager {
             .env("DISPLAY", format!(":{display}"))
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("SELKIES_ENABLE_BASIC_AUTH", "false")
+            .env("SELKIES_ENABLE_HTTPS", "false")
+            .env("SELKIES_COMMAND_ENABLED", "false")
             .env("SELKIES_ENABLE_RESIZE", "false")
             .env("SELKIES_ENABLE_CLIPBOARD", "true")
             .env("SELKIES_ALLOWED_ORIGINS", "*")
@@ -648,7 +750,11 @@ impl SessionManager {
                 let _ = p.wait();
             }
             let _ = fs::remove_dir_all(&runtime_dir);
-            return Err((504, "SELKIES_START_TIMEOUT", format!("selkies did not listen on 127.0.0.1:{port}")));
+            return Err((
+                504,
+                "SELKIES_START_TIMEOUT",
+                format!("selkies did not listen on 127.0.0.1:{port}"),
+            ));
         }
 
         let session = RunningSession {
@@ -738,7 +844,12 @@ fn wait_for_path(path: &Path, timeout: Duration, child: &mut Child) -> bool {
     path.exists()
 }
 
-fn wait_for_tcp_port(port: u16, timeout: Duration, selkies: &mut Child, client: &mut Child) -> bool {
+fn wait_for_tcp_port(
+    port: u16,
+    timeout: Duration,
+    selkies: &mut Child,
+    client: &mut Child,
+) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -777,7 +888,8 @@ pub fn sanitize_key(raw: &str) -> Option<String> {
     if s.is_empty() || s.len() > 64 {
         return None;
     }
-    if s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         && !s.starts_with('.')
         && !s.contains("..")
     {

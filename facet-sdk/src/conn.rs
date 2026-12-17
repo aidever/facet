@@ -85,8 +85,8 @@ pub fn tls_config(link: &Link) -> Arc<rustls::ClientConfig> {
 }
 
 /// Opens a connection in `role` ("view", "input" or "control") and sends
-/// the hello: `{"v", "token", "role", "client"}`, the link's `profile`,
-/// plus the fields of `extra`.
+/// the hello: `{"v", "token", "role", "client"}`, the link's `profile` and
+/// `workspace`, plus the fields of `extra`.
 pub fn connect(link: &Link, role: &str, client: &str, read_timeout: Option<Duration>, extra: serde_json::Value) -> io::Result<Tls> {
     let addrs: Vec<_> = link
         .server
@@ -119,6 +119,9 @@ pub fn connect(link: &Link, role: &str, client: &str, read_timeout: Option<Durat
     });
     if let Some(p) = &link.profile {
         hello["profile"] = p.as_str().into();
+    }
+    if let Some(w) = &link.workspace {
+        hello["workspace"] = w.as_str().into();
     }
     if let serde_json::Value::Object(m) = extra {
         for (k, v) in m {

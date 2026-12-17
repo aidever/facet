@@ -1,0 +1,4 @@
+checkpoint windows 1
+Checkpoint delay seconds 1.6
+Terminated isolated test browser after SessionStore checkpoint
+PASS windows, PNG, closed-shadow privacy, Chinese fill, click, replay, takeover, resume, tabs, origin, release, close, restart ownership

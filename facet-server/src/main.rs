@@ -15,6 +15,8 @@
 //!
 //! See `facet_proto` for the wire protocol.
 
+mod workspace;
+mod workspace_stream;
 mod access;
 mod audio;
 mod browser;
@@ -50,7 +52,7 @@ use sha2::{Digest, Sha256};
 use access::{Access, Grant, Level};
 use browser::{Browser, MAGIC};
 use browsers::Browsers;
-use hub::{Frame, Out, Viewer};
+use hub::{Frame, Out, Shared, Viewer};
 
 /// A viewer that has received nothing for this long gets a ping, so NAT
 /// routers keep the connection and the client knows the server is alive.
@@ -330,13 +332,16 @@ impl Server {
                 d.busy_us.fetch_max(b, Ordering::Relaxed);
             }
             d.records.fetch_max(n, Ordering::Relaxed);
-            browser.shared.notify();
+            if let Some(shared)=session.and_then(|s|self.sessions.lock().unwrap().get(s).map(|s|s.shared.clone())){
+                shared.notify();
+            }else {browser.shared.notify();}
         }
     }
 }
 
 impl datagrams::Host for Server {
     fn input_grant(&self, token: &str) -> Option<String> {
+        if workspace::enabled(){return None;}
         self.access.check(token).filter(|g| g.level != Level::View).map(|g| g.id.clone())
     }
 
@@ -385,6 +390,7 @@ struct Session {
     /// Whether the client window is currently visible (minimized/occluded
     /// windows pause picture/video streaming and coalesce on wake).
     visible: Arc<std::sync::atomic::AtomicBool>,
+    shared:Arc<Shared>,
 }
 
 /// A client session id from a hello (random, chosen by the client).
@@ -637,6 +643,12 @@ impl Server {
             (None, a) => Some(a),
         };
         let who = if grant.id == access::MAIN_ID { String::new() } else { format!(", token {}", grant.id) };
+        let workspace_id=hello["workspace"].as_str().or(grant.workspace.as_deref());
+        if workspace::enabled() && hello["role"] != "control" {
+            if workspace_id.is_none() || (grant.level!=Level::Admin && grant.workspace.as_deref()!=workspace_id) {
+                return if hello["role"]=="view"{view_error(tls,"A workspace-scoped link is required.")}else{Ok(())};
+            }
+        }
         match hello["role"].as_str() {
             Some("view") if version == PROTOCOL => {
                 let browser = match profile.map(|p| self.browsers.find(p)) {
@@ -650,6 +662,15 @@ impl Server {
                     browser.config().profile_id
                 );
                 tls.sock.set_read_timeout(None)?;
+                let workspace_stream=if workspace::enabled() {
+                    match browser.streams.lock().unwrap().get(workspace_id.unwrap()) {
+                        Some(stream)=>Some(stream),
+                        None=>return view_error(tls,"The workspace rendering surface is not ready."),
+                    }
+                } else {None};
+                if workspace_stream.is_some() {
+                    browser.send_input(&serde_json::json!({"t":"workspace", "wake":workspace_id}));
+                }
                 // Font files the client has cached (see KIND_FONT_DATA).
                 let have: HashSet<[u8; 32]> = hello["fonts"]
                     .as_array()
@@ -667,11 +688,15 @@ impl Server {
                     .collect();
                 // A client that reports what it has drawn gets flow control;
                 // one that numbers its input events, their echoes.
-                let cap = |name: &str| hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == name));
+                let cap = |name: &str| (!workspace::enabled() || !matches!(name,"echo"|"dup"|"qaudio")) && hello["caps"].as_array().is_some_and(|c| c.iter().any(|c| c == name));
                 let resume = hello["resume"]
                     .as_object()
                     .and_then(|r| Some((r.get("gen")?.as_u64()?, r.get("pos")?.as_u64()? as usize)));
-                let session = session_id(&hello).filter(|_| cap("drawn") || cap("echo"));
+                let session = session_id(&hello).filter(|_| cap("drawn") || cap("echo")).map(|id| {
+                    if let Some(ws)=workspace_id.filter(|_|workspace::enabled()) {
+                        serde_json::json!([grant.id,browser.config().profile_id,ws,id]).to_string()
+                    }else{id}
+                });
                 let mut drawn = None;
                 let mut echo = None;
                 let mut down: Option<Arc<datagrams::Downlink>> = None;
@@ -685,6 +710,7 @@ impl Server {
                         echo: echo.clone(),
                         down: down.clone().unwrap_or_default(),
                         visible: visible.clone(),
+                        shared:workspace_stream.as_ref().map_or_else(||browser.shared.clone(),|s|s.shared.clone()),
                     });
                     self.sessions.lock().unwrap().insert(s.clone(), entry);
                 }
@@ -705,6 +731,7 @@ impl Server {
                     cap("resume"),
                     resume,
                     down.clone(),
+                    workspace_stream.clone(),
                 );
                 if let Some(d) = &down {
                     let n = d.segments.load(Ordering::Relaxed);
@@ -739,6 +766,9 @@ impl Server {
             Some("input") if version == PROTOCOL => {
                 let Some(Ok(browser)) = profile.map(|p| self.browsers.find(p)) else { return Ok(()) };
                 tls.sock.set_read_timeout(Some(INPUT_TIMEOUT))?;
+                if workspace::enabled(){
+                    return self.serve_workspace_input(&browser,&grant,tls,workspace_id.unwrap(),session_id(&hello));
+                }
                 self.serve_input(&browser, &grant, tls, session_id(&hello));
                 // Keys the client still held (it crashed or was closed
                 // mid-shortcut) must not stay down in the browser.
@@ -749,6 +779,51 @@ impl Server {
             }
             _ => Ok(()),
         }
+    }
+
+    fn serve_workspace_input(&self,browser:&Arc<Browser>,grant:&Grant,tls:Tls,ws:&str,session:Option<String>)->std::io::Result<()>{
+        let Some(stream)=browser.streams.lock().unwrap().get(ws) else{return Ok(())};
+        let session=session.map(|id|serde_json::json!([grant.id,browser.config().profile_id,ws,id]).to_string());
+        let key=random_token();
+        let epoch={
+            let mut inputs=stream.inputs.lock().unwrap();
+            let epoch=stream.epoch.load(Ordering::SeqCst);
+            inputs.insert(key.clone(),tls.sock.try_clone()?);epoch
+        };
+        if stream.epoch.load(Ordering::SeqCst)!=epoch || stream.shared.closed(){
+            stream.inputs.lock().unwrap().remove(&key);return Ok(());
+        }
+        let result=(||{
+            for line in BufReader::new(tls).lines(){
+                let Ok(line)=line else{break};
+                if line.len()>65536{break;}
+                let Ok(event)=serde_json::from_str::<serde_json::Value>(&line) else{continue};
+                match event["t"].as_str(){
+                    Some("drawn")=>self.note_drawn(session.as_deref(),&event,browser),
+                    Some("vis")=>{
+                        if let Some(s)=session.as_ref().and_then(|s|self.sessions.lock().unwrap().get(s).cloned()){
+                            let on=event["on"].as_bool().unwrap_or(true);
+                            s.visible.store(on,Ordering::SeqCst);
+                            if on {stream.shared.want_keyframe.store(true,Ordering::SeqCst);stream.shared.notify();}
+                        }
+                    }
+                    Some("keyframe")=>{stream.shared.want_keyframe.store(true,Ordering::SeqCst);stream.shared.notify();}
+                    Some("ping")=>stream.shared.broadcast(Arc::new(frame(KIND_EVENT,serde_json::json!({"t":"pong","id":event["id"]}).to_string().as_bytes())),false),
+                    Some("mm"|"md"|"mu"|"wh"|"kd"|"ku"|"text"|"preedit"|"reset") if grant.level!=Level::View &&
+                        !stream.shared.closed() && stream.human.load(Ordering::SeqCst) && stream.epoch.load(Ordering::SeqCst)==epoch=>{
+                        browser.send_input(&serde_json::json!({"t":"workspace","rid":"input","body":{"op":"input","ws":ws,"epoch":epoch,"event":event}}));
+                    }
+                    _=>{}
+                }
+                if stream.shared.closed() || stream.epoch.load(Ordering::SeqCst)!=epoch{break;}
+            }
+            Ok(())
+        })();
+        stream.inputs.lock().unwrap().remove(&key);
+        if grant.level!=Level::View && stream.human.load(Ordering::SeqCst)&&stream.epoch.load(Ordering::SeqCst)==epoch{
+            browser.send_input(&serde_json::json!({"t":"workspace","rid":"input","body":{"op":"input","ws":ws,"epoch":epoch,"event":{"t":"reset"}}}));
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -770,9 +845,15 @@ impl Server {
         resume_cap: bool,
         resume: Option<(u64, usize)>,
         down: Option<Arc<datagrams::Downlink>>,
+        workspace_stream:Option<Arc<workspace_stream::Stream>>,
     ) -> std::io::Result<()> {
-        let shared = &browser.shared;
+        let workspace_shared=workspace_stream.as_ref().map(|s|s.shared.clone());
+        let shared = workspace_shared.as_ref().unwrap_or(&browser.shared);
         let mut hub = shared.lock();
+        if hub.truncated && workspace_shared.is_some(){
+            drop(hub);
+            return view_error(tls,"Workspace replay exceeded its resource budget.");
+        }
         if hub.truncated {
             // The log no longer holds the whole scene: start a fresh run (the
             // session is restored), which also reconnects the other viewers.
@@ -789,6 +870,7 @@ impl Server {
         let id = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
         let can_resume = resume.and_then(|(g, p)| {
             (g == hub.generation
+                && (workspace_shared.is_none() || p >= hub.tail_base)
                 && p >= hub.base
                 && p <= hub.end()
                 && (p >= hub.tail_base || hub.segments.iter().any(|s| s.start == p)))
@@ -837,6 +919,10 @@ impl Server {
             let mut audio_seq = 0u32;
             let access = serde_json::json!({"t": "access", "access": grant.level.name(), "profile": browser.config().profile_id});
             w.raw(&frame(KIND_EVENT, access.to_string().as_bytes()))?;
+            if let Some(stream)=&workspace_stream {
+                let state=serde_json::json!({"t":"workspace-control","human":stream.human.load(Ordering::SeqCst),"epoch":stream.epoch.load(Ordering::SeqCst)});
+                w.raw(&frame(KIND_EVENT,state.to_string().as_bytes()))?;
+            }
             if resumed {
                 let ev = serde_json::json!({"t": "resumed", "gen": generation, "pos": next}).to_string();
                 w.raw(&frame(KIND_EVENT, ev.as_bytes()))?;
@@ -872,7 +958,7 @@ impl Server {
                     let mut hub = shared.lock();
                     let deadline = Instant::now() + PING_EVERY;
                     loop {
-                        if hub.generation != generation {
+                        if shared.closed() || hub.generation != generation || hub.viewers.get(&id).is_some_and(|v|v.needs_replay) {
                             return Ok(()); // the browser restarted; the client reconnects
                         }
                         let from = next;
@@ -899,7 +985,7 @@ impl Server {
                                 || eff_limit.is_some_and(|limit| in_flight >= limit));
                         stats.credit = limit;
                         if !held {
-                            match hub.read_from(next, &mut log) {
+                            match hub.read_for(id, next, &mut log) {
                                 Some(end) => next = end,
                                 None => {
                                     eprintln!("facet-server: viewer {id} fell behind the replay log; disconnecting");
@@ -1238,6 +1324,7 @@ struct Args {
     height: Option<u32>,
     max_log_mb: usize,
     max_browsers: usize,
+    workspaces: bool,
     audio: bool,
     profile: Option<PathBuf>,
     url: Option<String>,
@@ -1245,7 +1332,7 @@ struct Args {
 
 const USAGE: &str = "usage: facet-server --browser <browser-bin> [--fingerprint fp.json] [--listen 0.0.0.0:7878]
                   [--state /var/lib/facet] [--public-host HOST] [--public-port P] [--token T]
-                  [--width W --height H] [--max-log-mb 512] [--max-browsers 4] [--no-audio] [--profile DIR] [URL]
+                  [--width W --height H] [--max-log-mb 512] [--max-browsers 4] [--no-audio] [--workspaces] [--profile DIR] [URL]
        facet-server link [--state DIR]";
 
 fn parse_args() -> (Option<String>, Args) {
@@ -1266,6 +1353,7 @@ fn parse_args() -> (Option<String>, Args) {
         height: None,
         max_log_mb: 512,
         max_browsers: std::env::var("FACET_MAX_BROWSERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+        workspaces: false,
         audio: true,
         profile: None,
         url: None,
@@ -1284,6 +1372,7 @@ fn parse_args() -> (Option<String>, Args) {
             "--height" => a.height = Some(val().parse().unwrap_or_else(|_| die("--height"))),
             "--max-log-mb" => a.max_log_mb = val().parse().unwrap_or_else(|_| die("--max-log-mb")),
             "--max-browsers" => a.max_browsers = val().parse().unwrap_or_else(|_| die("--max-browsers")),
+            "--workspaces" => { a.workspaces = true; }
             "--no-audio" => a.audio = false,
             "--profile" => a.profile = Some(val().into()),
             "-V" | "--version" => {
@@ -1308,6 +1397,7 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let (command, args) = parse_args();
+    workspace::configure(args.workspaces);
     if command.is_none() {
         logbuf::capture();
     }
@@ -1381,7 +1471,7 @@ fn main() {
     let port = args.public_port.or(listener.local_addr().ok().map(|a| a.port())).unwrap_or(facet_proto::DEFAULT_PORT);
     let host = args.public_host.clone().or_else(guess_public_host).unwrap_or_else(|| "SERVER-IP".into());
     let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
-    let base = Link { token: String::new(), server: format!("{host}:{port}"), cert: identity.fingerprint.clone(), profile: None };
+    let base = Link { token: String::new(), server: format!("{host}:{port}"), cert: identity.fingerprint.clone(), profile: None, workspace:None };
     let access = Arc::new(Access::new(token, fixed_token, args.state.clone(), base));
     eprintln!("facet-server: listening on {} (TLS), at most {} browsers", args.listen, browsers.max);
     eprintln!("facet-server: client link (keep it secret, it grants control of the browser):");

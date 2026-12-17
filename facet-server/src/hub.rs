@@ -44,6 +44,10 @@ const VIDEO_QUEUE: usize = 8;
 
 #[derive(Default)]
 pub struct Viewer {
+    pub needs_replay: bool,
+    // Unsent range [next, tail_base) pinned across forced checkpoints.
+    // Payloads share the original Arcs until the connection drains them.
+    pub(super) pending_log: Vec<Out>,
     /// Frames that must arrive promptly (events, pongs).
     pub queue: VecDeque<Frame>,
     /// Low-priority download frames (`KIND_FILE`), sent when pictures are idle.
@@ -61,6 +65,9 @@ pub struct Viewer {
 
 #[derive(Default)]
 pub struct Hub {
+    pub checkpoints: u64,
+    pub forced_checkpoints: u64,
+    reserve: checkpoint::Reserve,
     /// Browser run; bumped when the browser (re)starts. Viewers of an older
     /// run are disconnected (their scene belongs to a dead browser).
     pub generation: u64,
@@ -120,8 +127,26 @@ impl Hub {
         Some(self.end())
     }
 
+    pub fn read_for(&mut self, id: u64, next: usize, out: &mut Vec<Out>) -> Option<usize> {
+        let viewer = self.viewers.get_mut(&id)?;
+        if viewer.needs_replay || viewer.next != next {
+            return None;
+        }
+        let from = if viewer.pending_log.is_empty() {
+            next
+        } else {
+            out.append(&mut viewer.pending_log);
+            self.tail_base
+        };
+        self.read_from(from, out)
+    }
+
     fn clear_log(&mut self, base: usize) {
+        for v in self.viewers.values_mut() {
+            v.pending_log.clear();
+        }
         self.segments.clear();
+        self.reserve = Default::default();
         self.frames.clear();
         self.times.clear();
         self.base = base;
@@ -145,14 +170,21 @@ pub struct Shared {
     hub: Mutex<Hub>,
     changed: Condvar,
     max_log: usize,
+    workspace_writer: Option<Mutex<()>>,
+    checkpoint_target: std::sync::atomic::AtomicUsize,
+    rebuilding: std::sync::atomic::AtomicBool,
     /// Set when some viewer needs a keyframe of every video stream.
     pub want_keyframe: std::sync::atomic::AtomicBool,
     /// The browser was closed: its sound and video threads end.
     closed: std::sync::atomic::AtomicBool,
     /// Times a viewer fell so far behind that its queued video was dropped
     /// (the encoder lowers the quality when this goes up).
+    pub video_fps_limit: std::sync::atomic::AtomicU32,
+    pub video_encoders: std::sync::atomic::AtomicUsize,
     pub video_drops: std::sync::atomic::AtomicU32,
 }
+
+mod checkpoint;
 
 impl Shared {
     pub fn new(max_log: usize) -> Self {
@@ -160,8 +192,13 @@ impl Shared {
             hub: Mutex::new(Hub::default()),
             changed: Condvar::new(),
             max_log,
+            workspace_writer: None,
+            rebuilding: Default::default(),
+            checkpoint_target: std::sync::atomic::AtomicUsize::new(max_log),
             want_keyframe: Default::default(),
             closed: Default::default(),
+            video_fps_limit: Default::default(),
+            video_encoders: Default::default(),
             video_drops: Default::default(),
         }
     }
@@ -189,6 +226,7 @@ impl Shared {
 
     /// Appends to the log of browser run `generation` (ignored for an older run).
     pub fn log(&self, generation: u64, frame: Vec<u8>) {
+        if self.workspace_writer.is_some() { return self.transaction(generation, vec![frame]); }
         let mut hub = self.lock();
         if hub.generation != generation {
             return;
@@ -456,6 +494,8 @@ impl Shared {
         let mut hub = self.lock();
         hub.generation = generation;
         hub.clear_log(0);
+        hub.checkpoints=0;
+        hub.forced_checkpoints=0;
         hub.fonts.clear();
         hub.truncated = false;
         drop(hub);
@@ -472,7 +512,7 @@ mod tests {
         (0..n).map(|i| (0..20_000u32).map(|j| ((i as u32 * 7 + j / 13) % 251) as u8).collect()).collect()
     }
 
-    fn collect(out: &[Out]) -> Vec<u8> {
+    pub(super) fn collect(out: &[Out]) -> Vec<u8> {
         let mut all = Vec::new();
         for o in out {
             match o {

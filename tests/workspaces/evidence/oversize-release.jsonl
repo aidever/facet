@@ -1,0 +1,8 @@
+{"stale_observe_retry": 1}
+{"stale_observe_retry": 1}
+{"before": {"baseline_bytes": 161786, "bytes": 162487, "checkpoints": 44, "forced": 44, "generation": 2, "reserve_bytes": 96250, "tail_base": 853, "target_bytes": 131073, "viewers": 1}, "detached": {"baseline_bytes": 161795, "bytes": 162017, "checkpoints": 47, "forced": 47, "generation": 2, "reserve_bytes": 96259, "tail_base": 910, "target_bytes": 131073, "viewers": 0}, "offline": {"baseline_bytes": 162259, "bytes": 179536, "checkpoints": 50, "forced": 50, "generation": 2, "reserve_bytes": 96723, "tail_base": 967, "target_bytes": 131073, "viewers": 0}}
+{"joined": {"baseline_bytes": 162074, "bytes": 179536, "checkpoints": 65, "forced": 65, "generation": 2, "reserve_bytes": 96538, "tail_base": 1249, "target_bytes": 131073, "viewers": 1}, "live": {"baseline_bytes": 162070, "bytes": 162660, "checkpoints": 66, "forced": 66, "generation": 2, "reserve_bytes": 96534, "tail_base": 1269, "target_bytes": 131073, "viewers": 1}}
+{"late_video_states": ["black", "magenta", "black"]}
+{"before_detach_disconnects": 0, "sibling_new_disconnects": 0, "late_disconnects": 0}
+{"released": {"baseline_bytes": 18618, "bytes": 21613, "checkpoints": 74, "forced": 74, "generation": 2, "reserve_bytes": 0, "tail_base": 1438, "target_bytes": 131073, "viewers": 1}}
+{"ok": true, "noise_verified": true, "two_exact_workspace_streams": true, "continuous_canvas_updates": [2, 2], "late_join": true, "scoped_video_planes": true, "epoch_guarded_native_input": true, "native_input_rebound": true, "ime_preedit": true, "dom_drag": true, "scoped_native_popup": true, "human_capture_calls": 0, "fixture_memory": {"browser_server_tree_pss_mib": 659.7, "each_native_viewer_with_xvfb_pss_mib": [127.2, 133.3]}}

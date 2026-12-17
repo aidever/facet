@@ -86,7 +86,12 @@ fn supervise(dir: PathBuf, script: PathBuf, server: String, shared: Arc<Shared>)
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
-                if let Err(e) = capture(&server, &shared) {
+                if crate::workspace::enabled() {
+                    // Gecko needs an output clock. Never record this profile-wide sink.
+                    while !shared.closed() && matches!(daemon.try_wait(), Ok(None)) {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                } else if let Err(e) = capture(&server, &shared) {
                     eprintln!("facet-server: audio capture: {e}");
                 }
                 let _ = daemon.kill();

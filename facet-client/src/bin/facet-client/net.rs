@@ -32,7 +32,11 @@ pub fn connect(
 ) -> io::Result<Tls> {
     let mut extra = serde_json::json!({ "session": session });
     if role == "view" {
-        extra["caps"] = serde_json::json!(["drawn", "echo", "xor", "vdiff", "dup", "imgcache", "qaudio", "resume"]);
+        extra["caps"] = if link.workspace.is_some() {
+            serde_json::json!(["drawn", "xor", "vdiff", "imgcache", "resume"])
+        } else {
+            serde_json::json!(["drawn", "echo", "xor", "vdiff", "dup", "imgcache", "qaudio", "resume"])
+        };
         if let Some((gen, pos)) = resume {
             extra["resume"] = serde_json::json!({"gen": gen, "pos": pos});
         }
@@ -89,14 +93,16 @@ impl TxQueue {
 #[derive(Default)]
 pub struct Outbox {
     tx: Mutex<Option<Arc<TxQueue>>>,
-    connected: Arc<AtomicBool>,
+    connected: Arc<AtomicU64>,
     fast: Mutex<Fast>,
     /// Bumped with each input connection (datagrams join the current one).
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
 struct Fast {
+    // Cumulative render credit belongs to the view session, not its input socket.
+    drawn: Option<String>,
     conn: Option<quinn::Connection>,
     /// Fast events sent lately: repeated in each datagram.
     recent: VecDeque<(Instant, String)>,
@@ -106,11 +112,25 @@ struct Fast {
 
 impl Outbox {
     pub fn set(&self, tls: Option<Tls>) {
+        self.install(tls, None);
+    }
+
+    pub fn rebind(&self, tls: Tls, alive: &AtomicBool) -> bool {
+        self.install(Some(tls), Some(alive))
+    }
+
+    fn install(&self, tls: Option<Tls>, alive: Option<&AtomicBool>) -> bool {
         let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize with session teardown. A slow dial from an old session
+        // must never replace the current session's input queue.
+        if alive.is_some_and(|a| !a.load(Ordering::Acquire)) {
+            return false;
+        }
         if let Some(c) = f.conn.take() {
             c.close(0u32.into(), b"");
         }
-        *f = Fast::default();
+        let drawn = if alive.is_some() { f.drawn.take() } else { None };
+        *f = Fast { drawn, ..Default::default() };
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut tx_slot = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = tx_slot.take() {
@@ -119,9 +139,24 @@ impl Outbox {
         match tls {
             Some(mut tls) => {
                 let q = TxQueue::new();
+                if let Some(line) = &f.drawn {
+                    q.push(line.clone());
+                }
                 *tx_slot = Some(q.clone());
-                self.connected.store(true, Ordering::Release);
+                self.connected.store(gen, Ordering::Release);
                 let connected = self.connected.clone();
+                // The input server never sends application data. Detect FIN
+                // independently of writes so takeover cannot hide behind idle pings.
+                if let Ok(mut incoming)=tls.sock.try_clone() {
+                    let (q, connected) = (q.clone(), connected.clone());
+                    let _=std::thread::Builder::new().name(format!("input-rx-{gen}")).spawn(move || {
+                        use std::io::Read;
+                        let mut bytes=[0;512];
+                        loop {match incoming.read(&mut bytes){Ok(0)|Err(_)=>break,Ok(_)=>{}}}
+                        let _ = connected.compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Acquire);
+                        q.close();
+                    });
+                }
                 let _ = std::thread::Builder::new().name(format!("input-tx-{gen}")).spawn(move || {
                     let mut batch = Vec::with_capacity(4096);
                     loop {
@@ -144,7 +179,7 @@ impl Outbox {
                         }
                         if tls.write_all(&batch).and_then(|_| tls.flush()).is_err() {
                             q.close();
-                            connected.store(false, Ordering::Release);
+                            let _ = connected.compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Acquire);
                             tls.conn.send_close_notify();
                             let _ = tls.sock.shutdown(std::net::Shutdown::Both);
                             return;
@@ -155,9 +190,10 @@ impl Outbox {
                 });
             }
             None => {
-                self.connected.store(false, Ordering::Release);
+                self.connected.store(0, Ordering::Release);
             }
         }
+        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -176,7 +212,7 @@ impl Outbox {
     }
 
     pub fn connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.connected.load(Ordering::Acquire) != 0
     }
 
     pub fn has_datagrams(&self) -> bool {
@@ -232,12 +268,10 @@ impl Outbox {
 
     /// Zero-`Value` path for `drawn` flow-control updates.
     pub fn send_drawn(&self, n: u64, busy_us: u64) -> bool {
-        if !self.connected() {
-            return false;
-        }
         let mut f = self.fast.lock().unwrap_or_else(|e| e.into_inner());
         let line = format!("{{\"t\":\"drawn\",\"n\":{n},\"busy\":{busy_us}}}");
-        self.enqueue(&mut f, line, false, false, true)
+        f.drawn = Some(line.clone());
+        self.connected() && self.enqueue(&mut f, line, false, false, true)
     }
 
     fn enqueue(&self, f: &mut Fast, line: String, fast: bool, critical: bool, is_drawn: bool) -> bool {
@@ -326,7 +360,15 @@ pub fn receive(conn: quinn::Connection, mut f: impl FnMut(&[u8]) + Send + 'stati
 
 /// A QUIC connection for the input datagrams of session `session` (see
 /// `facet_proto::input`); fails fast where UDP does not get through.
+/// Workspace connections skip QUIC datagrams so input stays on the
+/// workspace-scoped TCP channel and never attaches to global browser input.
 pub fn datagrams(link: &Link, session: &str) -> io::Result<quinn::Connection> {
+    if link.workspace.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "QUIC datagrams disabled for workspace connections",
+        ));
+    }
     use std::net::ToSocketAddrs;
     let addr = link
         .server

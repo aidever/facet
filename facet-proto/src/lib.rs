@@ -161,7 +161,7 @@ pub const AUDIO_FRAME: usize = 960;
 /// Default TCP port.
 pub const DEFAULT_PORT: u16 = 7878;
 
-/// A parsed `facet://TOKEN@HOST:PORT?cert=SHA256[&profile=ID]` connection link.
+/// A parsed `facet://TOKEN@HOST:PORT?cert=SHA256[&profile=ID][&workspace=ID]` connection link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     pub token: String,
@@ -171,6 +171,8 @@ pub struct Link {
     pub cert: String,
     /// The browser (profile id) to show; none: the one launched last.
     pub profile: Option<String>,
+    /// The workspace id to view/operate; none: the browser's main window.
+    pub workspace: Option<String>,
 }
 
 /// Profile ids: 1 to 64 letters, digits, `-` and `_`.
@@ -189,6 +191,10 @@ impl Link {
         if profile.is_some_and(|p| !valid_profile_id(p)) {
             return None;
         }
+        let workspace = query.split('&').find_map(|kv| kv.strip_prefix("workspace="));
+        if workspace.is_some_and(|w| !valid_profile_id(w)) {
+            return None;
+        }
         let ok = !token.is_empty()
             && !server.is_empty()
             && cert.len() == 64
@@ -202,6 +208,7 @@ impl Link {
             },
             cert,
             profile: profile.map(str::to_owned),
+            workspace: workspace.map(str::to_owned),
         })
     }
 
@@ -210,6 +217,10 @@ impl Link {
         if let Some(p) = &self.profile {
             s.push_str("&profile=");
             s.push_str(p);
+        }
+        if let Some(w) = &self.workspace {
+            s.push_str("&workspace=");
+            s.push_str(w);
         }
         s
     }
@@ -239,16 +250,57 @@ mod tests {
         let l = Link::parse(&format!("facet://tok@1.2.3.4:7000?cert={cert}")).unwrap();
         assert_eq!(l.server, "1.2.3.4:7000");
         assert_eq!(l.token, "tok");
+        assert_eq!(l.workspace, None);
         assert_eq!(Link::parse(&l.to_url()), Some(l));
         let l = Link::parse(&format!("facet://tok@example.com/?cert={}", cert.to_uppercase())).unwrap();
         assert_eq!(l.server, "example.com:7878");
         assert_eq!(l.cert, cert);
+        assert_eq!(l.workspace, None);
         assert!(Link::parse("facet://tok@h:1?cert=zz").is_none());
         let l = Link::parse(&format!("facet://tok@h:1?cert={cert}&profile=a-1")).unwrap();
         assert_eq!(l.profile.as_deref(), Some("a-1"));
+        assert_eq!(l.workspace, None);
         assert_eq!(Link::parse(&l.to_url()), Some(l.clone()));
         assert_eq!(l.with_profile(None).to_url(), format!("facet://tok@h:1?cert={cert}"));
         assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&profile=../x")).is_none());
         assert!(Link::parse("http://x").is_none());
+    }
+
+    #[test]
+    fn link_workspace_round_trip() {
+        let cert = "ab".repeat(32);
+        let ws = "550e8400-e29b-41d4-a716-446655440000";
+        let l = Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace={ws}")).unwrap();
+        assert_eq!(l.profile, None);
+        assert_eq!(l.workspace.as_deref(), Some(ws));
+        assert_eq!(l.to_url(), format!("facet://tok@h:1?cert={cert}&workspace={ws}"));
+        assert_eq!(Link::parse(&l.to_url()), Some(l));
+
+        let l = Link::parse(&format!("facet://tok@h:1?cert={cert}&profile=a-1&workspace=ws_01")).unwrap();
+        assert_eq!(l.profile.as_deref(), Some("a-1"));
+        assert_eq!(l.workspace.as_deref(), Some("ws_01"));
+        assert_eq!(l.to_url(), format!("facet://tok@h:1?cert={cert}&profile=a-1&workspace=ws_01"));
+        assert_eq!(Link::parse(&l.to_url()), Some(l.clone()));
+        assert_eq!(l.with_profile(None).to_url(), format!("facet://tok@h:1?cert={cert}&workspace=ws_01"));
+
+        let swapped = Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace=ws_01&profile=a-1")).unwrap();
+        assert_eq!(swapped, l);
+
+        let max_id = "a".repeat(64);
+        let l = Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace={max_id}")).unwrap();
+        assert_eq!(l.workspace.as_deref(), Some(max_id.as_str()));
+        assert_eq!(Link::parse(&l.to_url()), Some(l));
+    }
+
+    #[test]
+    fn link_invalid_workspace() {
+        let cert = "ab".repeat(32);
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace=")).is_none());
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace=../x")).is_none());
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace=a/b")).is_none());
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace=a.b")).is_none());
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace=ws%201")).is_none());
+        let too_long = "a".repeat(65);
+        assert!(Link::parse(&format!("facet://tok@h:1?cert={cert}&workspace={too_long}")).is_none());
     }
 }

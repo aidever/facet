@@ -53,6 +53,9 @@ pub struct Config {
 /// The current browser run, as far as clients are concerned.
 pub struct Browser {
     pub shared: Arc<Shared>,
+    /// Private workspace request/reply correlation, separate from view streams.
+    pub mailbox: crate::workspace::Mailbox,
+    pub streams: Mutex<crate::workspace_stream::Registry>,
     /// Line-oriented link to the input server inside the browser.
     input: Mutex<Option<TcpStream>>,
     restart: AtomicBool,
@@ -157,6 +160,8 @@ impl Browser {
         let video = crate::video::Video::new(shared.clone());
         Browser {
             shared,
+            mailbox: Default::default(),
+            streams:Default::default(),
             input: Mutex::new(None),
             restart: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -234,6 +239,7 @@ impl Browser {
 
     /// Whether it was handed to the browser.
     pub fn send_input(&self, v: &serde_json::Value) -> bool {
+        if (v["t"] == "workspace") != crate::workspace::enabled() { return false; }
         let line = ascii_json(v);
         let mut input = self.input.lock().unwrap();
         if let Some(stream) = input.as_mut() {
@@ -410,6 +416,12 @@ fn start(cfg: &Config, fifo: &Path, input_port: u16, input_token: &str) -> std::
         Some(s) => cmd.env("PULSE_SERVER", s),
         None => cmd.env_remove("PULSE_SERVER"),
     };
+    if crate::workspace::enabled() {
+        cmd.env("FACET_WORKSPACES","1");
+        cmd.env("FACET_WORKSPACE_AUDIO", if cfg.pulse_server.is_some() { "1" } else { "0" });
+    } else {
+        cmd.env_remove("FACET_WORKSPACES");
+    }
     cmd.spawn()
 }
 
@@ -423,6 +435,7 @@ pub fn supervise(browser: Arc<Browser>) {
             // Viewers of the stopped run reconnect and wait for the next.
             generation += 1;
             browser.shared.new_generation(generation);
+            browser.streams.lock().unwrap().reset(generation);
             *browser.input.lock().unwrap() = None;
             if browser.retired.load(Ordering::SeqCst) {
                 return;
@@ -439,6 +452,7 @@ pub fn supervise(browser: Arc<Browser>) {
         generation += 1;
         browser.restart.store(false, Ordering::SeqCst);
         browser.shared.new_generation(generation);
+        browser.streams.lock().unwrap().reset(generation);
         *browser.input.lock().unwrap() = None;
 
         let _ = std::fs::remove_dir_all(&cfg.run_dir);
@@ -488,7 +502,7 @@ pub fn supervise(browser: Arc<Browser>) {
             Some(s) => eprintln!("facet-server: browser exited ({s})"),
             None => {
                 eprintln!("facet-server: {} the browser", if browser.paused() { "stopping" } else { "restarting" });
-                stop(&mut child);
+                stop(&mut child, &browser);
             }
         }
         browser.pid.store(0, Ordering::SeqCst);
@@ -525,8 +539,20 @@ impl NonBlock for std::fs::OpenOptions {
     }
 }
 
-/// SIGTERM (Firefox saves its session and quits), then SIGKILL.
-fn stop(child: &mut Child) {
+/// Request a normal dedicated-runtime shutdown, with SIGTERM / SIGKILL fallback.
+fn stop(child: &mut Child, browser: &Browser) {
+    // Ask Firefox to close normally so sessionstore includes recent windows.
+    // SIGTERM alone can leave the most recent session checkpoint behind.
+    if crate::workspace::enabled() {
+        let result=browser.mailbox.request(&serde_json::json!({"op":"shutdown"}),|v|browser.send_input(v));
+        if result.is_ok() {
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while Instant::now()<deadline {
+                if matches!(child.try_wait(),Ok(Some(_))){return;}
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
@@ -588,11 +614,16 @@ fn record_reader(browser: Arc<Browser>, generation: u64, fifo: PathBuf) {
             break;
         }
         if word & VIDEO_FLAG != 0 {
-            browser.video.push(generation, &buf);
+            if crate::workspace::enabled(){browser.streams.lock().unwrap().video(generation,buf);}
+            else {browser.video.push(generation, &buf);}
             continue;
         }
         if let Some(f) = dump.as_mut() {
             let _ = f.write_all(&len).and_then(|_| f.write_all(&buf)).and_then(|_| f.flush());
+        }
+        if crate::workspace::enabled(){
+            crate::workspace_stream::Registry::ingest(&browser.streams, generation, &buf);
+            continue;
         }
         let r = match crate::images::rewrite(&buf) {
             Ok(r) => r,
@@ -650,7 +681,21 @@ fn input_link(browser: Arc<Browser>, generation: u64, port: u16, token: String) 
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
         let t = v["t"].as_str().unwrap_or("");
-        if t == "log" {
+        if t == "workspace-reply" {
+            browser.mailbox.receive(v);
+        } else if t=="workspace-audio" && crate::workspace::enabled() {
+            if let Some(ws) = v["ws"].as_str() {
+                let stream = browser.streams.lock().unwrap().get(ws);
+                if let Some(stream) = stream { stream.audio(&v); }
+            }
+        } else if t=="workspace-surfaces" {
+            browser.streams.lock().unwrap().manifest(generation,v);
+        } else if t=="workspace-closed" {
+            if let Some(ws)=v["ws"].as_str(){browser.streams.lock().unwrap().remove(ws);}
+        } else if crate::workspace::enabled() {
+            // No global events, clipboard or file broadcasts in dedicated mode.
+            continue;
+        } else if t == "log" {
             eprintln!("facet-server: browser: {}", v["s"].as_str().unwrap_or(""));
         } else if replayed(t) {
             browser.shared.log(generation, frame(KIND_EVENT, line.as_bytes()));

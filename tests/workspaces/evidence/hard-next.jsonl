@@ -1,0 +1,6 @@
+{"stale_observe_retry": 1}
+{"before": {"bytes": 127545, "checkpoints": 3, "forced": 3, "generation": 2, "tail_base": 312, "target_bytes": 131073, "viewers": 1}, "detached": {"bytes": 130037, "checkpoints": 3, "forced": 3, "generation": 2, "tail_base": 312, "target_bytes": 131073, "viewers": 0}, "offline": {"bytes": 18508, "checkpoints": 5, "forced": 5, "generation": 2, "tail_base": 1773, "target_bytes": 131073, "viewers": 0}}
+{"joined": {"bytes": 35873, "checkpoints": 5, "forced": 5, "generation": 2, "tail_base": 1773, "target_bytes": 131073, "viewers": 1}, "live": {"bytes": 20418, "checkpoints": 6, "forced": 6, "generation": 2, "tail_base": 2791, "target_bytes": 131073, "viewers": 1}}
+{"late_video_states": ["magenta", "black", "magenta"]}
+{"before_detach_disconnects": 0, "sibling_new_disconnects": 0, "late_disconnects": 0}
+{"ok": true, "noise_verified": false, "two_exact_workspace_streams": true, "continuous_canvas_updates": [2, 2], "late_join": true, "scoped_video_planes": true, "epoch_guarded_native_input": true, "native_input_rebound": true, "ime_preedit": true, "dom_drag": true, "scoped_native_popup": true, "human_capture_calls": 0, "fixture_memory": {"browser_server_tree_pss_mib": 649.4, "each_native_viewer_with_xvfb_pss_mib": [138.2, 125.6]}}

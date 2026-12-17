@@ -1,0 +1,4 @@
+{"stale_observe_retry": 1}
+{"before": {"bytes": 80802, "checkpoints": 40, "forced": 36, "generation": 2, "tail_base": 774, "target_bytes": 65536, "viewers": 1}, "detached": {"bytes": 76095, "checkpoints": 41, "forced": 37, "generation": 2, "tail_base": 794, "target_bytes": 65536, "viewers": 0}, "offline": {"bytes": 75345, "checkpoints": 45, "forced": 41, "generation": 2, "tail_base": 868, "target_bytes": 65536, "viewers": 0}}
+{"late_video_states": ["black", "magenta", "black"]}
+{"ok": true, "noise_verified": true, "two_exact_workspace_streams": true, "continuous_canvas_updates": [2, 2], "late_join": true, "scoped_video_planes": true, "epoch_guarded_native_input": true, "native_input_rebound": true, "ime_preedit": true, "dom_drag": true, "scoped_native_popup": true, "human_capture_calls": 0, "fixture_memory": {"browser_server_tree_pss_mib": 654.5, "each_native_viewer_with_xvfb_pss_mib": [132.8, 127.5]}}

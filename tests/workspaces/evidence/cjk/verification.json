@@ -1,0 +1,51 @@
+{
+  "pixels": {
+    "A": {
+      "doc": "2.0",
+      "background": [
+        223,
+        17,
+        17
+      ],
+      "video": [
+        254,
+        0,
+        0
+      ]
+    },
+    "B": {
+      "doc": "6.0",
+      "background": [
+        17,
+        223,
+        17
+      ],
+      "video": [
+        0,
+        255,
+        1
+      ]
+    },
+    "C": {
+      "doc": "9.0",
+      "background": [
+        17,
+        17,
+        223
+      ],
+      "video": [
+        0,
+        0,
+        255
+      ]
+    }
+  },
+  "split": [
+    "planes=0 20.0 records=10 imported_fonts=1",
+    "planes=3 6.0 records=3522 imported_fonts=3",
+    "planes=3 2.0 records=3620 imported_fonts=0",
+    "planes=0 16.0 records=10 imported_fonts=1",
+    "planes=0 18.0 records=10 imported_fonts=1",
+    "planes=3 9.0 records=3472 imported_fonts=3"
+  ]
+}

@@ -1,0 +1,6 @@
+{"phase": "normal", "pressure": 0, "spaces": 4, "pss_mib": 446.9, "headroom_mib": 948.3, "pending": 0, "refusals": 0}
+{"phase": "elevated", "pressure": 1, "spaces": 2, "pss_mib": 446.8, "headroom_mib": 240.5, "pending": 0, "refusals": 0}
+{"phase": "critical", "pressure": 2, "spaces": 0, "pss_mib": 425.9, "headroom_mib": 105.7, "pending": 0, "refusals": 0}
+{"phase": "reclaimed", "pressure": 2, "spaces": 0, "pss_mib": 425.9, "headroom_mib": 105.7, "pending": 0, "refusals": 1}
+{"phase": "recovered", "pressure": 0, "spaces": 4, "pss_mib": 414.8, "headroom_mib": 978.7, "pending": 0, "refusals": 1}
+{"ok": true, "admission_recovered": true, "takeover_during_pressure": true, "restored_background_tab": true}
